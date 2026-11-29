@@ -226,6 +226,15 @@ thread_local! {
     static CURSOR_BLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 拖选中(WM_LBUTTONDOWN 起、WM_LBUTTONUP 止)
     static MOUSE_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 拖选中光标的客户区坐标(WM_MOUSEMOVE 每次刷新;边缘自动滚动
+    /// 定时器(id 9)按它与焦点 pane 边缘的溢出量决定滚动方向与速度)
+    static DRAG_SEL_POS: std::cell::Cell<(i32, i32)> =
+        const { std::cell::Cell::new((0, 0)) };
+    /// 边缘滚动定时器(id 9)武装标记:Win32 对同 ID 重复 SetTimer 会把
+    /// 倒计时清零重置——拖选中鼠标在窗外微动(高回报率鼠标 1-8ms/帧)
+    /// 会持续重置 40ms 节拍导致定时器饥饿("动着不滚,手停才滚"),
+    /// 必须像输入续灌定时器一样按武装态去重
+    static EDGE_SCROLL_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// hover 追踪已武装(TrackMouseEvent 每 hover 会话只需请求一次)
     static HOVER_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 标签溢出滚动(T8):向左滚过的标签数
@@ -454,6 +463,30 @@ pub(crate) fn spawn_qt_forwarder(
         .expect("spawn qt forwarder");
 }
 
+/// 武装拖选边缘自动滚动(id 9,40ms 一拍)。幂等:已武装时不重设
+/// 节拍——重复 SetTimer 会清零倒计时,见 EDGE_SCROLL_ARMED 注释。
+fn arm_edge_scroll(hwnd: HWND) {
+    if EDGE_SCROLL_ARMED.with(|a| a.replace(true)) {
+        return;
+    }
+    // SAFETY: 目标是本线程窗口
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 9, 40, None);
+    }
+}
+
+/// 解除边缘自动滚动(幂等)。回到 pane 内/松手/失捕获/每拍条件失效
+/// 四处统一走这里,保证任何路径都不留失控定时器。
+fn disarm_edge_scroll(hwnd: HWND) {
+    if !EDGE_SCROLL_ARMED.with(|a| a.replace(false)) {
+        return;
+    }
+    // SAFETY: 目标是本线程窗口
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 9).ok();
+    }
+}
+
 /// 输入约定(见 mica_core::input 文档):Enter/Tab/Esc/Backspace/普通字符走
 /// WM_CHAR;方向/编辑键没有字符事件,走 WM_KEYDOWN 的 VK 映射。
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -475,6 +508,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
+            // 拖选途中丢捕获(Alt+Tab/失焦):按下语义随捕获一起终止,
+            // 边缘滚动定时器必须立即解除,否则切窗后仍持续滚动
+            MOUSE_DOWN.with(|m| m.set(false));
+            disarm_edge_scroll(hwnd);
             cancel_search_press();
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
@@ -917,8 +954,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             py as f32 - r.y,
                             &t.metrics,
                             offset,
+                            t.rows as usize,
                         );
-                        if mods.shift && t.term.selection_range().is_some() {
+                        // Shift+Click 扩选依据"锚点存在"而非"已形成非空
+                        // 范围":单击落下的零宽锚点 to_range 为 None,若以
+                        // range 判定,滚屏后的 Shift+Click 会重开新选区而
+                        // 不是从锚点扩选
+                        if mods.shift && t.term.has_selection() {
                             t.term.selection_update(point, side);
                         } else {
                             // Windows 三击序:DOWN → UP → DBLCLK → UP → DOWN(第 3 下在此)
@@ -1067,12 +1109,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     && let Some(t) = tab.pane_by_id(pid).map(|p| &mut p.terminal)
                 {
                     let offset = t.term.display_offset();
-                    let (point, side) =
-                        px_to_buffer_point(px as f32 - r.x, py as f32 - r.y, &t.metrics, offset);
+                    let (point, side) = px_to_buffer_point(
+                        px as f32 - r.x,
+                        py as f32 - r.y,
+                        &t.metrics,
+                        offset,
+                        t.rows as usize,
+                    );
                     t.term.selection_update(point, side);
                     t.force_full = true;
                 }
             });
+            // 拖选边缘自动滚动:光标悬到焦点 pane 上/下边缘外才武装
+            // 定时器(约 40ms 一拍);回到 pane 内即刻解除,空闲零开销。
+            // 走到这里的都是本地拖选——捕获上报与标签拖拽已提前返回。
+            DRAG_SEL_POS.with(|p| p.set((px, py)));
+            let focused = TABS.with(|tabs| {
+                tabs.borrow()
+                    .get(ACTIVE.get())
+                    .and_then(|tab| tab.active_pane_id())
+                    .and_then(|pid| rects.iter().find(|(id, _)| *id == pid).map(|(_, r)| *r))
+            });
+            if let Some(r) = focused {
+                if edge_scroll_lines(py as f32, r.y, r.h) != 0 {
+                    arm_edge_scroll(hwnd);
+                } else {
+                    disarm_edge_scroll(hwnd);
+                }
+            }
             draw_frame();
             LRESULT(0)
         }
@@ -1217,6 +1281,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             MOUSE_DOWN.with(|m| m.set(false));
+            // 松手必停:边缘自动滚动定时器立刻解除,不留惯性
+            disarm_edge_scroll(hwnd);
             // 拖拽换序提交:被拖标签从原位拔出插入目标槽,活跃跟过去
             if let Some(di) = DRAG_TAB.with(std::cell::Cell::take) {
                 let (x, y) = mouse_xy(lparam);
@@ -1306,6 +1372,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             py as f32 - rect.y,
                             &t.metrics,
                             t.term.display_offset(),
+                            t.rows as usize,
                         );
                         t.term.selection_begin(ty, point, side);
                         t.force_full = true;
@@ -1582,8 +1649,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => {
             // id 分流:2 = 2026 同步安全阀(D29);1 = 光标闪烁(D20);
             // 3 = 子进程退出轮询(M5b/T3);4 = 合帧去抖到期(WM_APP_RENDER);
-            // 5 = strip 动画步进(focus 相位/胶囊滑移,2026-10-12)
+            // 5 = strip 动画步进(focus 相位/胶囊滑移,2026-10-12);
+            // 9 = 拖选边缘自动滚动(光标悬在 pane 边缘外期间按拍推进)
             match wparam.0 {
+                9 => {
+                    // 每拍复查前置条件:本地拖选中(非捕获上报、非标签
+                    // 拖拽)且光标确实在边缘外;任一不满足即自解除武装。
+                    // 滚到历史顶/底后 offset 不再变化——不更新选区也不
+                    // 重绘(选区列向变化由 WM_MOUSEMOVE 实时推进),
+                    // 避免 25fps 空转全量重绘;此时同样解除武装,待下一
+                    // 次 MOUSEMOVE 再按需重武装
+                    let (sx, sy) = DRAG_SEL_POS.with(std::cell::Cell::get);
+                    let mut scrolled = false;
+                    if MOUSE_DOWN.with(std::cell::Cell::get)
+                        && !MOUSE_CAPTURED.with(std::cell::Cell::get)
+                        && DRAG_TAB.with(std::cell::Cell::get).is_none()
+                    {
+                        let rects = active_pane_rects();
+                        TABS.with(|tabs| {
+                            let mut guard = tabs.borrow_mut();
+                            let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+                                return;
+                            };
+                            let Some(pid) = tab.active_pane_id() else {
+                                return;
+                            };
+                            let Some((_, r)) = rects.iter().find(|(id, _)| *id == pid) else {
+                                return;
+                            };
+                            let lines = edge_scroll_lines(sy as f32, r.y, r.h);
+                            if lines == 0 {
+                                return;
+                            }
+                            if let Some(t) = tab.pane_by_id(pid).map(|p| &mut p.terminal) {
+                                let prev_offset = t.term.display_offset();
+                                t.term.scroll_display(ScrollCommand::Delta(lines));
+                                if t.term.display_offset() == prev_offset {
+                                    return;
+                                }
+                                scrolled = true;
+                                let offset = t.term.display_offset();
+                                let (point, side) = px_to_buffer_point(
+                                    sx as f32 - r.x,
+                                    sy as f32 - r.y,
+                                    &t.metrics,
+                                    offset,
+                                    t.rows as usize,
+                                );
+                                t.term.selection_update(point, side);
+                                t.force_full = true;
+                            }
+                        });
+                    }
+                    if scrolled {
+                        draw_frame();
+                    } else {
+                        disarm_edge_scroll(hwnd);
+                    }
+                }
                 8 => {
                     // T08 三次返工:输入续灌心跳(真实接线——shell 静默时
                     // WM_APP_RENDER 不来,这是欠账唯一推进者;覆盖全部 pane)
@@ -1935,9 +2058,47 @@ mod tests {
             ascent: 15.0,
             descent: 5.0,
         };
-        let (point, _) = super::px_to_buffer_point(25.0, 25.0, &metrics, 5);
+        let (point, _) = super::px_to_buffer_point(25.0, 25.0, &metrics, 5, 3);
         assert_eq!(point.column.0, 2);
         assert_eq!(point.line.0, -4);
+    }
+
+    #[test]
+    fn pointer_below_pane_clamps_to_last_visible_row() {
+        // 拖出 pane 底缘(捕获期间坐标可越界):行号必须钳在末行,
+        // 否则选区端点被送到不存在的 buffer 行
+        let metrics = mica_render::font::metrics::FontMetrics {
+            cell_width: 10.0,
+            line_height: 20.0,
+            ascent: 15.0,
+            descent: 5.0,
+        };
+        let (point, _) = super::px_to_buffer_point(25.0, 999.0, &metrics, 0, 3);
+        assert_eq!(point.line.0, 2, "钳到末行(视口 3 行)");
+        let (point, _) = super::px_to_buffer_point(25.0, -40.0, &metrics, 0, 3);
+        assert_eq!(point.line.0, 0, "上缘夹 0 保持原语义");
+        // rows 下限防御:0 行视口也不 panic
+        let (point, _) = super::px_to_buffer_point(25.0, 999.0, &metrics, 0, 0);
+        assert_eq!(point.line.0, 0);
+    }
+
+    #[test]
+    fn edge_scroll_lines_tiers_by_overshoot_and_direction() {
+        let (y, h) = (100.0, 300.0);
+        // 退化矩形(高度非正)一律不滚
+        assert_eq!(super::edge_scroll_lines(50.0, y, 0.0), 0);
+        assert_eq!(super::edge_scroll_lines(50.0, y, -10.0), 0);
+        // pane 内:不滚
+        assert_eq!(super::edge_scroll_lines(100.0, y, h), 0);
+        assert_eq!(super::edge_scroll_lines(399.9, y, h), 0);
+        // 上边缘外:正值(向历史),分级 1/3/6
+        assert_eq!(super::edge_scroll_lines(80.0, y, h), 1, "浅溢出 1 行/拍");
+        assert_eq!(super::edge_scroll_lines(10.0, y, h), 3, "中溢出 3 行/拍");
+        assert_eq!(super::edge_scroll_lines(-50.0, y, h), 6, "深溢出 6 行/拍");
+        // 下边缘外:负值(向底部),同分级
+        assert_eq!(super::edge_scroll_lines(410.0, y, h), -1);
+        assert_eq!(super::edge_scroll_lines(480.0, y, h), -3);
+        assert_eq!(super::edge_scroll_lines(600.0, y, h), -6);
     }
 
     #[test]
@@ -1974,7 +2135,7 @@ mod tests {
         );
         assert!(super::path_hover_rect(hover, 99, pane, &metrics, 3, 3).is_none());
         let (point, _) =
-            super::px_to_buffer_point(rect.x - pane.x + 1.0, rect.y - pane.y + 1.0, &metrics, 3);
+            super::px_to_buffer_point(rect.x - pane.x + 1.0, rect.y - pane.y + 1.0, &metrics, 3, 3);
         assert_eq!((point.line.0, point.column.0), (-2, start));
         assert_eq!(
             super::normalize_path_token("https://example.test/a.rs"),
