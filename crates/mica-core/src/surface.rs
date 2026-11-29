@@ -770,6 +770,13 @@ impl Surface {
         self.term.selection = None;
     }
 
+    /// 是否存在选区锚点。与 `selection_range` 的区别:单击落下的零宽
+    /// 锚点也算"有选区"(to_range 对零宽返回 None),Shift+Click 扩选
+    /// 依据的是锚点存在,而非已形成非空范围。
+    pub fn has_selection(&self) -> bool {
+        self.term.selection.is_some()
+    }
+
     /// 选区规范化范围(起点 ≤ 终点),渲染高亮判定用。
     pub fn selection_range(&self) -> Option<SelectionRange> {
         self.term
@@ -1130,6 +1137,70 @@ mod tests {
         assert!(!range.contains(Point::new(Line(0), Column(0))));
         s.selection_clear();
         assert!(s.selection_text().is_none());
+        assert!(s.selection_range().is_none());
+    }
+
+    #[test]
+    fn zero_width_anchor_counts_as_selection_but_has_no_range() {
+        // 单击落锚(不拖动)是零宽选区:has_selection 必须为 true,
+        // 否则 app 层的 Shift+Click 扩选会把"从锚点扩选"误判成"重开
+        // 新选区";而 to_range 对零宽返回 None 是上游既定语义。
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        s.feed(b"hello\r\nworld");
+        s.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Left,
+        );
+        assert!(s.has_selection(), "单击锚点即选区存在");
+        assert!(s.selection_range().is_none(), "零宽锚点无规范化范围");
+        assert!(s.selection_text().is_none());
+    }
+
+    #[test]
+    fn anchor_survives_scroll_then_update_spans_screens() {
+        // 单击锚点 → 滚动历史 → 对新位置 update:选区必须跨屏拼出完整
+        // 文本。这是"单击起点 + 滚屏 + Shift+Click 终点"的核心语义。
+        // 坐标约定:update 收 buffer 坐标(视口行 - display_offset),
+        // 锚点滚动后钉在原 buffer 行不动。锚点在 col 0 + Left 时其所在
+        // 行贡献 0 格,range_simple 会把这条空边界行裁掉——规范化端点
+        // 回退到锚点行的上一行行尾,这是上游既定语义,如实断言。
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        // 3 屏内容:视口 3 行,历史 6 行;锚点落在偏移 0 时的视口首行
+        s.feed(b"aaa\r\nbbb\r\nccc\r\nddd\r\neee\r\nfff\r\nggg\r\nhhh\r\niii");
+        s.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        // 滚回两屏(display_offset = 6):视口显示 aaa/bbb/ccc
+        s.term.scroll_display(Scroll::Delta(6));
+        assert!(s.has_selection(), "滚动不得丢锚点");
+        assert!(s.selection_range().is_none(), "仍未拖动,零宽");
+        // 终点:当前视口行 1 = buffer 行 -5(bbb),列 2
+        s.selection_update(Point::new(Line(-5), Column(2)), Side::Left);
+        let range = s.selection_range().expect("扩选后应有 range");
+        assert_eq!(range.start.line, Line(-5));
+        assert_eq!(range.end.line, Line(-1), "空边界行被上游裁剪");
+        let text = s.selection_text().expect("跨屏选区应有文本");
+        // -5..-1 跨越两个视口屏(视口仅 3 行)
+        assert!(text.contains("ccc"), "中间屏完整行: {text:?}");
+        assert!(text.contains("fff"), "锚点侧屏行: {text:?}");
+    }
+
+    #[test]
+    fn clear_drops_anchor_entirely() {
+        // 显式清空后 Shift+Click 必须开新锚点,不得复活旧锚点
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        s.feed(b"hello");
+        s.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Left,
+        );
+        assert!(s.has_selection());
+        s.selection_clear();
+        assert!(!s.has_selection(), "清空后无锚点");
         assert!(s.selection_range().is_none());
     }
 

@@ -315,12 +315,14 @@ pub(super) fn forward_mouse(px: i32, py: i32, button: u8, pressed: bool, motion:
 }
 
 /// 客户区像素 → buffer 坐标点(视口行 + display_offset)与半格侧别。
-/// 拖出上/左边缘夹到 0(捕获期间 WM_MOUSEMOVE 仍投递,坐标可为负)。
+/// 拖出上/左边缘夹到 0,拖出下边缘钳到末行(捕获期间 WM_MOUSEMOVE 仍
+/// 投递,坐标可越界;越界行号会把选区端点送到不存在的 buffer 行)。
 pub(super) fn px_to_buffer_point(
     px: f32,
     py: f32,
     metrics: &FontMetrics,
     display_offset: usize,
+    rows: usize,
 ) -> (Point, Side) {
     let col_f = (px.max(0.0) / metrics.cell_width).max(0.0);
     let col = col_f as usize;
@@ -329,11 +331,45 @@ pub(super) fn px_to_buffer_point(
     } else {
         Side::Right
     };
-    let view_line = (py.max(0.0) / metrics.line_height).floor() as i32;
+    // 饱和换算:overlay 传 usize::MAX 表示"不钳下界",直接 as i32 会
+    // 溢出成负数让 clamp(min>max) panic
+    let max_row = rows.saturating_sub(1).min(i32::MAX as usize) as f32;
+    let view_line = (py.max(0.0) / metrics.line_height)
+        .floor()
+        .clamp(0.0, max_row) as i32;
     (
         Point::new(Line(view_line - display_offset as i32), Column(col)),
         side,
     )
+}
+
+/// 拖选边缘自动滚动的每拍行数(纯函数,便于单测):
+/// - 光标在 pane 垂直范围内 → 0(不滚);
+/// - 超出上边缘 → 正值(向历史滚),超出下边缘 → 负值(向底部滚);
+/// - 按溢出像素分级变速:浅溢出慢滚(贴边微调不窜屏),深溢出快滚。
+///
+/// pane_h 非正(退化/尚未布局的矩形)一律不滚。
+pub(super) fn edge_scroll_lines(py: f32, pane_y: f32, pane_h: f32) -> i32 {
+    if pane_h <= 0.0 || (py >= pane_y && py < pane_y + pane_h) {
+        return 0;
+    }
+    let (overshoot, toward_history) = if py < pane_y {
+        (pane_y - py, true)
+    } else {
+        (py - (pane_y + pane_h), false)
+    };
+    let magnitude = if overshoot <= 32.0 {
+        1
+    } else if overshoot <= 96.0 {
+        3
+    } else {
+        6
+    };
+    if toward_history {
+        magnitude
+    } else {
+        -magnitude
+    }
 }
 
 /// 打字藏鼠标(Ghostty mouse-hide-while-typing):ShowCursor 计数式,

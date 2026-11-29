@@ -369,11 +369,14 @@ fn hover_path_span(px: i32, py: i32) -> Option<PathHover> {
             .iter()
             .find(|p| p.id == pane_id)?
             .terminal;
+        // rows 传 usize::MAX = 不钳下界:悬停/链接命中依赖下方自带的
+        // 越界判定拒绝 pane 外的光标,钳位反而会让底缘外误命中末行链接
         let (point, _) = px_to_buffer_point(
             px as f32 - r.x,
             py as f32 - r.y,
             &t.metrics,
             t.term.display_offset(),
+            usize::MAX,
         );
         if point.column.0 >= t.cols as usize
             || point.line.0 + t.term.display_offset() as i32 >= t.rows as i32
@@ -427,11 +430,14 @@ pub(super) fn link_at(px: i32, py: i32) -> Option<String> {
             .iter()
             .find(|p| p.id == pane_id)?
             .terminal;
+        // rows 传 usize::MAX = 不钳下界:悬停/链接命中依赖下方自带的
+        // 越界判定拒绝 pane 外的光标,钳位反而会让底缘外误命中末行链接
         let (point, _) = px_to_buffer_point(
             px as f32 - r.x,
             py as f32 - r.y,
             &t.metrics,
             t.term.display_offset(),
+            usize::MAX,
         );
         if point.column.0 >= t.cols as usize
             || point.line.0 + t.term.display_offset() as i32 >= t.rows as i32
