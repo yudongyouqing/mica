@@ -64,6 +64,28 @@ impl PaneBadge {
     }
 }
 
+/// `split` 的分屏方向(线格式 snake_case:`right`/`down`)。
+/// CLI 别名沿用 Windows Terminal 的分割线取向命名:`vertical` ≡ right
+/// (竖分割线,新 pane 在右),`horizontal` ≡ down(横分割线,新 pane
+/// 在下)——别名在 CLI 解析层归一,线上只传规范值。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitDirection {
+    Right,
+    Down,
+}
+
+impl SplitDirection {
+    /// CLI `--direction` 取值归一(right/down + horizontal/vertical 别名)。
+    pub fn from_cli_label(label: &str) -> Option<Self> {
+        match label {
+            "right" | "vertical" => Some(Self::Right),
+            "down" | "horizontal" => Some(Self::Down),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PaneInfo {
     pub window_id: u64,
@@ -116,6 +138,9 @@ impl ReadTextResult {
 /// - `new-tab`:开新标签;profile 缺省走默认 shell;font_size 覆盖
 ///   启动字号(M5a/T9 每标签字号,pt;None = 跟随全局)
 /// - `new-window`:既有实例起第二个窗口
+/// - `split`:目标 pane(`pane_id`,缺省活跃窗口焦点 pane)旁分出
+///   新 pane(direction 缺省 right);cwd/env/command 契约与 new-tab
+///   一致,响应返回新 pane 的 PaneInfo
 /// - `send-text`:向目标 pane 注入输入(tmux send-keys 同义)——
 ///   成功仅承诺字节写入 PTY
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -152,6 +177,9 @@ pub struct IpcRequest {
     pub badge_text: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub badge_sticky: Option<bool>,
+    /// `split` 分屏方向;None = 默认 right
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<SplitDirection>,
 }
 
 impl IpcRequest {
@@ -172,6 +200,7 @@ impl IpcRequest {
             badge_state: None,
             badge_text: None,
             badge_sticky: None,
+            direction: None,
         }
     }
 
@@ -182,6 +211,7 @@ impl IpcRequest {
             "activate"
                 | "new-tab"
                 | "new-window"
+                | "split"
                 | "send-text"
                 | "list"
                 | "focus"
@@ -486,8 +516,36 @@ mod tests {
         assert!(IpcRequest::is_known_op("activate"));
         assert!(IpcRequest::is_known_op("new-tab"));
         assert!(IpcRequest::is_known_op("new-window"));
+        assert!(IpcRequest::is_known_op("split"));
         assert!(IpcRequest::is_known_op("send-text"));
         assert!(!IpcRequest::is_known_op("rm-rf"));
+    }
+
+    /// split 契约:方向枚举线上只认 right/down;CLI 别名归一。
+    #[test]
+    fn split_direction_wire_and_cli_labels() {
+        use SplitDirection::*;
+        assert_eq!(SplitDirection::from_cli_label("right"), Some(Right));
+        assert_eq!(SplitDirection::from_cli_label("vertical"), Some(Right));
+        assert_eq!(SplitDirection::from_cli_label("down"), Some(Down));
+        assert_eq!(SplitDirection::from_cli_label("horizontal"), Some(Down));
+        for bad in ["sideways", "up", "left", ""] {
+            assert_eq!(SplitDirection::from_cli_label(bad), None);
+        }
+        let mut req = IpcRequest::new(5, "split");
+        req.direction = Some(Down);
+        match decode_frame::<IpcRequest>(&encode_frame(&req)) {
+            FrameDecode::Complete(got, _) => assert_eq!(got, req),
+            other => panic!("{other:?}"),
+        }
+        // 坏方向值在解码层即拒(serde 枚举穷尽)
+        let bad = br#"{"id":1,"op":"split","direction":"up"}"#;
+        let mut framed = (bad.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(bad);
+        assert!(matches!(
+            decode_frame::<IpcRequest>(&framed),
+            FrameDecode::Invalid(IpcError::BadJson)
+        ));
     }
 
     /// #44:send-text 转义展开契约

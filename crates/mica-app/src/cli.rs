@@ -1,5 +1,5 @@
 //! Command parsing is pure: invalid input never connects to or starts an instance.
-use mica_core::ipc::{BadgeState, IpcRequest};
+use mica_core::ipc::{BadgeState, IpcRequest, SplitDirection};
 
 #[derive(Debug)]
 pub(crate) enum Command {
@@ -15,10 +15,13 @@ pub(crate) enum Command {
 
 pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
     let command = args.first().ok_or("缺少命令")?.as_str();
-    let launch = matches!(command, "new-tab" | "new-window");
+    // 启动类选项(--cwd/--command/--env):split 复用同一条 pane 创建管线
+    let launch = matches!(command, "new-tab" | "new-window" | "split");
+    // profile 位与字号只属于整标签/整窗启动;split 不收
+    let profiled = matches!(command, "new-tab" | "new-window");
     let targetable = matches!(command, "send" | "focus" | "read" | "badge");
     let op = match command {
-        "new-tab" | "new-window" | "list" | "focus" => command,
+        "new-tab" | "new-window" | "split" | "list" | "focus" => command,
         "send" => "send-text",
         "read" => "read-text",
         "badge" => "set-badge",
@@ -68,6 +71,8 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                     | "--state"
                     | "--text"
                     | "--events"
+                    | "--target"
+                    | "--direction"
             );
             let value = if takes_value {
                 Some(match inline {
@@ -135,7 +140,25 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                         .get_or_insert_with(Default::default)
                         .insert(key.into(), val.into());
                 }
-                "--font-size" | "-f" if launch => {
+                "--target" if command == "split" => {
+                    if target_set {
+                        return Err("只能指定一个目标".into());
+                    }
+                    request.pane_id = Some(
+                        value
+                            .unwrap()
+                            .parse()
+                            .map_err(|_| "--target 应为非负整数")?,
+                    );
+                    target_set = true;
+                }
+                "--direction" if command == "split" => {
+                    request.direction = Some(
+                        SplitDirection::from_cli_label(value.unwrap())
+                            .ok_or("--direction 应为 right|down|horizontal|vertical")?,
+                    );
+                }
+                "--font-size" | "-f" if profiled => {
                     let size: f32 = value.unwrap().parse().map_err(|_| "字号应为数字")?;
                     if !size.is_finite() || size <= 0.0 {
                         return Err("字号应为有限正数".into());
@@ -177,7 +200,7 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
             }
         } else if command == "send" {
             words.push(arg.as_str());
-        } else if launch && request.profile.is_none() {
+        } else if profiled && request.profile.is_none() {
             request.profile = Some(arg.clone());
         } else {
             return Err(format!("{command}: 多余参数 {arg}"));
@@ -270,8 +293,64 @@ mod tests {
             vec!["watch", "--events", "bad"],
             vec!["list", "--cwd", "x"],
             vec!["send", "--typo", "hello"],
+            vec!["split", "--direction", "sideways"],
+            vec!["split", "--target=x"],
+            vec!["split", "--target=1", "--target=2"],
+            vec!["split", "PowerShell"],
+            vec!["split", "--font-size", "12"],
         ] {
             assert!(parse(&args(&invalid), 1).is_err(), "{invalid:?}");
+        }
+    }
+
+    #[test]
+    fn split_options_target_direction_and_launch_env() {
+        let Command::Control { request, json } = parse(
+            &args(&[
+                "split",
+                "--target=7",
+                "--direction",
+                "horizontal",
+                "--cwd",
+                "C:/a b",
+                "--command",
+                "pwsh -NoLogo",
+                "--env",
+                "ONE=1=2",
+                "--json",
+            ]),
+            3,
+        )
+        .unwrap() else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "split");
+        assert_eq!(request.pane_id, Some(7));
+        assert_eq!(request.direction, Some(SplitDirection::Down));
+        assert_eq!(request.cwd.as_deref(), Some("C:/a b"));
+        assert_eq!(request.command.as_deref(), Some("pwsh -NoLogo"));
+        assert_eq!(request.env.as_ref().unwrap()["ONE"], "1=2");
+        assert!(json);
+        // 裸 split:无目标(窗口侧取活跃 pane)、无方向(窗口侧默认 right)
+        let Command::Control { request, json } = parse(&args(&["split"]), 3).unwrap() else {
+            panic!("control")
+        };
+        assert_eq!(request.pane_id, None);
+        assert_eq!(request.direction, None);
+        assert!(!json);
+        // 方向别名归一:right/vertical → Right,down/horizontal → Down
+        for (label, want) in [
+            ("right", SplitDirection::Right),
+            ("vertical", SplitDirection::Right),
+            ("down", SplitDirection::Down),
+            ("horizontal", SplitDirection::Down),
+        ] {
+            let Command::Control { request, .. } =
+                parse(&args(&["split", "--direction", label]), 3).unwrap()
+            else {
+                panic!("control")
+            };
+            assert_eq!(request.direction, Some(want), "{label}");
         }
     }
 

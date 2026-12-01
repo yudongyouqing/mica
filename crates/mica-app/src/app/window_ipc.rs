@@ -443,6 +443,17 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
             Err(e) => IpcResponse::error(req.id, e),
         };
     }
+    if req.op == "split" {
+        // 目标 pane 归属已由 dispatch 按 OWNERS 路由到本窗口;此处锚
+        // pane 解析失败(竞态关闭)= bad_target
+        return match unsafe { super::tabs::split_pane_with_options(hwnd, req) } {
+            Ok(info) => {
+                draw_frame();
+                IpcResponse::applied_with_data(req.id, serde_json::to_value(info).unwrap())
+            }
+            Err(e) => IpcResponse::error(req.id, e),
+        };
+    }
     if req.op == "activate" {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
