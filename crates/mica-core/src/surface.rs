@@ -15,6 +15,7 @@ pub use alacritty_terminal::grid::Scroll as ScrollCommand;
 pub use alacritty_terminal::index::{Column, Line, Point, Side};
 pub use alacritty_terminal::selection::SelectionType;
 use alacritty_terminal::term::cell::Cell;
+pub use alacritty_terminal::term::cell::Flags as CellFlags;
 use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
 /// 光标样式直通(DECSCUSR 承载;vte 枚举含 HollowBlock 等变体,
 /// 消费方按 Block/Underline/Beam 三类归一)。
@@ -81,6 +82,16 @@ use crate::config::palette::Palette;
 pub enum Damage {
     Full,
     Lines(Vec<usize>),
+}
+
+/// Current terminal geometry and a bounded tail of its active buffer. Physical
+/// rows selected for the tail can become fewer logical lines after soft wraps.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSnapshot {
+    pub cols: usize,
+    pub rows: usize,
+    pub text: String,
+    pub truncated: bool,
 }
 
 /// Visible screen dimensions. `total_lines` reports the screen only, matching
@@ -208,6 +219,10 @@ pub struct Surface {
     cwd: Option<String>,
     /// OSC 133 行属性表(D37):持久累积,超 `MAX_MARKS` 淘汰最旧。
     marks: Vec<MarkRecord>,
+    /// Keep byte-stream order even when a command and its next prompt arrive
+    /// together. This queue is independent of persistent scrollback row marks.
+    pending_shell_marks: std::collections::VecDeque<crate::protocol::sidecar::ShellMark>,
+    shell_mark_overflow: bool,
     /// jump 锚(D37):上次 jump_prompt 的目标(行 + 单调 epoch);手动滚动即重置。
     jump_ref: Option<(i32, i64)>,
     /// 超出 SCROLLBACK_LIMIT 后从历史顶部淘汰的累计行数,用于构造单调 epoch。
@@ -263,6 +278,8 @@ impl Surface {
             cwd: None,
             sync_output: false,
             marks: Vec::new(),
+            pending_shell_marks: std::collections::VecDeque::new(),
+            shell_mark_overflow: false,
             jump_ref: None,
             evicted_lines: 0,
             sel_end: Point::new(Line(0), Column(0)),
@@ -335,6 +352,11 @@ impl Surface {
                     self.cwd = Some(path);
                 }
                 SidecarEvent::Mark(mark) => {
+                    if self.pending_shell_marks.len() == MAX_MARKS {
+                        self.pending_shell_marks.pop_front();
+                        self.shell_mark_overflow = true;
+                    }
+                    self.pending_shell_marks.push_back(*mark);
                     // 先喂到事件位置,光标即标记行(视口坐标,0=顶)
                     self.advance_tracked(&bytes[last..le.offset]);
                     last = le.offset;
@@ -383,6 +405,105 @@ impl Surface {
                 })
             })
             .collect()
+    }
+
+    /// OSC 133 input/prompt/end markers mean idle; output means running. Keep
+    /// state even when the corresponding old row has left scrollback.
+    pub fn prompt_state(&self) -> crate::ipc::PromptState {
+        use crate::ipc::PromptState;
+        use crate::protocol::sidecar::ShellMark;
+        match self.marks.last().map(|record| record.mark) {
+            Some(ShellMark::OutputStart) => PromptState::Running,
+            Some(_) => PromptState::Idle,
+            None => PromptState::Unknown,
+        }
+    }
+
+    /// Drain newly received OSC 133 transitions once, in byte-stream order.
+    pub fn take_shell_mark_events(&mut self) -> Vec<crate::protocol::sidecar::ShellMark> {
+        self.pending_shell_marks.drain(..).collect()
+    }
+
+    /// A bounded producer queue can lose transitions before a subscriber queue
+    /// fills. Consumers must invalidate their stream on this signal, then drain
+    /// the retained tail; silently treating it as a complete stream is unsafe.
+    pub fn take_shell_mark_overflow(&mut self) -> bool {
+        std::mem::take(&mut self.shell_mark_overflow)
+    }
+
+    /// Read the latest physical rows without changing selection, viewport scroll
+    /// or damage. Alternate screens never expose the main buffer's history.
+    /// Construct backwards so even huge histories/combining sequences allocate
+    /// only the requested byte budget. On overflow, retain a UTF-8 suffix.
+    pub fn dump_text(
+        &self,
+        max_lines: usize,
+        include_scrollback: bool,
+        max_bytes: usize,
+    ) -> TextSnapshot {
+        let grid = self.term.grid();
+        let rows = grid.screen_lines();
+        let cols = grid.columns();
+        let history = if include_scrollback && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            grid.history_size()
+        } else {
+            0
+        };
+        let available = rows + history;
+        let count = max_lines.min(available);
+        let mut truncated = count < available;
+        // Reversed UTF-8 *bytes*, reversed back once at the end. Never split a
+        // scalar, including when the first omitted scalar has several bytes.
+        let mut reversed = Vec::with_capacity(max_bytes.min(4096));
+        let mut push = |ch: char| {
+            if ch.len_utf8() > max_bytes.saturating_sub(reversed.len()) {
+                return false;
+            }
+            let mut bytes = [0; 4];
+            reversed.extend(ch.encode_utf8(&mut bytes).as_bytes().iter().rev());
+            true
+        };
+        'lines: for distance in 0..count {
+            let line = rows as i32 - 1 - distance as i32;
+            let row = &grid[Line(line)];
+            let wrapped = row[Column(cols - 1)].flags.contains(CellFlags::WRAPLINE);
+            if !wrapped && !push('\n') {
+                truncated = true;
+                break;
+            }
+            let mut trim_spaces = !wrapped;
+            for column in (0..cols).rev() {
+                let cell = &row[Column(column)];
+                if cell
+                    .flags
+                    .intersects(CellFlags::WIDE_CHAR_SPACER | CellFlags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                let extra = cell.zerowidth().unwrap_or_default();
+                // Alacritty stores HT in its starting blank cell and leaves the
+                // cells it crossed intact. Export that one cell as a space;
+                // emitting HT plus the crossed cells would expand tabs twice.
+                let primary = if cell.c == '\t' { ' ' } else { cell.c };
+                for ch in extra.iter().rev().copied().chain(std::iter::once(primary)) {
+                    if trim_spaces && ch == ' ' {
+                        continue;
+                    }
+                    trim_spaces = false;
+                    if !push(ch) {
+                        truncated = true;
+                        break 'lines;
+                    }
+                }
+            }
+        }
+        reversed.reverse();
+        TextSnapshot {
+            cols,
+            rows,
+            text: String::from_utf8(reversed).expect("complete UTF-8 scalars reversed twice"),
+            truncated,
+        }
     }
 
     /// D37 状态点:最近一个 D 的 exit code;其后的 B(命令开始)清除。
@@ -647,6 +768,13 @@ impl Surface {
     /// 清空选区(点击空白/ESC/复制后)。
     pub fn selection_clear(&mut self) {
         self.term.selection = None;
+    }
+
+    /// 是否存在选区锚点。与 `selection_range` 的区别:单击落下的零宽
+    /// 锚点也算"有选区"(to_range 对零宽返回 None),Shift+Click 扩选
+    /// 依据的是锚点存在,而非已形成非空范围。
+    pub fn has_selection(&self) -> bool {
+        self.term.selection.is_some()
     }
 
     /// 选区规范化范围(起点 ≤ 终点),渲染高亮判定用。
@@ -1009,6 +1137,70 @@ mod tests {
         assert!(!range.contains(Point::new(Line(0), Column(0))));
         s.selection_clear();
         assert!(s.selection_text().is_none());
+        assert!(s.selection_range().is_none());
+    }
+
+    #[test]
+    fn zero_width_anchor_counts_as_selection_but_has_no_range() {
+        // 单击落锚(不拖动)是零宽选区:has_selection 必须为 true,
+        // 否则 app 层的 Shift+Click 扩选会把"从锚点扩选"误判成"重开
+        // 新选区";而 to_range 对零宽返回 None 是上游既定语义。
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        s.feed(b"hello\r\nworld");
+        s.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Left,
+        );
+        assert!(s.has_selection(), "单击锚点即选区存在");
+        assert!(s.selection_range().is_none(), "零宽锚点无规范化范围");
+        assert!(s.selection_text().is_none());
+    }
+
+    #[test]
+    fn anchor_survives_scroll_then_update_spans_screens() {
+        // 单击锚点 → 滚动历史 → 对新位置 update:选区必须跨屏拼出完整
+        // 文本。这是"单击起点 + 滚屏 + Shift+Click 终点"的核心语义。
+        // 坐标约定:update 收 buffer 坐标(视口行 - display_offset),
+        // 锚点滚动后钉在原 buffer 行不动。锚点在 col 0 + Left 时其所在
+        // 行贡献 0 格,range_simple 会把这条空边界行裁掉——规范化端点
+        // 回退到锚点行的上一行行尾,这是上游既定语义,如实断言。
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        // 3 屏内容:视口 3 行,历史 6 行;锚点落在偏移 0 时的视口首行
+        s.feed(b"aaa\r\nbbb\r\nccc\r\nddd\r\neee\r\nfff\r\nggg\r\nhhh\r\niii");
+        s.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(0)),
+            Side::Left,
+        );
+        // 滚回两屏(display_offset = 6):视口显示 aaa/bbb/ccc
+        s.term.scroll_display(Scroll::Delta(6));
+        assert!(s.has_selection(), "滚动不得丢锚点");
+        assert!(s.selection_range().is_none(), "仍未拖动,零宽");
+        // 终点:当前视口行 1 = buffer 行 -5(bbb),列 2
+        s.selection_update(Point::new(Line(-5), Column(2)), Side::Left);
+        let range = s.selection_range().expect("扩选后应有 range");
+        assert_eq!(range.start.line, Line(-5));
+        assert_eq!(range.end.line, Line(-1), "空边界行被上游裁剪");
+        let text = s.selection_text().expect("跨屏选区应有文本");
+        // -5..-1 跨越两个视口屏(视口仅 3 行)
+        assert!(text.contains("ccc"), "中间屏完整行: {text:?}");
+        assert!(text.contains("fff"), "锚点侧屏行: {text:?}");
+    }
+
+    #[test]
+    fn clear_drops_anchor_entirely() {
+        // 显式清空后 Shift+Click 必须开新锚点,不得复活旧锚点
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        s.feed(b"hello");
+        s.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(0), Column(2)),
+            Side::Left,
+        );
+        assert!(s.has_selection());
+        s.selection_clear();
+        assert!(!s.has_selection(), "清空后无锚点");
         assert!(s.selection_range().is_none());
     }
 

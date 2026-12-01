@@ -3,6 +3,8 @@
 #![allow(unsafe_op_in_unsafe_fn)]
 
 use super::*;
+use std::sync::mpsc;
+use windows::Win32::Foundation::POINT;
 
 // WM_NCCALCSIZE makes the entire window the client area. Account for our
 // own strip exactly once; round up so a fractional cell never loses a column.
@@ -232,6 +234,7 @@ fn seed_window_settings(settings: &Settings) -> bool {
     SESSION_COMMAND.with(|s| *s.borrow_mut() = settings.command.clone());
     CONTENT_PADDING
         .with(|p| *p.borrow_mut() = (settings.window_padding_x, settings.window_padding_y));
+    UNFOCUSED_SPLIT_OPACITY.with(|opacity| opacity.set(settings.unfocused_split_opacity));
     QUICK_TERMINAL_HEIGHT.with(|h| h.set(settings.quick_terminal_height));
     QUICK_TERMINAL_KEY.with(|k| *k.borrow_mut() = settings.quick_terminal_key.clone());
     STRIP_CFG.with(|c| *c.borrow_mut() = settings.strip.clone());
@@ -239,8 +242,22 @@ fn seed_window_settings(settings: &Settings) -> bool {
     start_translucent
 }
 
-/// 折叠原生非客户区并应用 Win11 DWM 视觉属性(暗色标题栏/Mica 材质/无描边/圆角)。
-unsafe fn configure_window_chrome(hwnd: HWND) {
+pub(super) fn apply_theme_chrome(hwnd: HWND, palette: &Palette) {
+    let bg = palette.bg;
+    let dark = i32::from(mica_render::color::relative_luminance([bg.r, bg.g, bg.b]) < 0.5);
+    // SAFETY: DWM copies this window attribute value during the call.
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark).cast(),
+            std::mem::size_of_val(&dark) as u32,
+        );
+    }
+}
+
+/// Fold the non-client area and apply the DWM border and corner preferences.
+unsafe fn configure_window_chrome(hwnd: HWND, palette: &Palette) {
     // 创建即折叠原生边框(Win11 实测):创建路径里 NCCALCSIZE 先按默认
     // 计算落框,折叠(返回 0)仅在 FRAMECHANGED 强制重算时应用——不补
     // 这一发,窗口顶着原生标题栏+边框运行,与 strip 自绘的 caption
@@ -259,22 +276,7 @@ unsafe fn configure_window_chrome(hwnd: HWND) {
             | windows::Win32::UI::WindowsAndMessaging::SWP_NOACTIVATE,
     );
 
-    // 暗色标题栏;Win10 1809 前忽略失败
-    let dark: i32 = 1;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        DWMWA_USE_IMMERSIVE_DARK_MODE,
-        &dark as *const i32 as *const std::ffi::c_void,
-        std::mem::size_of::<i32>() as u32,
-    );
-    // Mica 材质(T8,Win11 22H2+;DWMSBT_MAINWINDOW=2):老系统静默降级
-    let backdrop: i32 = 2;
-    let _ = DwmSetWindowAttribute(
-        hwnd,
-        windows::Win32::Graphics::Dwm::DWMWA_SYSTEMBACKDROP_TYPE,
-        &backdrop as *const i32 as *const std::ffi::c_void,
-        std::mem::size_of::<i32>() as u32,
-    );
+    apply_theme_chrome(hwnd, palette);
     // 外框描边移除(2026-10-07 用户裁定:不要任何描边)——Win11 默认
     // 给窗口一圈 1px 边线,DWMWA_COLOR_NONE 关掉
     let no_border: u32 = 0xFFFF_FFFE; // DWMWA_COLOR_NONE
@@ -301,11 +303,14 @@ unsafe fn create_and_place_window(
     hinstance: HINSTANCE,
     settings: &Settings,
     is_primary: bool,
+    drop_at: Option<POINT>,
 ) -> Option<HWND> {
     // 窗口先建(哑尺寸):DPI 播种需要 hwnd,而字体 router 的 pt 又要
     // 乘 DPI_SCALE;精确网格尺寸在播种后 SetWindowPos 定。
     // 落位优先级(#89):主窗 window-position 配置 > 光标屏锚定(#41),副窗恒光标屏。
-    let (wx, wy) = if is_primary {
+    let (wx, wy) = if let Some(pt) = drop_at {
+        (pt.x - 40, pt.y - 16)
+    } else if is_primary {
         settings
             .window_position
             .unwrap_or_else(cursor_workarea_origin)
@@ -333,7 +338,7 @@ unsafe fn create_and_place_window(
         "CreateWindowExW (second window)"
     });
 
-    configure_window_chrome(hwnd);
+    configure_window_chrome(hwnd, &settings.palette);
 
     // 首屏 DPI 播种(M5b/T4):窗口落在高 DPI 屏时,首建即正确字号
     {
@@ -415,11 +420,11 @@ unsafe fn bootstrap_window(
     hinstance: HINSTANCE,
     settings: &Settings,
     is_primary: bool,
-    tear_seed: Option<(String, Option<String>, String)>,
+    drop_at: Option<POINT>,
     t0: Option<std::time::Instant>,
 ) -> Option<(HWND, SharedHwnd)> {
     let start_translucent = seed_window_settings(settings);
-    let hwnd = create_and_place_window(hinstance, settings, is_primary)?;
+    let hwnd = create_and_place_window(hinstance, settings, is_primary, drop_at)?;
 
     if CURSOR_BLINK.with(std::cell::Cell::get) {
         let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 1, 500, None);
@@ -430,6 +435,7 @@ unsafe fn bootstrap_window(
     // T5/T7:后台线程共用的窗口哨兵,窗口创建后建立(两个线程都要投递)
     let hwnd_slot: SharedHwnd = Arc::new(Mutex::new(Some(hwnd.0 as isize)));
     SHARED_HWND.with(|s| *s.borrow_mut() = Some(Arc::clone(&hwnd_slot)));
+    window_ipc::register(hwnd);
     window_registry::register(&hwnd_slot); // T04:进程级窗口表
     WINDOW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
 
@@ -443,29 +449,34 @@ unsafe fn bootstrap_window(
     };
     GPU.with(|g| *g.borrow_mut() = Some(gpu));
 
-    if is_primary {
-        // M3a:单实例 IPC 服务(管道被占说明已有实例——main 侧已分流,这里
-        // 只可能首实例到达;失败降级单开不致命)。必须在首帧前:晚于此,
-        // 启动窗口期内的 `mica new-tab` 会自启第二个实例
-        match ipc::serve() {
-            Ok(rx) => *IPC_RX.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx),
-            Err(false) => {} // 建管道失败:已在 ipc::serve 记日志
-            Err(true) => unreachable!("main 已分流,GUI 路径不会撞已占管道"),
-        }
-    }
-
-    // M3a:CLI/IPC 自启动路径经 MICA_START_PROFILE 指定首标签 profile
-    let start_profile = std::env::var("MICA_START_PROFILE").ok();
-    if start_profile.is_some() {
-        std::env::remove_var("MICA_START_PROFILE");
-    }
-    // 首标签:tear-off 种子优先(#35),否则 profile/默认
-    match tear_seed {
-        Some((shell, cwd, title)) => {
-            let _ = start_tab_with_shell(hwnd, &shell, None, cwd.as_deref(), title);
-        }
-        None => {
-            let _ = start_tab_with_profile(hwnd, start_profile.as_deref(), None);
+    if drop_at.is_none() {
+        if let Some(req) = INITIAL_REQUEST.with(|r| r.borrow_mut().take()) {
+            let allowed = INITIAL_DEADLINE.with(|d| {
+                d.get()
+                    .is_none_or(|deadline| std::time::Instant::now() < deadline)
+            });
+            let response = if !allowed {
+                IpcResponse::error(req.id, IpcError::Timeout)
+            } else {
+                match start_tab_with_options(hwnd, &req) {
+                    Ok(info) => {
+                        IpcResponse::applied_with_data(req.id, serde_json::to_value(info).unwrap())
+                    }
+                    Err(error) => IpcResponse::error(req.id, error),
+                }
+            };
+            let failed = response.status == mica_core::ipc::IpcStatus::Error;
+            INITIAL_RESPONSE.with(|r| *r.borrow_mut() = Some(response));
+            if failed {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                return None;
+            }
+        } else {
+            let profile = std::env::var("MICA_START_PROFILE").ok();
+            if profile.is_some() {
+                std::env::remove_var("MICA_START_PROFILE");
+            }
+            let _ = start_tab_with_profile(hwnd, profile.as_deref(), None);
         }
     }
     // GPU 建后补一次 clear_color 与背景图(create_tab 不碰窗口资源)
@@ -491,21 +502,67 @@ unsafe fn bootstrap_window(
             t0.elapsed().as_millis()
         );
     }
-    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-        hwnd,
-        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
-    );
-
+    if drop_at.is_none() {
+        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+            hwnd,
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+    window_ipc::mark_ready(hwnd);
     Some((hwnd, hwnd_slot))
 }
 
 pub fn run() {
     // #59 启动计时锚(exec 起点近似;MICA_DEBUG_TIMING 门控输出分段)
     let t0 = std::time::Instant::now();
+    // Take process startup metadata before any PTY can inherit private response paths.
+    let start_request = std::env::var("MICA_START_REQUEST").ok();
+    let start_response = std::env::var_os("MICA_START_RESPONSE");
+    unsafe {
+        std::env::remove_var("MICA_START_REQUEST");
+        std::env::remove_var("MICA_START_RESPONSE");
+    }
+    if let Some(raw) = start_request {
+        match serde_json::from_str::<IpcRequest>(&raw) {
+            Ok(req) => INITIAL_REQUEST.with(|r| *r.borrow_mut() = Some(req)),
+            Err(_) => {
+                if let Some(path) = start_response {
+                    let _ = std::fs::write(
+                        path,
+                        serde_json::to_vec(&IpcResponse::error(0, IpcError::BadJson)).unwrap(),
+                    );
+                }
+                return;
+            }
+        }
+    }
+
     // ConPTY 宿主消毒(1.0.6):进程内剔除第三方 OpenConsole 目录,
     // 见 pty.rs 的 sanitize_conpty_host_path 文档——必须在一切 spawn
     // 之前(profile 扫描/QT/主窗 pty 全部受益)
     mica_core::pty::sanitize_conpty_host_path();
+    // A fresh child has its own profile cache. Resolve explicit WSL profiles
+    // before creating a UI thread; cache-only lookup would race its discovery.
+    let profile_error = INITIAL_REQUEST.with(|request| {
+        let request = request.borrow();
+        let req = request.as_ref()?;
+        if req.command.is_some() {
+            return None;
+        }
+        let name = req.profile.as_deref()?;
+        match mica_core::profile::find_profile(name, Duration::from_millis(750)) {
+            Ok(Some(_)) => None,
+            Ok(None) => Some(IpcResponse::error(req.id, IpcError::BadProfile)),
+            Err(_) => Some(IpcResponse::error(req.id, IpcError::Timeout)),
+        }
+    });
+    if let Some(response) = profile_error {
+        if let Some(path) = start_response {
+            let _ = std::fs::write(path, serde_json::to_vec(&response).unwrap());
+        }
+        return;
+    }
+
     unsafe {
         let hinstance = HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW").0);
         let wc = WNDCLASSEXW {
@@ -525,11 +582,38 @@ pub fn run() {
             hIconSm: HICON::default(),
         };
         assert_ne!(RegisterClassExW(&wc), 0, "RegisterClassExW failed");
+        // Reserve the process-wide pipe before the expensive GPU bootstrap.
+        // Simultaneous first launches may race this reservation; the loser
+        // forwards exactly its original request and returns its real response.
+        match ipc::serve() {
+            Ok(rx) => {
+                *IPC_RX.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+                events::serve();
+            }
+            Err(true) => {
+                let req = INITIAL_REQUEST
+                    .with(|r| r.borrow_mut().take())
+                    .unwrap_or_else(|| IpcRequest::new(0, "activate"));
+                let response = ipc::send_request(&req, 10_000)
+                    .unwrap_or_else(|e| IpcResponse::error(req.id, e));
+                if let Some(path) = start_response {
+                    let _ = std::fs::write(path, serde_json::to_vec(&response).unwrap());
+                }
+                return;
+            }
+            Err(false) => {}
+        }
 
         // T4:字号与字体链来自配置(%APPDATA%\mica\config;缺失 = 全默认)
         let settings = load_settings();
-        let Some((hwnd, hwnd_slot)) = bootstrap_window(hinstance, &settings, true, None, Some(t0))
-        else {
+        let window = bootstrap_window(hinstance, &settings, true, None, Some(t0));
+        if let Some(path) = start_response {
+            let response = INITIAL_RESPONSE
+                .with(|r| r.borrow_mut().take())
+                .unwrap_or_else(|| IpcResponse::error(0, IpcError::SpawnFailed));
+            let _ = std::fs::write(path, serde_json::to_vec(&response).unwrap());
+        }
+        let Some((hwnd, hwnd_slot)) = window else {
             return;
         };
 
@@ -566,6 +650,7 @@ pub fn run() {
     }
     // #124 诊断:主线程离开 park 即将 process::exit——此后仍不退出 =
     // CRT/DLL 卸载(loader lock)卡死,不是窗口逻辑
+    orphan::clear_sessions_for_exit();
     eprintln!("[exit] 主线程离开 park,run() 返回,即将 process::exit");
 }
 
@@ -579,25 +664,108 @@ pub(super) fn spawn_window(profile: Option<String>) {
     spawn_window_impl(None);
 }
 
-/// #35 tear-off:带种子(shell/cwd/标题)开独立窗——软撕开:进程不迁移
-/// (COM/线程本地架构 !Send),同 shell 同目录重开续工作流
-pub(super) fn spawn_window_tear(shell: String, cwd: Option<String>, title: String) {
-    spawn_window_impl(Some((shell, cwd, title)));
+// A hidden destination owns no PTY until the source accepts its offer.
+struct EmptyWindow(SharedHwnd);
+
+impl Drop for EmptyWindow {
+    fn drop(&mut self) {
+        if let Some(raw) = *self.0.lock().unwrap() {
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw as _)),
+                    WM_APP_CLOSE_EMPTY,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
+            }
+        }
+    }
 }
 
-fn spawn_window_impl(seed: Option<(String, Option<String>, String)>) {
-    std::thread::Builder::new()
+thread_local! {
+    static DETACHING: RefCell<Vec<(u64, mpsc::Receiver<EmptyWindow>)>> = const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn detach_live_tab(id: u64, pos: POINT) {
+    let Some(source) = SHARED_HWND.with(|s| s.borrow().clone()) else {
+        return;
+    };
+    let (tx, rx) = mpsc::channel();
+    if DETACHING.with(|d| {
+        let mut pending = d.borrow_mut();
+        if pending.iter().any(|(tab, _)| *tab == id) {
+            return false;
+        }
+        pending.push((id, rx));
+        true
+    }) {
+        spawn_window_impl(Some((pos, source, tx)));
+    }
+}
+
+pub(super) fn finish_detach() {
+    let mut ready = Vec::new();
+    DETACHING.with(|pending| {
+        pending.borrow_mut().retain(|(id, rx)| match rx.try_recv() {
+            Ok(window) => {
+                ready.push((*id, window));
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        })
+    });
+    for (id, window) in ready {
+        let raw = *window.0.lock().unwrap();
+        if let Some(raw) = raw {
+            let hwnd = HWND(raw as _);
+            if transfer::send(id, hwnd, 0) {
+                unsafe {
+                    let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindowAsync(
+                        hwnd,
+                        windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn spawn_window_impl(detach: Option<(POINT, SharedHwnd, mpsc::Sender<EmptyWindow>)>) {
+    if let Err(err) = std::thread::Builder::new()
         .name("mica-window".into())
         .spawn(move || unsafe {
             let settings = load_settings();
             let hinstance = HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW").0);
-            if let Some((_hwnd, hwnd_slot)) =
-                bootstrap_window(hinstance, &settings, false, seed, None)
-            {
-                message_loop(hwnd_slot);
+            let window = bootstrap_window(
+                hinstance,
+                &settings,
+                false,
+                detach.as_ref().map(|d| d.0),
+                None,
+            );
+            if let Some((_, source, tx)) = detach {
+                if let Some((_, slot)) = &window {
+                    let _ = tx.send(EmptyWindow(slot.clone()));
+                }
+                drop(tx);
+                if let Some(raw) = *source.lock().unwrap() {
+                    let _ = PostMessageW(
+                        Some(HWND(raw as _)),
+                        WM_APP_DETACH_READY,
+                        WPARAM(0),
+                        LPARAM(0),
+                    );
+                }
+            }
+            if let Some((_, slot)) = window {
+                message_loop(slot);
             }
         })
-        .expect("spawn window thread");
+    {
+        eprintln!("could not start window thread: {err}");
+        finish_detach();
+    }
 }
 
 /// #59 非关键初始化(首帧后一拍,主线程):孤儿清理 / jumplist COM /
@@ -695,7 +863,7 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
     phase("step5b: atlas released");
     crate::app::quickterm::forget_state();
     phase("step5c: qt state forgotten");
-    orphan::clear_sessions_for_exit(); // 干净退出:本进程注册表条目全清(T02)
+    DETACHING.with(|pending| pending.borrow_mut().clear());
     phase("step5d: registry cleared");
     let (ok, fallback, inflight, degraded) = lifecycle::reaper_stats();
     eprintln!(
@@ -703,4 +871,42 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
         pty_bridge::reserved_bytes(),
         exit_t0.elapsed().as_millis()
     );
+}
+
+thread_local! {
+    static INITIAL_REQUEST: RefCell<Option<IpcRequest>> = const {RefCell::new(None)};
+    static INITIAL_RESPONSE: RefCell<Option<IpcResponse>> = const {RefCell::new(None)};
+    static INITIAL_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};
+}
+pub(super) fn spawn_controlled_window(
+    req: IpcRequest,
+    deadline: std::time::Instant,
+) -> IpcResponse {
+    let id = req.id;
+    let (tx, rx) = mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .name("mica-window".into())
+        .spawn(move || unsafe {
+            if std::time::Instant::now() >= deadline {
+                return;
+            }
+            INITIAL_REQUEST.with(|r| *r.borrow_mut() = Some(req));
+            INITIAL_DEADLINE.set(Some(deadline));
+            let settings = load_settings();
+            let hinstance = HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW").0);
+            let window = bootstrap_window(hinstance, &settings, false, None, None);
+            let response = INITIAL_RESPONSE
+                .with(|r| r.borrow_mut().take())
+                .unwrap_or_else(|| IpcResponse::error(id, IpcError::SpawnFailed));
+            let _ = tx.try_send(response);
+            if let Some((_, slot)) = window {
+                message_loop(slot);
+            }
+        })
+        .is_err()
+    {
+        return IpcResponse::error(id, IpcError::SpawnFailed);
+    }
+    rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+        .unwrap_or_else(|_| IpcResponse::error(id, IpcError::Timeout))
 }

@@ -50,8 +50,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WM_ERASEBKGND, WM_GETOBJECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_PAINT,
-    WM_RBUTTONDOWN, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
-    WS_OVERLAPPEDWINDOW,
+    WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
+    WM_THEMECHANGED, WM_TIMER, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTCLIENT, HTCLOSE, HTLEFT, HTMAXBUTTON,
@@ -65,6 +65,10 @@ use windows::core::{HSTRING, PCWSTR, w};
 const WM_APP_RENDER: u32 = 0x8000 + 1;
 const WM_APP_CONFIG: u32 = 0x8000 + 2;
 const WM_APP_IPC: u32 = 0x8000 + 3;
+const WM_APP_TRANSFER: u32 = 0x8004;
+const WM_APP_CLOSE_EMPTY: u32 = 0x8005;
+const WM_APP_DETACH_READY: u32 = 0x8006;
+const WM_APP_WINDOW_IPC: u32 = 0x8007;
 /// watch/转发线程共持的窗口句柄哨兵,唯一语义是"窗口是否存活":退出序第一
 /// 步统一落 None,两个后台线程自此不再向窗口投递消息;Post 到死句柄本就无害,
 /// 纪律照守。存裸 isize 而非 HWND——windows-rs 的句柄包着 *mut c_void,不是
@@ -76,6 +80,7 @@ use config::{ReloadHandle, load_settings, reload_config, spawn_config_watcher};
 
 mod clipboard;
 pub(crate) mod crash;
+pub(crate) mod events;
 mod input;
 pub(crate) mod ipc;
 mod jumplist;
@@ -88,9 +93,12 @@ pub(crate) mod pty_bridge;
 pub(crate) mod quickterm;
 mod render;
 mod strip;
+mod tab_drag;
 mod tabs;
+mod transfer;
 pub mod uia;
 mod window;
+mod window_ipc;
 pub mod window_registry; // pub:tests 直入(真窗口生命周期回归,T04)
 
 use input::*;
@@ -106,7 +114,7 @@ thread_local! {
     static GPU: RefCell<Option<WindowGpu>> = const { RefCell::new(None) };
     static TABS: RefCell<Vec<TabState>> = const { RefCell::new(Vec::new()) };
     static ACTIVE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    static NEXT_TAB_ID: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+
     /// SharedHwnd 的全局副本:NewTab 动作要起新 forwarder,而 hwnd 哨兵
     /// 只在 run() 手里有——建池时存一份进 TLS(与窗口同生命周期)
     static SHARED_HWND: RefCell<Option<SharedHwnd>> = const { RefCell::new(None) };
@@ -218,6 +226,15 @@ thread_local! {
     static CURSOR_BLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 拖选中(WM_LBUTTONDOWN 起、WM_LBUTTONUP 止)
     static MOUSE_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 拖选中光标的客户区坐标(WM_MOUSEMOVE 每次刷新;边缘自动滚动
+    /// 定时器(id 9)按它与焦点 pane 边缘的溢出量决定滚动方向与速度)
+    static DRAG_SEL_POS: std::cell::Cell<(i32, i32)> =
+        const { std::cell::Cell::new((0, 0)) };
+    /// 边缘滚动定时器(id 9)武装标记:Win32 对同 ID 重复 SetTimer 会把
+    /// 倒计时清零重置——拖选中鼠标在窗外微动(高回报率鼠标 1-8ms/帧)
+    /// 会持续重置 40ms 节拍导致定时器饥饿("动着不滚,手停才滚"),
+    /// 必须像输入续灌定时器一样按武装态去重
+    static EDGE_SCROLL_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// hover 追踪已武装(TrackMouseEvent 每 hover 会话只需请求一次)
     static HOVER_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 标签溢出滚动(T8):向左滚过的标签数
@@ -232,9 +249,8 @@ thread_local! {
     /// None = 光标不在路径上(WM_MOUSEMOVE 每次刷新,替代 300ms 气泡)
     static HOVER_PATH: RefCell<Option<PathHover>> =
         const { RefCell::new(None) };
-    /// #58 悬停反色动画相位(0 = 2px 下划线,1 = 整块):进入/换路径时
-    /// 归零,timer 5 推进(120ms ease-out)——"从下划线滑成整块"
-    static HOVER_ANIM: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    static UNFOCUSED_SPLIT_OPACITY: std::cell::Cell<f32> =
+        std::cell::Cell::new(Settings::default().unfocused_split_opacity);
     /// strip 悬停态(2026-10 UI 对标):标签/加号/caption 按钮的反馈
     /// (const 初始化用字面量——Default::default 不是 const fn)
     static HOVER_STRIP: std::cell::Cell<mica_render::frame::StripHover> = const {
@@ -281,8 +297,16 @@ struct WindowGpu {
 pub(crate) use pty_bridge::{PtyBacklog, WriteQueue};
 
 /// 单个标签的终端态:GPU 以外的一切(M1 时代的 Terminal 字段原样)。
-pub(crate) struct Terminal {
+pub(crate) struct Terminal<R = DwriteRouter> {
     term: Surface,
+    pane_id: u64,
+    initial_cwd: Option<String>,
+    extra_env: std::collections::BTreeMap<String, String>,
+    badge: Option<mica_core::ipc::PaneBadge>,
+    observed_cwd: Option<String>,
+    observed_prompt: (mica_core::ipc::PromptState, Option<i32>),
+    observed_title: String,
+    output_pending: bool,
     /// 会话(控制面:kill/resize/轮询,全在 UI 线程;写端经
     /// writer_handle 分发给 writer 线程——锁分离,复核 3)
     session: PtySession,
@@ -299,7 +323,7 @@ pub(crate) struct Terminal {
     input_stage: pty_bridge::InputStage,
     /// 当前会话代(与 pty_buf 同源;重启递增,转发线程/写队列据此弃旧)
     session_gen: u64,
-    router: DwriteRouter,
+    router: R,
     metrics: FontMetrics,
     /// 配置合成出的调色板:渲染实例着色与 OSC 4/10/11/12 应答同源(T2 Settings)
     palette: Palette,
@@ -314,7 +338,7 @@ pub(crate) struct Terminal {
     /// (用户实报),strip 文字改 9.5pt 等宽(族链仍随配置)——与终端
     /// 路由共享图集(单 draw 单纹理约束)。放 Terminal 是渲染借用拓扑
     /// 需要(draw 时与 router 同一借用链)
-    strip_router: Option<DwriteRouter>,
+    strip_router: Option<R>,
     /// 上次消费的图集布局版本(grow 重排即变)——变了必须 force_full
     /// 重建行实例,否则旧 UV 指向重排后的错误条目(一块一块根因)
     last_atlas_ver: u64,
@@ -331,28 +355,29 @@ pub(crate) struct Terminal {
 struct ClosedTab {
     shell: String,
     cwd: Option<String>,
+    extra_env: std::collections::BTreeMap<String, String>,
     title: String,
     color: Option<[u8; 3]>,
 }
 
 /// 标签池条目:pane 池 + 布局树 + 池簿记(T7 分屏)。
-struct TabState {
+struct TabState<R = DwriteRouter> {
     /// OSC 0 标题(strip 显示;shell 未设时用占位)
     title: String,
     /// #87 自定义色(标签顶部 2px 色条;None = 无)
     color: Option<[u8; 3]>,
     /// 后台标签有未渲染数据(D18:feed 照跑,渲染跳过)
     dirty: bool,
-    panes: Vec<PaneState>,
+    panes: Vec<PaneState<R>>,
     layout: mica_core::layout::Layout,
     /// focused pane 在 panes 里的下标
     focused: usize,
 }
 
 /// 单个 pane:Terminal + 全局 pane id(转发线程 WPARAM 用)。
-struct PaneState {
+struct PaneState<R = DwriteRouter> {
     id: u64,
-    terminal: Terminal,
+    terminal: Terminal<R>,
 }
 
 impl TabState {
@@ -438,10 +463,89 @@ pub(crate) fn spawn_qt_forwarder(
         .expect("spawn qt forwarder");
 }
 
+/// 武装拖选边缘自动滚动(id 9,40ms 一拍)。幂等:已武装时不重设
+/// 节拍——重复 SetTimer 会清零倒计时,见 EDGE_SCROLL_ARMED 注释。
+fn arm_edge_scroll(hwnd: HWND) {
+    if EDGE_SCROLL_ARMED.with(|a| a.replace(true)) {
+        return;
+    }
+    // SAFETY: 目标是本线程窗口
+    unsafe {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 9, 40, None);
+    }
+}
+
+/// 解除边缘自动滚动(幂等)。回到 pane 内/松手/失捕获/每拍条件失效
+/// 四处统一走这里,保证任何路径都不留失控定时器。
+fn disarm_edge_scroll(hwnd: HWND) {
+    if !EDGE_SCROLL_ARMED.with(|a| a.replace(false)) {
+        return;
+    }
+    // SAFETY: 目标是本线程窗口
+    unsafe {
+        windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 9).ok();
+    }
+}
+
 /// 输入约定(见 mica_core::input 文档):Enter/Tab/Esc/Backspace/普通字符走
 /// WM_CHAR;方向/编辑键没有字符事件,走 WM_KEYDOWN 的 VK 映射。
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
+        tab_drag::PREVIEW => tab_drag::preview(hwnd, wparam.0 != 0, lparam),
+        windows::Win32::UI::WindowsAndMessaging::WM_MOVING => {
+            set_window_dragging(true);
+            tab_drag::native_move(hwnd, false);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => {
+            tab_drag::native_move(hwnd, true);
+            set_window_dragging(false);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED if DRAG_TAB.get().is_some() => {
+            tab_drag::cancel();
+            draw_frame();
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
+            // 拖选途中丢捕获(Alt+Tab/失焦):按下语义随捕获一起终止,
+            // 边缘滚动定时器必须立即解除,否则切窗后仍持续滚动
+            MOUSE_DOWN.with(|m| m.set(false));
+            disarm_edge_scroll(hwnd);
+            cancel_search_press();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_KEYDOWN if wparam.0 == 0x1b && DRAG_TAB.get().is_some() => {
+            tab_drag::cancel();
+            KEYMAP_ATE_CHAR.set(true);
+            let _ = ReleaseCapture();
+            draw_frame();
+            LRESULT(0)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_CONTEXTMENU => {
+            let (x, y) = mouse_xy(lparam);
+            let mut pt = windows::Win32::Foundation::POINT { x, y };
+            if x == -1 && y == -1 {
+                let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+            }
+            let mut local = pt;
+            let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut local);
+            let tab = match strip_hit(local.x, local.y) {
+                Some(mica_render::frame::StripTabHit::Tab(i)) => Some(i),
+                _ if TAB_COUNT.get() == 1
+                    && local.y >= 0
+                    && (local.y as f32) < strip_metrics().title_h =>
+                {
+                    Some(0)
+                }
+                _ => None,
+            };
+            if let Some(i) = tab {
+                tab_drag::menu(hwnd, i, pt);
+                return LRESULT(0);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_GETOBJECT => {
             if let Some(r) = uia::handle_getobject(hwnd, wparam, lparam) {
                 return r;
@@ -459,6 +563,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 聚焦相位(2026-10-12):失焦洗白不再跳变——设目标后由
             // timer 5 以 150ms 渐近(wparam 低 16 位 0 = WA_INACTIVE)
             let active = (wparam.0 & 0xffff) != 0;
+            if active {
+                window_ipc::clear_active_attention();
+            }
             FOCUS_TARGET.with(|t| t.set(if active { 1.0 } else { 0.0 }));
             let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 5, 15, None);
             DefWindowProcW(hwnd, msg, wparam, lparam)
@@ -730,6 +837,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDOWN => {
             let (px, py) = mouse_xy(lparam);
+            if search_press(hwnd, px, py) {
+                return LRESULT(0);
+            }
             // strip 区(T7):命中标签则切换、+ 新建、箭头步进滚动(#39)
             match strip_hit(px, py) {
                 Some(mica_render::frame::StripTabHit::Tab(idx)) => {
@@ -747,14 +857,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let local = px as f32 + shift
                         - mica_render::frame::tabs_x0(&sm)
                         - idx as f32 * (w + sm.tab_gap);
-                    if n > 1 && local >= w - sm.tab_close_w {
+                    if local >= 0.0 && local < sm.tab_close_w {
                         close_tab(idx);
                         return LRESULT(0);
                     }
                     switch_tab(idx);
                     // 按下即捕获,挤压式拖拽换序(× 区不进);手粘光标
-                    if n > 1 {
-                        DRAG_TAB.with(|d| d.set(Some(idx)));
+                    {
+                        tab_drag::begin(idx);
                         DRAG_SLOT.with(|s| s.set(idx));
                         let span = w + sm.tab_gap;
                         let local = px.max(0) as f32 + shift;
@@ -762,6 +872,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         DRAG_X.with(|x| x.set(idx as f32 * span));
                         CAPS_T0.with(|t| t.set(-1.0)); // 切换滑移让位给手粘光标
                         let _ = SetCapture(hwnd);
+                        draw_frame();
                     }
                     return LRESULT(0);
                 }
@@ -829,6 +940,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         && pos != tab.focused
                     {
                         tab.focused = pos;
+                        if let Some(t) = tab.active_pane() {
+                            window_ipc::clear_attention(t);
+                        }
                         for p in tab.panes.iter_mut() {
                             p.terminal.force_full = true;
                         }
@@ -840,8 +954,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             py as f32 - r.y,
                             &t.metrics,
                             offset,
+                            t.rows as usize,
                         );
-                        if mods.shift && t.term.selection_range().is_some() {
+                        // Shift+Click 扩选依据"锚点存在"而非"已形成非空
+                        // 范围":单击落下的零宽锚点 to_range 为 None,若以
+                        // range 判定,滚屏后的 Shift+Click 会重开新选区而
+                        // 不是从锚点扩选
+                        if mods.shift && t.term.has_selection() {
                             t.term.selection_update(point, side);
                         } else {
                             // Windows 三击序:DOWN → UP → DBLCLK → UP → DOWN(第 3 下在此)
@@ -884,31 +1003,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if let Some(di) = DRAG_TAB.with(std::cell::Cell::get) {
                 let px = (lparam.0 & 0xffff) as u16 as i16 as i32;
                 let py = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
-                // #35 tear-off(软):拖出标签行(上越窗顶 / 下入内容区)即
-                // 撕开——原标签关、独立新窗(同 shell/cwd/标题)。进程不
-                // 迁移(COM/TLS !Send),软撕开续工作流
-                if py < -20 || py > strip_h() as i32 + 40 {
-                    let seed = TABS.with(|tabs| {
-                        tabs.borrow().get(di).map(|t| {
-                            (
-                                t.panes
-                                    .first()
-                                    .map(|p| p.terminal.shell.clone())
-                                    .unwrap_or_else(|| launch_command(None)),
-                                t.panes
-                                    .first()
-                                    .and_then(|p| p.terminal.term.cwd().map(str::to_string)),
-                                t.title.clone(),
-                            )
-                        })
-                    });
-                    DRAG_TAB.with(|d| d.set(None));
+                if !tab_drag::owns(di) {
+                    tab_drag::cancel();
                     let _ = ReleaseCapture();
-                    if let Some((shell, cwd, title)) = seed {
-                        close_tab(di);
-                        spawn_window_tear(shell, cwd, title);
-                        return LRESULT(0);
-                    }
+                    draw_frame();
+                    return LRESULT(0);
+                }
+                if tab_drag::track(hwnd, px, py) {
+                    return LRESULT(0);
                 }
                 let sm = strip_metrics();
                 let area_w = GPU
@@ -1007,12 +1109,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     && let Some(t) = tab.pane_by_id(pid).map(|p| &mut p.terminal)
                 {
                     let offset = t.term.display_offset();
-                    let (point, side) =
-                        px_to_buffer_point(px as f32 - r.x, py as f32 - r.y, &t.metrics, offset);
+                    let (point, side) = px_to_buffer_point(
+                        px as f32 - r.x,
+                        py as f32 - r.y,
+                        &t.metrics,
+                        offset,
+                        t.rows as usize,
+                    );
                     t.term.selection_update(point, side);
                     t.force_full = true;
                 }
             });
+            // 拖选边缘自动滚动:光标悬到焦点 pane 上/下边缘外才武装
+            // 定时器(约 40ms 一拍);回到 pane 内即刻解除,空闲零开销。
+            // 走到这里的都是本地拖选——捕获上报与标签拖拽已提前返回。
+            DRAG_SEL_POS.with(|p| p.set((px, py)));
+            let focused = TABS.with(|tabs| {
+                tabs.borrow()
+                    .get(ACTIVE.get())
+                    .and_then(|tab| tab.active_pane_id())
+                    .and_then(|pid| rects.iter().find(|(id, _)| *id == pid).map(|(_, r)| *r))
+            });
+            if let Some(r) = focused {
+                if edge_scroll_lines(py as f32, r.y, r.h) != 0 {
+                    arm_edge_scroll(hwnd);
+                } else {
+                    disarm_edge_scroll(hwnd);
+                }
+            }
             draw_frame();
             LRESULT(0)
         }
@@ -1152,9 +1276,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_LBUTTONUP => {
+            let (px, py) = mouse_xy(lparam);
+            if search_release(px, py) {
+                return LRESULT(0);
+            }
             MOUSE_DOWN.with(|m| m.set(false));
+            // 松手必停:边缘自动滚动定时器立刻解除,不留惯性
+            disarm_edge_scroll(hwnd);
             // 拖拽换序提交:被拖标签从原位拔出插入目标槽,活跃跟过去
             if let Some(di) = DRAG_TAB.with(std::cell::Cell::take) {
+                let (x, y) = mouse_xy(lparam);
+                let external = !tab_drag::owns(di) || tab_drag::drop_external(hwnd, di, x, y);
+                if external {
+                    tab_drag::cancel();
+                    let _ = ReleaseCapture();
+                    draw_frame();
+                    return LRESULT(0);
+                }
                 let slot = DRAG_SLOT.with(std::cell::Cell::get);
                 if slot != di {
                     TABS.with(|tabs| {
@@ -1194,6 +1332,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONDBLCLK => {
             let (px, py) = mouse_xy(lparam);
+            if search_press(hwnd, px, py) {
+                return LRESULT(0);
+            }
+            let (px, py) = mouse_xy(lparam);
             // 双击记位(供随后 450ms 内第三下 WM_LBUTTONDOWN 升格行选择);
             // 连续第二次双击也兼容升格行选择
             let ty = LAST_DBLCLK.with_borrow_mut(|l| {
@@ -1221,12 +1363,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         && let Some(index) = tab.panes.iter().position(|p| p.id == pane_id)
                     {
                         tab.focused = index;
+                        if let Some(t) = tab.active_pane() {
+                            window_ipc::clear_attention(t);
+                        }
                         let t = &mut tab.panes[index].terminal;
                         let (point, side) = px_to_buffer_point(
                             px as f32 - rect.x,
                             py as f32 - rect.y,
                             &t.metrics,
                             t.term.display_offset(),
+                            t.rows as usize,
                         );
                         t.term.selection_begin(ty, point, side);
                         t.force_full = true;
@@ -1401,10 +1547,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // 消息循环,DSR 应答/输入不被长批饿死)
                 // T08 批预算:单批 ≤256 KiB;drain_batch 内部完成
                 // "清标记→复查→补通知"的防丢唤醒契约(含续批自唤醒)
-                let Some(bytes) = t.pty_buf.drain_batch(pty_bridge::UI_BATCH_BYTES) else {
-                    return; // 积压的重复唤醒:缓冲已被上一条取空,免重绘
-                };
-                t.term.feed(&bytes);
+                let pending = std::mem::take(&mut t.output_pending);
+                let bytes = t.pty_buf.drain_batch(pty_bridge::UI_BATCH_BYTES);
+                if bytes.is_none() && !pending {
+                    return;
+                }
+                if let Some(bytes) = bytes {
+                    t.term.feed(&bytes);
+                }
                 flush_input(t);
 
                 // 钉在历史区时仍有输出:保守全量(滚动期间通常无输出,量小)
@@ -1423,7 +1573,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // 2026 同步输出(D29):持帧只跳 draw,数据已照 feed,不丢。
                 // 先取状态到局部再写 guard,避开 t(&mut 借用)与 guard 交叉
                 // 全部 t 状态先取局部(t 是 guard 的 &mut,不再交叉借用 guard
-                let title_opt: Option<String> = t.term.take_title();
+                let title_opt: Option<String> = window_ipc::observe_output(t)
+                    .or_else(|| pending.then(|| t.observed_title.clone()));
                 // OSC 133 行属性表(D37):core 持久累积(上限内),app 不再
                 // 排空;jump(T2)与 exit 状态点(T3)经 shell_marks() 消费
                 let sync_open = t.term.sync_output_active();
@@ -1498,8 +1649,64 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_TIMER => {
             // id 分流:2 = 2026 同步安全阀(D29);1 = 光标闪烁(D20);
             // 3 = 子进程退出轮询(M5b/T3);4 = 合帧去抖到期(WM_APP_RENDER);
-            // 5 = strip 动画步进(focus 相位/胶囊滑移,2026-10-12)
+            // 5 = strip 动画步进(focus 相位/胶囊滑移,2026-10-12);
+            // 9 = 拖选边缘自动滚动(光标悬在 pane 边缘外期间按拍推进)
             match wparam.0 {
+                9 => {
+                    // 每拍复查前置条件:本地拖选中(非捕获上报、非标签
+                    // 拖拽)且光标确实在边缘外;任一不满足即自解除武装。
+                    // 滚到历史顶/底后 offset 不再变化——不更新选区也不
+                    // 重绘(选区列向变化由 WM_MOUSEMOVE 实时推进),
+                    // 避免 25fps 空转全量重绘;此时同样解除武装,待下一
+                    // 次 MOUSEMOVE 再按需重武装
+                    let (sx, sy) = DRAG_SEL_POS.with(std::cell::Cell::get);
+                    let mut scrolled = false;
+                    if MOUSE_DOWN.with(std::cell::Cell::get)
+                        && !MOUSE_CAPTURED.with(std::cell::Cell::get)
+                        && DRAG_TAB.with(std::cell::Cell::get).is_none()
+                    {
+                        let rects = active_pane_rects();
+                        TABS.with(|tabs| {
+                            let mut guard = tabs.borrow_mut();
+                            let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+                                return;
+                            };
+                            let Some(pid) = tab.active_pane_id() else {
+                                return;
+                            };
+                            let Some((_, r)) = rects.iter().find(|(id, _)| *id == pid) else {
+                                return;
+                            };
+                            let lines = edge_scroll_lines(sy as f32, r.y, r.h);
+                            if lines == 0 {
+                                return;
+                            }
+                            if let Some(t) = tab.pane_by_id(pid).map(|p| &mut p.terminal) {
+                                let prev_offset = t.term.display_offset();
+                                t.term.scroll_display(ScrollCommand::Delta(lines));
+                                if t.term.display_offset() == prev_offset {
+                                    return;
+                                }
+                                scrolled = true;
+                                let offset = t.term.display_offset();
+                                let (point, side) = px_to_buffer_point(
+                                    sx as f32 - r.x,
+                                    sy as f32 - r.y,
+                                    &t.metrics,
+                                    offset,
+                                    t.rows as usize,
+                                );
+                                t.term.selection_update(point, side);
+                                t.force_full = true;
+                            }
+                        });
+                    }
+                    if scrolled {
+                        draw_frame();
+                    } else {
+                        disarm_edge_scroll(hwnd);
+                    }
+                }
                 8 => {
                     // T08 三次返工:输入续灌心跳(真实接线——shell 静默时
                     // WM_APP_RENDER 不来,这是欠账唯一推进者;覆盖全部 pane)
@@ -1637,17 +1844,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 最大化态拖 caption = 还原并继续拖(#34):无边框窗 DefWindowProc
             // 不自动还原,手动 SC_RESTORE 后进入移动循环(SC_MOVE|HTCAPTION,
             // Chrome 同款手法)。还原位置暂取旧矩形(光标跟随重定位留打磨)
-            if wparam.0 as u32 == HTCAPTION
-                && windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool()
-            {
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_SYSCOMMAND,
-                    Some(WPARAM(SC_RESTORE as usize)),
-                    Some(LPARAM(0)),
-                );
-                let _ = SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(0xF012)), Some(lparam));
-                return LRESULT(0);
+            if wparam.0 as u32 == HTCAPTION {
+                set_window_dragging(true);
+                let result = if windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_SYSCOMMAND,
+                        Some(WPARAM(SC_RESTORE as usize)),
+                        Some(LPARAM(0)),
+                    );
+                    SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(0xF012)), Some(lparam))
+                } else {
+                    DefWindowProcW(hwnd, msg, wparam, lparam)
+                };
+                // Also restore after a simple press or Esc-cancelled move.
+                set_window_dragging(false);
+                return result;
             }
             // 系统按钮(T8):SC 命令驱动最小化/最大化;关闭走销毁路径
             match wparam.0 as u32 {
@@ -1700,6 +1912,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
+        WM_APP_WINDOW_IPC => {
+            window_ipc::drain(hwnd);
+            LRESULT(0)
+        }
         WM_APP_IPC => {
             // IPC 客户端请求(M3a → T06):主线程排空消息队列,逐条应用并
             // **应答**(请求带单槽回复通道,服务端在管道上等这个响应)
@@ -1724,6 +1940,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = ValidateRect(Some(hwnd), None);
             LRESULT(0)
         }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            if config::system_theme_changed() {
+                let _ = PostMessageW(Some(hwnd), WM_APP_CONFIG, WPARAM(0), LPARAM(0));
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_APP_TRANSFER => {
+            transfer::receive(hwnd, wparam.0, lparam.0 as usize);
+            LRESULT(0)
+        }
+        WM_APP_CLOSE_EMPTY => {
+            if TABS.with(|t| t.borrow().is_empty()) {
+                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_APP_DETACH_READY => {
+            window::finish_detach();
+            LRESULT(0)
+        }
         WM_APP_CONFIG => {
             // 配置热重载(watch 线程去抖后投递);主线程执行,失败保旧
             reload_config(hwnd);
@@ -1743,6 +1979,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let slot = SHARED_HWND
                 .with(|s| s.borrow().clone())
                 .unwrap_or_else(|| Arc::new(Mutex::new(Some(hwnd.0 as isize))));
+            window_ipc::unregister(hwnd);
             window_registry::unregister(&slot);
             WINDOW_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             PostQuitMessage(0);
@@ -1755,116 +1992,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 /// T06:应用一条 IPC 请求并生成应答。参数校验在这里(服务端只挡未知
 /// op);send-text 成功仅承诺字节写入 PTY——不承诺 shell 执行完毕。
 unsafe fn apply_ipc_request(hwnd: HWND, req: &IpcRequest) -> Option<IpcResponse> {
-    match req.op.as_str() {
-        "activate" => Some(IpcResponse::applied(req.id)),
-        // new-window 是异步派发(窗口线程创建),此刻无法确知创建结果——
-        // 如实回 Queued(复核 3:仅派发线程不得回 Applied)
-        "new-window" => {
-            spawn_window(None);
-            Some(IpcResponse::queued(req.id))
-        }
-        "new-tab" => {
-            if let Some(fs) = req.font_size
-                && (!fs.is_finite() || !(6.0..=72.0).contains(&fs))
-            {
-                return Some(IpcResponse::error(req.id, IpcError::BadFontSize));
-            }
-            if let Some(profile) = req.profile.as_deref() {
-                let known = mica_core::profile::cached_profiles()
-                    .iter()
-                    .any(|p| p.name.eq_ignore_ascii_case(profile));
-                if !known {
-                    return Some(IpcResponse::error(req.id, IpcError::BadProfile));
-                }
-            }
-            // 真实结果(复核 3):创建失败(DEGRADED/spawn 失败)回错误,
-            // 不再假报 Applied
-            Some(
-                match start_tab_with_profile(hwnd, req.profile.as_deref(), req.font_size) {
-                    true => IpcResponse::applied(req.id),
-                    false if !lifecycle::spawn_capacity_ok() => {
-                        IpcResponse::error(req.id, IpcError::Degraded)
-                    }
-                    false => IpcResponse::error(req.id, IpcError::SpawnFailed),
-                },
-            )
-        }
-        "send-text" => send_text_ipc(req),
-        // 服务端已挡未知 op;防御性兜底
-        _ => Some(IpcResponse::error(req.id, IpcError::UnknownOp)),
-    }
-}
-
-/// send-text 的 IPC 语义(四轮返工复核 1/5):**UI 只做一次非阻塞接收**
-/// (stage_into,零等待)——窗口线程绝不阻塞在排水上;期间输入、关闭、
-/// 绘制与续灌定时器照常(生产入口回归见 input_flow_gui.rs 的
-/// saturated_send_keeps_window_responsive)。
-/// - Accepted → Applied(字节全部在写队列,writer 将写出)。
-/// - Debt → **Queued**:字节已接收、仍会随 writer 排水写出(心跳
-///   续灌推进,与客户端是否等待无关);不承诺 Applied,也绝不取消
-///   ——CLI 文案明示"已接收仍在推进,勿盲目重发"。等待/完成不在
-///   窗口线程上发生。
-/// - RejectedOverflow/Closed → 精确错误码(input_overflow/pty_write),
-///   事务零副作用(未接收任何字节)。
-fn send_text_ipc(req: &IpcRequest) -> Option<IpcResponse> {
-    let bytes = req.text.clone().unwrap_or_default().into_bytes();
-    let payload_for = |t: &mut Terminal| -> Vec<u8> {
-        if t.term.bracketed_paste_active() {
-            let mut w = b"\x1b[200~".to_vec();
-            w.extend_from_slice(&bytes);
-            w.extend_from_slice(b"\x1b[201~");
-            w
-        } else {
-            bytes.clone()
-        }
-    };
-    match req.tab {
-        Some(-1) => {
-            // QT:所属续灌调度 = QT id 7;错误码精确区分三种拒绝
-            if !quickterm::exists() {
-                return Some(IpcResponse::error(req.id, IpcError::BadTarget));
-            }
-            match quickterm::accept_qt(&bytes) {
-                pty_bridge::InputFlow::Accepted => Some(IpcResponse::applied(req.id)),
-                pty_bridge::InputFlow::Debt(_) => Some(IpcResponse::queued(req.id)),
-                pty_bridge::InputFlow::RejectedOverflow => {
-                    Some(IpcResponse::error(req.id, IpcError::InputOverflow))
-                }
-                pty_bridge::InputFlow::RejectedClosed => {
-                    Some(IpcResponse::error(req.id, IpcError::PtyWrite))
-                }
-            }
-        }
-        target => {
-            let flow = TABS.with(|tabs| {
-                let mut guard = tabs.borrow_mut();
-                let t = match target {
-                    Some(n) if n >= 0 => {
-                        guard.get_mut(n as usize).and_then(|tab| tab.active_pane())
-                    }
-                    _ => guard
-                        .get_mut(ACTIVE.get())
-                        .and_then(|tab| tab.active_pane()),
-                };
-                let t = t?;
-                let payload = payload_for(t);
-                Some(stage_input(t, &payload)) // stage_input 内武装主窗 id 8
-            });
-            let Some(flow) = flow else {
-                return Some(IpcResponse::error(req.id, IpcError::BadTarget));
-            };
-            Some(match flow {
-                pty_bridge::InputFlow::Accepted => IpcResponse::applied(req.id),
-                pty_bridge::InputFlow::Debt(_) => IpcResponse::queued(req.id),
-                pty_bridge::InputFlow::RejectedOverflow => {
-                    IpcResponse::error(req.id, IpcError::InputOverflow)
-                }
-                pty_bridge::InputFlow::RejectedClosed => {
-                    IpcResponse::error(req.id, IpcError::PtyWrite)
-                }
-            })
-        }
-    }
+    Some(window_ipc::apply(hwnd, req))
 }
 
 /// 粘贴入口(复核 3/4):**与提交同一个事务组件**——`stage_into`
@@ -1930,9 +2058,47 @@ mod tests {
             ascent: 15.0,
             descent: 5.0,
         };
-        let (point, _) = super::px_to_buffer_point(25.0, 25.0, &metrics, 5);
+        let (point, _) = super::px_to_buffer_point(25.0, 25.0, &metrics, 5, 3);
         assert_eq!(point.column.0, 2);
         assert_eq!(point.line.0, -4);
+    }
+
+    #[test]
+    fn pointer_below_pane_clamps_to_last_visible_row() {
+        // 拖出 pane 底缘(捕获期间坐标可越界):行号必须钳在末行,
+        // 否则选区端点被送到不存在的 buffer 行
+        let metrics = mica_render::font::metrics::FontMetrics {
+            cell_width: 10.0,
+            line_height: 20.0,
+            ascent: 15.0,
+            descent: 5.0,
+        };
+        let (point, _) = super::px_to_buffer_point(25.0, 999.0, &metrics, 0, 3);
+        assert_eq!(point.line.0, 2, "钳到末行(视口 3 行)");
+        let (point, _) = super::px_to_buffer_point(25.0, -40.0, &metrics, 0, 3);
+        assert_eq!(point.line.0, 0, "上缘夹 0 保持原语义");
+        // rows 下限防御:0 行视口也不 panic
+        let (point, _) = super::px_to_buffer_point(25.0, 999.0, &metrics, 0, 0);
+        assert_eq!(point.line.0, 0);
+    }
+
+    #[test]
+    fn edge_scroll_lines_tiers_by_overshoot_and_direction() {
+        let (y, h) = (100.0, 300.0);
+        // 退化矩形(高度非正)一律不滚
+        assert_eq!(super::edge_scroll_lines(50.0, y, 0.0), 0);
+        assert_eq!(super::edge_scroll_lines(50.0, y, -10.0), 0);
+        // pane 内:不滚
+        assert_eq!(super::edge_scroll_lines(100.0, y, h), 0);
+        assert_eq!(super::edge_scroll_lines(399.9, y, h), 0);
+        // 上边缘外:正值(向历史),分级 1/3/6
+        assert_eq!(super::edge_scroll_lines(80.0, y, h), 1, "浅溢出 1 行/拍");
+        assert_eq!(super::edge_scroll_lines(10.0, y, h), 3, "中溢出 3 行/拍");
+        assert_eq!(super::edge_scroll_lines(-50.0, y, h), 6, "深溢出 6 行/拍");
+        // 下边缘外:负值(向底部),同分级
+        assert_eq!(super::edge_scroll_lines(410.0, y, h), -1);
+        assert_eq!(super::edge_scroll_lines(480.0, y, h), -3);
+        assert_eq!(super::edge_scroll_lines(600.0, y, h), -6);
     }
 
     #[test]
@@ -1969,7 +2135,7 @@ mod tests {
         );
         assert!(super::path_hover_rect(hover, 99, pane, &metrics, 3, 3).is_none());
         let (point, _) =
-            super::px_to_buffer_point(rect.x - pane.x + 1.0, rect.y - pane.y + 1.0, &metrics, 3);
+            super::px_to_buffer_point(rect.x - pane.x + 1.0, rect.y - pane.y + 1.0, &metrics, 3, 3);
         assert_eq!((point.line.0, point.column.0), (-2, start));
         assert_eq!(
             super::normalize_path_token("https://example.test/a.rs"),
