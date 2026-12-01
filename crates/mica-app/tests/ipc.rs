@@ -1377,3 +1377,152 @@ fn concurrent_first_launches_share_an_instance_without_losing_a_pane() {
     assert_eq!(panes[0].window_id, panes[1].window_id);
     assert_eq!(ordinary_pane_count(), 2);
 }
+
+/// L2 `close` 回归:分屏内摘单 pane、--tab 关整标签、pane_closed 事件、
+/// Quick Terminal 安全拒绝、非法目标 bad_target。
+#[test]
+fn close_pane_ipc_closes_panes_tabs_refuses_qt_and_rejects_bad_targets() {
+    use mica_core::ipc::{BadgeState, PaneInfo};
+    use std::io::BufRead;
+    let _guard = guard().lock().unwrap_or_else(|e| e.into_inner());
+    let _app = launch_isolated();
+    assert!(wait_ready(Duration::from_secs(20)));
+    let base = pane_list()
+        .into_iter()
+        .find(|p| !p.is_quick_terminal)
+        .expect("initial pane");
+    // 订阅先于关闭建立(badge 事件作就绪屏障)
+    let mut watch = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_mica"))
+            .args(["watch", "--events", "badge,lifecycle"])
+            .env("USERNAME", test_user())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let output = watch.0.stdout.take().unwrap();
+    let (events, received) = std::sync::mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        for line in std::io::BufReader::new(output).lines() {
+            let Ok(line) = line else {
+                break;
+            };
+            let value: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if events.send(value).is_err() {
+                break;
+            }
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut badge = IpcRequest::new(960, "set-badge");
+        badge.pane_id = Some(base.pane_id);
+        badge.badge_state = Some(BadgeState::Idle);
+        assert_eq!(exchange(&badge).status, IpcStatus::Applied);
+        if received
+            .recv_timeout(Duration::from_millis(100))
+            .is_ok_and(|e| e["type"] == "badge_changed")
+        {
+            break;
+        }
+        assert!(Instant::now() < deadline, "watch did not subscribe");
+    }
+    // 一个双 pane 标签:摘掉分屏 pane,标签与另一半保留
+    let created = cli_output(&["new-tab", "--command", "cmd.exe /Q /K", "--json"]);
+    assert!(created.status.success());
+    let anchor: PaneInfo = serde_json::from_slice(&created.stdout).unwrap();
+    let target = format!("--target={}", anchor.pane_id);
+    let split = cli_output(&["split", &target, "--command", "cmd.exe /Q /K", "--json"]);
+    assert!(split.status.success());
+    let extra: PaneInfo = serde_json::from_slice(&split.stdout).unwrap();
+    assert_eq!(extra.tab_index, anchor.tab_index);
+    assert_eq!(ordinary_pane_count(), 3);
+    // 关分屏 pane:同标签另一半仍在
+    let pane_arg = format!("--pane={}", extra.pane_id);
+    assert!(cli_output(&["close", &pane_arg]).status.success());
+    assert!(
+        !pane_list().iter().any(|p| p.pane_id == extra.pane_id),
+        "分屏 pane 应被摘除"
+    );
+    assert!(pane_list().iter().any(|p| p.pane_id == anchor.pane_id));
+    assert_eq!(ordinary_pane_count(), 2);
+    // watch 收到 pane_closed(订阅方瞬间解绑的依据)
+    let deadline = Instant::now() + Duration::from_secs(8);
+    loop {
+        if let Ok(event) = received.try_recv() {
+            if event["type"] == "pane_closed" && event["pane_id"] == extra.pane_id {
+                break;
+            }
+            continue;
+        }
+        assert!(Instant::now() < deadline, "pane_closed 未到达");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // --tab 关整标签:该标签的 pane 全部消失
+    let tab_arg = format!("--tab={}", anchor.tab_index);
+    assert!(cli_output(&["close", &tab_arg]).status.success());
+    assert!(!pane_list().iter().any(|p| p.pane_id == anchor.pane_id));
+    assert_eq!(ordinary_pane_count(), 1);
+    // Quick Terminal:控制面关闭安全拒绝(bad_target),QT pane 不受影响
+    let qt = pane_list()
+        .into_iter()
+        .find(|p| p.is_quick_terminal)
+        .expect("quick terminal pane");
+    let qt_arg = format!("--pane={}", qt.pane_id);
+    let refused = cli_output(&["close", &qt_arg]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("bad_target"));
+    assert!(pane_list().iter().any(|p| p.pane_id == qt.pane_id));
+    // 非法目标:bad_target
+    let bad = cli_output(&["close", "--pane=999999"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("bad_target"));
+    assert_eq!(ordinary_pane_count(), 1, "主窗初始标签不受影响");
+    drop(watch);
+    drop(received);
+    reader.join().unwrap();
+}
+
+/// L2 `title` 回归:--set 写入标签标题并在响应回带、--clear 回落
+/// shell/OSC 观测标题、非法目标 bad_target、QT pane 拒绝。
+#[test]
+fn title_ipc_sets_and_clears_tab_title() {
+    use mica_core::ipc::PaneInfo;
+    let _guard = guard().lock().unwrap_or_else(|e| e.into_inner());
+    let _app = launch_isolated();
+    assert!(wait_ready(Duration::from_secs(20)));
+    let created = cli_output(&["new-tab", "--command", "cmd.exe /Q /K", "--json"]);
+    assert!(created.status.success());
+    let pane: PaneInfo = serde_json::from_slice(&created.stdout).unwrap();
+    // set:响应回带生效标题与 tab_index
+    let pane_arg = format!("--pane={}", pane.pane_id);
+    let set = cli_output(&["title", &pane_arg, "--set", "构建流水线", "--json"]);
+    assert!(set.status.success());
+    let applied: serde_json::Value = serde_json::from_slice(&set.stdout).unwrap();
+    assert_eq!(applied["title"], "构建流水线");
+    assert_eq!(applied["tab_index"], pane.tab_index);
+    // clear:回落观测标题(cmd.exe 的 OSC/exe 名,pretty_title 去扩展名)
+    let clear = cli_output(&["title", &pane_arg, "--clear", "--json"]);
+    assert!(clear.status.success());
+    let restored: serde_json::Value = serde_json::from_slice(&clear.stdout).unwrap();
+    assert_eq!(restored["title"], "cmd");
+    // 缺省目标 = 活跃窗口的活跃标签(刚 new-tab 后即该标签)
+    let set_default = cli_output(&["title", "--set", "默认目标", "--json"]);
+    assert!(set_default.status.success());
+    let applied: serde_json::Value = serde_json::from_slice(&set_default.stdout).unwrap();
+    assert_eq!(applied["title"], "默认目标");
+    assert_eq!(applied["tab_index"], pane.tab_index);
+    // 非法目标 bad_target;QT pane 拒绝(无标签条)
+    let bad = cli_output(&["title", "--pane=999999", "--set", "x"]);
+    assert_eq!(bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("bad_target"));
+    let qt = pane_list()
+        .into_iter()
+        .find(|p| p.is_quick_terminal)
+        .expect("quick terminal pane");
+    let qt_arg = format!("--pane={}", qt.pane_id);
+    let refused = cli_output(&["title", &qt_arg, "--set", "x"]);
+    assert_eq!(refused.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("bad_target"));
+}

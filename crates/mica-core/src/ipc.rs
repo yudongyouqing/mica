@@ -141,6 +141,13 @@ impl ReadTextResult {
 /// - `split`:目标 pane(`pane_id`,缺省活跃窗口焦点 pane)旁分出
 ///   新 pane(direction 缺省 right);cwd/env/command 契约与 new-tab
 ///   一致,响应返回新 pane 的 PaneInfo
+/// - `close-pane`:关闭目标 pane(`pane_id`)或整标签(`tab`)——
+///   复用手动关闭管线,每个被关 pane 都发 `pane_closed`(订阅方
+///   瞬间解绑);Quick Terminal 目标安全拒绝(bad_target),不误杀
+///   主窗;最后一个标签关掉即窗口退出(与点 × 同语义)
+/// - `set-title`:设置目标 pane 所在标签的自定义标题(`title`)或
+///   清除回落 shell/OSC 标题(`title_clear`),与手动重命名同语义;
+///   响应 data 回带生效标题与 tab_index
 /// - `send-text`:向目标 pane 注入输入(tmux send-keys 同义)——
 ///   成功仅承诺字节写入 PTY
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -180,6 +187,13 @@ pub struct IpcRequest {
     /// `split` 分屏方向;None = 默认 right
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub direction: Option<SplitDirection>,
+    /// `set-title` 要写入标签的自定义标题(与手动重命名同语义,OSC 0/2
+    /// 仍可随后覆盖)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// `set-title` 清除自定义标题,回落 shell/OSC 驱动标题
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title_clear: Option<bool>,
 }
 
 impl IpcRequest {
@@ -201,6 +215,8 @@ impl IpcRequest {
             badge_text: None,
             badge_sticky: None,
             direction: None,
+            title: None,
+            title_clear: None,
         }
     }
 
@@ -212,6 +228,8 @@ impl IpcRequest {
                 | "new-tab"
                 | "new-window"
                 | "split"
+                | "close-pane"
+                | "set-title"
                 | "send-text"
                 | "list"
                 | "focus"
@@ -517,6 +535,8 @@ mod tests {
         assert!(IpcRequest::is_known_op("new-tab"));
         assert!(IpcRequest::is_known_op("new-window"));
         assert!(IpcRequest::is_known_op("split"));
+        assert!(IpcRequest::is_known_op("close-pane"));
+        assert!(IpcRequest::is_known_op("set-title"));
         assert!(IpcRequest::is_known_op("send-text"));
         assert!(!IpcRequest::is_known_op("rm-rf"));
     }

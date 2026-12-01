@@ -1053,6 +1053,14 @@ pub(super) fn apply_ipc(
                 super::window_ipc::read_terminal(req, t)
             }
             "set-badge" => super::window_ipc::badge_terminal(req, t),
+            // Quick Terminal 是覆盖层不是普通标签:控制面关闭一律安全
+            // 拒绝(隐藏走系统快捷键/失焦),绝不误杀主窗
+            "close-pane" => {
+                eprintln!("ipc: close-pane 指向 Quick Terminal,已拒绝");
+                IpcResponse::error(req.id, IpcError::BadTarget)
+            }
+            // Quick Terminal 没有标签条,自定义标签标题无落点
+            "set-title" => IpcResponse::error(req.id, IpcError::BadTarget),
             "send-text" => {
                 let bytes = req.text.as_deref().unwrap_or_default().as_bytes();
                 let payload = if t.term.bracketed_paste_active() {

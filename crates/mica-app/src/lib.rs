@@ -39,6 +39,8 @@ pub fn handle_cli() -> i32 {
             println!(
                 "mica [new-tab|new-window] [profile] [--cwd DIR] [--command CMD] [--env KEY=VALUE] [--font-size N] [--json]\n\
 mica split [--target PANE_ID] [--direction right|down|horizontal|vertical] [--cwd DIR] [--command CMD] [--env KEY=VALUE] [--json]\n\
+mica close (--pane=ID|--tab=N)\n\
+mica title [--pane=ID] (--set TEXT|--clear)\n\
 mica list [--json]\n\
 mica focus (--pane=ID|--tab=N|--qt)\n\
 mica send [--pane=ID|--tab=N|--qt] [--literal] [--] TEXT...\n\
@@ -140,8 +142,8 @@ mica wsl [distro] | list-profiles | +show-config --default | +validate-config"
             }
         }
         Some(
-            "new-tab" | "new-window" | "split" | "list" | "focus" | "send" | "read" | "badge"
-            | "watch",
+            "new-tab" | "new-window" | "split" | "close" | "title" | "list" | "focus" | "send"
+            | "read" | "badge" | "watch",
         ) => match cli::parse(&args, next_id()) {
             Ok(cli::Command::Control { request, json }) => run_control(*request, json),
             Ok(cli::Command::Watch { pane_id, events }) => {
