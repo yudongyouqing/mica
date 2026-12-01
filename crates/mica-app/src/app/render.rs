@@ -189,6 +189,22 @@ pub(super) fn draw_frame() {
             .collect();
         let tab_colors = guard.iter().map(|tab| tab.color).collect();
         let tab_badges = super::strip::tab_badges(&guard);
+        // 标签悬停 tooltip 文案:每帧现算(pane 徽标备注即时反映,清空
+        // 即回纯标题);记录时的标签总数不符(建/关标签挪动下标)即不画
+        let tab_tip = HOVER_TAB_TIP
+            .with(|h| *h.borrow())
+            .and_then(|(i, n, hx, hy)| {
+                if n != titles.len() {
+                    return None;
+                }
+                let title = titles.get(i)?.0.clone();
+                let badges: Vec<_> = guard[i]
+                    .panes
+                    .iter()
+                    .filter_map(|pane| pane.terminal.badge.clone())
+                    .collect();
+                Some((super::strip::tab_tooltip_text(&title, &badges), hx, hy))
+            });
         // pane 退出态(M5b/T3):strip 右侧标签(标题后缀会被长标题截断吃掉)
         let pane_exit = guard
             .get(ACTIVE.get())
@@ -471,6 +487,18 @@ pub(super) fn draw_frame() {
                 &url,
                 hx,
                 hy,
+                &mut t.router,
+                &t.metrics,
+                &t.palette,
+            ));
+        }
+        // 标签悬停 tooltip:完整标题(溢出截断的长标题在此可见)+
+        // 徽标备注,复用 D28 气泡管线(锚点在 WM_MOUSEHOVER 记录)
+        if let Some((text, hx, hy)) = &tab_tip {
+            strip.extend(mica_render::frame::tooltip_quads(
+                text,
+                *hx,
+                *hy,
                 &mut t.router,
                 &t.metrics,
                 &t.palette,

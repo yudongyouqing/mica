@@ -86,6 +86,21 @@ pub(super) fn tab_badges(tabs: &[TabState]) -> Vec<mica_core::ipc::BadgeState> {
         .collect()
 }
 
+/// 标签悬停 tooltip 文案:完整标题;pane 徽标带非空备注时以 " · " 拼接
+/// (多 pane 取优先级最高且有备注者)。渲染每帧现算——badge 清空后
+/// 下一帧即回纯标题,不残留旧文案(单测锁定)。
+pub(super) fn tab_tooltip_text(title: &str, badges: &[mica_core::ipc::PaneBadge]) -> String {
+    let note = badges
+        .iter()
+        .filter(|b| b.text.as_deref().is_some_and(|t| !t.is_empty()))
+        .max_by_key(|b| b.state)
+        .map(|b| b.text.clone().unwrap_or_default());
+    match note {
+        Some(text) => format!("{title} · {text}"),
+        None => title.to_string(),
+    }
+}
+
 /// strip/顶栏运行时几何(DPI 缩放 + 用户配置单源,渲染与 hit-test 同取):
 /// 150% 屏上物理常量曾致条高/× 与字体错位(2026-10-06 用户实测);
 /// strip-* 配置键热重载时经 STRIP_CFG 生效(2026-10-12 全量可配)
@@ -436,5 +451,52 @@ mod compact_tests {
         KEYMAP.with(|keys| {
             keys.replace(original);
         });
+    }
+
+    #[test]
+    fn tab_tooltip_appends_badge_note_then_clears_back_to_title() {
+        use mica_core::ipc::{BadgeState, PaneBadge};
+        let badge =
+            |state, text: Option<&str>| PaneBadge::new(state, text.map(str::to_owned), false);
+        // 无徽标 = 纯标题
+        assert_eq!(tab_tooltip_text("PowerShell", &[]), "PowerShell");
+        // 备注为空(state=none 已不入库,空 text 同样不拼)
+        assert_eq!(
+            tab_tooltip_text("PowerShell", &[badge(BadgeState::Idle, None)]),
+            "PowerShell"
+        );
+        assert_eq!(
+            tab_tooltip_text("PowerShell", &[badge(BadgeState::Idle, Some(""))]),
+            "PowerShell"
+        );
+        // 带备注拼接
+        assert_eq!(
+            tab_tooltip_text("PowerShell", &[badge(BadgeState::Running, Some("构建中"))]),
+            "PowerShell · 构建中"
+        );
+        // 多 pane:取优先级最高且有备注者(attention > running)
+        assert_eq!(
+            tab_tooltip_text(
+                "Mica",
+                &[
+                    badge(BadgeState::Running, Some("构建中")),
+                    badge(BadgeState::Attention, Some("待审批")),
+                ]
+            ),
+            "Mica · 待审批"
+        );
+        // 高优先级 pane 无备注时不抢低优先级的备注
+        assert_eq!(
+            tab_tooltip_text(
+                "Mica",
+                &[
+                    badge(BadgeState::Attention, None),
+                    badge(BadgeState::Running, Some("构建中")),
+                ]
+            ),
+            "Mica · 构建中"
+        );
+        // 清空 badge(IPC state=none 把 pane.badge 置 None)→ 立即回纯标题
+        assert_eq!(tab_tooltip_text("PowerShell", &[]), "PowerShell");
     }
 }

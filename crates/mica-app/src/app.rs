@@ -262,6 +262,11 @@ thread_local! {
             caption: None,
         })
     };
+    /// 标签悬停 tooltip(WM_MOUSEHOVER 停留命中标签时记录):(标签下标,
+    /// 记录时的标签总数, 绘制锚)。文案渲染每帧现算——pane 徽标备注
+    /// 即时反映,清空即回纯标题;总数变了(建/关标签挪动下标)即失效
+    static HOVER_TAB_TIP: RefCell<Option<(usize, usize, f32, f32)>> =
+        const { RefCell::new(None) };
     /// 上次双击的 (时刻, x, y):三击 = 同位置 450ms 内的第二次双击
     static LAST_DBLCLK: std::cell::RefCell<Option<(std::time::Instant, i32, i32)>> =
         const { std::cell::RefCell::new(None) };
@@ -1081,10 +1086,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         false
                     }
                 });
+                // 悬停目标变了(离开标签/换标签):旧 tooltip 即刻失效,
+                // 新标签重等停留(WM_MOUSEHOVER)
+                let tip_cleared =
+                    strip_changed && HOVER_TAB_TIP.with(|h| h.borrow_mut().take().is_some());
                 // #58 路径悬停 span 实时算(单行扫描,轻):即时下划线;
                 // 路径上抑制气泡(旧 300ms 气泡循环 = 用户实报鼠标区闪烁)
                 let path_changed = update_hover_path(hx, hy);
-                if strip_changed || path_changed {
+                if strip_changed || path_changed || tip_cleared {
                     draw_frame();
                 }
                 return LRESULT(0);
@@ -1176,7 +1185,23 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     false
                 }
             });
-            if changed || hover_changed || path_changed {
+            // 标签悬停 tooltip:停留命中标签 → 记录锚点(标签总数一并
+            // 存,建/关标签后下标漂移即整体失效);文案渲染时现算
+            let tip_changed = HOVER_TAB_TIP.with(|h| {
+                let mut h = h.borrow_mut();
+                let tabs = TAB_COUNT.with(std::cell::Cell::get);
+                let want = hover
+                    .tab
+                    .filter(|&i| i < tabs)
+                    .map(|i| (i, tabs, px as f32 + 14.0, py as f32 + 22.0));
+                if *h != want {
+                    *h = want;
+                    true
+                } else {
+                    false
+                }
+            });
+            if changed || hover_changed || path_changed || tip_changed {
                 draw_frame();
             }
             LRESULT(0)
@@ -1186,12 +1211,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             HOVER_ARMED.with(|a| a.set(false));
             let had = HOVER_URL.with(|h| h.borrow_mut().take().is_some());
             let path_had = HOVER_PATH.with(|h| h.borrow_mut().take().is_some());
+            let tip_had = HOVER_TAB_TIP.with(|h| h.borrow_mut().take().is_some());
             let strip_had = HOVER_STRIP.with(|s| {
                 let had = s.get() != mica_render::frame::StripHover::default();
                 s.set(mica_render::frame::StripHover::default());
                 had
             });
-            if had || path_had || strip_had {
+            if had || path_had || tip_had || strip_had {
                 draw_frame();
             }
             LRESULT(0)
@@ -1224,12 +1250,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_NCMOUSELEAVE => {
             // TME_NONCLIENT 投递(674 = 0x02A2,本地声明——windows-rs 未收录)
+            let tip_had = HOVER_TAB_TIP.with(|h| h.borrow_mut().take().is_some());
             let had = HOVER_STRIP.with(|s| {
                 let had = s.get() != mica_render::frame::StripHover::default();
                 s.set(mica_render::frame::StripHover::default());
                 had
             });
-            if had {
+            if had || tip_had {
                 draw_frame();
             }
             LRESULT(0)
