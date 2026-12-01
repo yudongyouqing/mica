@@ -86,9 +86,14 @@ pub(super) fn tab_badges(tabs: &[TabState]) -> Vec<mica_core::ipc::BadgeState> {
         .collect()
 }
 
+/// 标签 tooltip 文案的格预算上限(格按单宽计,CJK/emoji 记 2 格);
+/// 渲染层的像素预算(80 格)兜底吸收估算误差。
+const TAB_TOOLTIP_CELL_BUDGET: usize = 72;
+
 /// 标签悬停 tooltip 文案:完整标题;pane 徽标带非空备注时以 " · " 拼接
 /// (多 pane 取优先级最高且有备注者)。渲染每帧现算——badge 清空后
 /// 下一帧即回纯标题,不残留旧文案(单测锁定)。
+/// 超长时**备注保全、标题让位**:标题在格预算内以 "…" 截断。
 pub(super) fn tab_tooltip_text(title: &str, badges: &[mica_core::ipc::PaneBadge]) -> String {
     let note = badges
         .iter()
@@ -96,9 +101,48 @@ pub(super) fn tab_tooltip_text(title: &str, badges: &[mica_core::ipc::PaneBadge]
         .max_by_key(|b| b.state)
         .map(|b| b.text.clone().unwrap_or_default());
     match note {
-        Some(text) => format!("{title} · {text}"),
-        None => title.to_string(),
+        Some(text) => {
+            let tail = format!(" · {text}");
+            let budget = TAB_TOOLTIP_CELL_BUDGET.saturating_sub(tooltip_cells(&tail));
+            format!("{}{tail}", fit_to_cells(title, budget))
+        }
+        None => fit_to_cells(title, TAB_TOOLTIP_CELL_BUDGET),
     }
+}
+
+/// 东亚宽字形启发式(终端栅格同义:CJK/emoji 记 2 格,其余 1 格)——
+/// tooltip 预算估算够用,渲染层以真实字形宽度兜底。
+fn tooltip_cells(text: &str) -> usize {
+    text.chars()
+        .map(|c| if is_wide_hint(c) { 2 } else { 1 })
+        .sum()
+}
+
+fn is_wide_hint(c: char) -> bool {
+    matches!(c as u32,
+        0x1100..=0x115F | 0x2E80..=0x303E | 0x3041..=0x33FF | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF | 0xA000..=0xA4CF | 0xAC00..=0xD7A3 | 0xF900..=0xFAFF
+        | 0xFE30..=0xFE6F | 0xFF00..=0xFF60 | 0xFFE0..=0xFFE6)
+        || (c as u32) > 0xFFFF // 非 BMP(emoji/扩展表意)按宽算
+}
+
+/// 标题在格预算内截断、以 "…" 收尾;预算不足时保底只出省略号,绝不空串。
+fn fit_to_cells(text: &str, budget: usize) -> String {
+    if tooltip_cells(text) <= budget {
+        return text.to_string();
+    }
+    let mut cells = 0;
+    let mut out = String::new();
+    for c in text.chars() {
+        let w = if is_wide_hint(c) { 2 } else { 1 };
+        if cells + w + 1 > budget {
+            break;
+        }
+        out.push(c);
+        cells += w;
+    }
+    out.push('…');
+    out
 }
 
 /// strip/顶栏运行时几何(DPI 缩放 + 用户配置单源,渲染与 hit-test 同取):
@@ -498,5 +542,33 @@ mod compact_tests {
         );
         // 清空 badge(IPC state=none 把 pane.badge 置 None)→ 立即回纯标题
         assert_eq!(tab_tooltip_text("PowerShell", &[]), "PowerShell");
+    }
+
+    #[test]
+    fn tab_tooltip_truncates_title_but_never_the_badge_note() {
+        use mica_core::ipc::{BadgeState, PaneBadge};
+        let badge = || PaneBadge::new(BadgeState::Running, Some("构建中".into()), false);
+        // 40 个中文标题 = 80 格,远超 72 格预算;备注 " · 构建中" = 9 格
+        // → 标题预算 63 格 = 31 个中文 + "…"
+        let title: String = "标".repeat(40);
+        let got = tab_tooltip_text(&title, &[badge()]);
+        assert!(got.ends_with(" · 构建中"), "备注必须保全: {got}");
+        let head = &got[..got.len() - " · 构建中".len()];
+        assert_eq!(head.chars().count(), 32, "31 个字 + 省略号");
+        assert!(head.starts_with('标'));
+        assert!(head.ends_with('…'));
+        // 无备注:标题独自享满预算(72 格 = 35 个中文 + "…")
+        let got = tab_tooltip_text(&title, &[]);
+        assert_eq!(got.chars().count(), 36);
+        assert!(got.ends_with('…'));
+        // ASCII 长标题按 1 格计:71 字 + "…"
+        let got = tab_tooltip_text(&"a".repeat(200), &[]);
+        assert_eq!(got.chars().count(), 72);
+        assert!(got.ends_with('…'));
+        // 短文本原样,无省略号
+        assert_eq!(
+            tab_tooltip_text("PowerShell", &[badge()]),
+            "PowerShell · 构建中"
+        );
     }
 }
