@@ -1004,6 +1004,10 @@ pub fn strip_quads(
             } else {
                 0.0
             };
+            // 居中锚恒为完整标签文字区:提示药丸的出现/消失(按下标签时
+            // 暂时隐藏、窄标签触宽度门控)不得挪动文字,否则每次点击
+            // 标签标题都会左右跳。药丸可见时只把放不下的部分向左让位。
+            let full_avail = (label_right - label_left - badge_reserve).max(0.0);
             let available = (text_right - label_left - badge_reserve).max(0.0);
             let style = GlyphStyle {
                 bold: *active,
@@ -1034,7 +1038,8 @@ pub fn strip_quads(
                     label_width += ell_advance;
                 }
             }
-            let content_x = label_left + (available - label_width).max(0.0) * 0.5;
+            let content_x = (label_left + (full_avail - label_width).max(0.0) * 0.5)
+                .min((text_right - badge_reserve - label_width).max(label_left));
             if let Some(color) = badge {
                 out.push(rounded(
                     content_x,
@@ -1282,9 +1287,10 @@ pub struct RowInst {
     pub glyphs: Vec<CellInstance>,
 }
 
-/// D28 hover URI 气泡:主窗 overlay(spec 的 WS_POPUP 简化——零新窗口零
-/// 新管线,同功能;越窗裁剪 v1 接受)。bg + 1px 边框 + 等宽文字(截断
-/// 40 字符),锚点为鼠标位 + 偏移(app 侧传入)。
+/// D28 hover URI 气泡(2026-12 起标签悬停 tooltip 复用):主窗 overlay
+/// (spec 的 WS_POPUP 简化——零新窗口零新管线,同功能;越窗裁剪 v1 接受)。
+/// 圆角悬浮片 + 逐字路由文字(截断 40 字符;宽字形按实际位宽推进,
+/// CJK 标题/徽标备注不叠字),锚点为鼠标位 + 偏移(app 侧传入)。
 pub fn tooltip_quads(
     url: &str,
     x: f32,
@@ -1295,7 +1301,16 @@ pub fn tooltip_quads(
 ) -> Vec<CellInstance> {
     let bg_of = |rgb: [u8; 3]| to_color(rgb);
     let chars: Vec<char> = url.chars().take(40).collect();
-    let text_w = chars.len() as f32 * metrics.cell_width;
+    // 先路由后排版:宽字形(CJK/emoji——标签标题与徽标备注的常态)按
+    // 实际位宽推进,窄字回退格宽;旧版一律按等宽格步进,中文会叠字
+    let glyphs: Vec<_> = chars
+        .iter()
+        .map(|&ch| router.route(ch, GlyphStyle::PLAIN))
+        .collect();
+    let text_w = glyphs
+        .iter()
+        .map(|g| g.size_px[0].max(metrics.cell_width))
+        .sum::<f32>();
     let pad = 6.0;
     let w = text_w + pad * 2.0;
     let h = metrics.line_height + pad;
@@ -1317,22 +1332,23 @@ pub fn tooltip_quads(
     );
     out.push(rounded_hard(x, y, w, h, face, 6.0));
     let text_y = (h - metrics.line_height) / 2.0;
-    for (ci, ch) in chars.iter().enumerate() {
-        let g = router.route(*ch, GlyphStyle::PLAIN);
-        if g.size_px[0] <= 0.0 {
-            continue;
+    let mut pen = x + pad;
+    for g in &glyphs {
+        let adv = g.size_px[0].max(metrics.cell_width);
+        if g.size_px[0] > 0.0 {
+            out.push(CellInstance {
+                pos_uv: [
+                    pen + g.offset_px[0],
+                    y + text_y + g.offset_px[1],
+                    g.uv[0],
+                    g.uv[1],
+                ],
+                size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
+                fg: glyph_tint(bg_of(rgb3(palette.fg)), g.color),
+                bg: bg_of(face),
+            });
         }
-        out.push(CellInstance {
-            pos_uv: [
-                x + pad + ci as f32 * metrics.cell_width + g.offset_px[0],
-                y + text_y + g.offset_px[1],
-                g.uv[0],
-                g.uv[1],
-            ],
-            size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-            fg: glyph_tint(bg_of(rgb3(palette.fg)), g.color),
-            bg: bg_of(face),
-        });
+        pen += adv;
     }
     out
 }
@@ -1797,23 +1813,23 @@ mod tests {
         atlas_h: f32,
         glyph_w: f32,
         glyph_h: f32,
-        #[allow(dead_code)]
         wide: fn(char) -> bool,
     }
     impl crate::font::router::GlyphRouter for FakeRouter {
         fn route(
             &mut self,
-            _ch: char,
+            ch: char,
             _style: crate::font::GlyphStyle,
         ) -> crate::font::router::GlyphInfo {
+            // 宽字形 = 双倍位宽(CJK 在等宽栅格里的常规占位)
+            let (w, h) = if (self.wide)(ch) {
+                (self.glyph_w * 2.0, self.glyph_h)
+            } else {
+                (self.glyph_w, self.glyph_h)
+            };
             crate::font::router::GlyphInfo {
-                uv: [
-                    0.25,
-                    0.25,
-                    self.glyph_w / self.atlas_w,
-                    self.glyph_h / self.atlas_h,
-                ],
-                size_px: [self.glyph_w, self.glyph_h],
+                uv: [0.25, 0.25, w / self.atlas_w, h / self.atlas_h],
+                size_px: [w, h],
                 offset_px: [1.0, 2.0],
                 color: false,
             }
@@ -1892,6 +1908,104 @@ mod tests {
             quads[0].size_uv[0], width,
             "overflow tabs must not expand the header"
         );
+    }
+
+    #[test]
+    fn tab_label_centering_is_stable_across_shortcut_pill_visibility() {
+        // 提示药丸(⌃⇧N)出现/消失时,标签文字的居中锚不得移动:锚恒为
+        // 完整标签文字区,药丸只在会碰撞时把放不下的文字向左让位。
+        // 回归来源:按下标签时提示暂时隐藏,旧实现以"扣除药丸后的区域"
+        // 居中,文字每次点击都左右跳。
+        let sm = StripMetrics::default();
+        let width = 600.0;
+        let caption = width - 3.0 * sm.caption_w;
+        let label_glyph_x = |shortcuts: Vec<Option<String>>| -> Vec<f32> {
+            let mut router = FakeRouter {
+                atlas_w: 256.0,
+                atlas_h: 256.0,
+                glyph_w: 8.0,
+                glyph_h: 12.0,
+                wide: |_| false,
+            };
+            let quads = strip_quads(
+                &[("ab".into(), true), ("cd".into(), false)],
+                &mut router,
+                &metrics_8x16(),
+                &Palette::DEFAULT,
+                &sm,
+                StripExtras {
+                    caption_x: Some(caption),
+                    focus: 1.0,
+                    tab_shortcuts: shortcuts,
+                    ..Default::default()
+                },
+            );
+            // 标签行(title_h 以下)的字形按 x 排序,取最左两个 = 首标签
+            // "ab" 的两个字形(次标签居中在更右侧)
+            let mut xs: Vec<f32> = quads
+                .iter()
+                .filter(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h)
+                .map(|q| q.pos_uv[0])
+                .collect();
+            xs.sort_by(f32::total_cmp);
+            xs
+        };
+        let without = label_glyph_x(vec![]);
+        let with = label_glyph_x(vec![Some("⌃⇧1".into()), Some("⌃⇧2".into())]);
+        // 无药丸:两标签 4 个文字字形 + 右端 "+" 1 个;有药丸再加 2×3
+        assert_eq!(without.len(), 5, "无提示时 = 标签文字 + 加号字形");
+        assert_eq!(with.len(), 11, "提示药丸每枚 3 个字形");
+        assert_eq!(
+            without[..2],
+            with[..2],
+            "首标签文字位置不得因药丸显隐而移动"
+        );
+        // 提示字形必须钉在标签右端(让位语义):远大于文字区中心
+        assert!(with[9] > with[1], "提示药丸右锚,不与文字混排");
+    }
+
+    #[test]
+    fn tooltip_advances_wide_glyphs_by_their_own_width() {
+        // 宽字形(CJK/emoji)按实际位宽推进:旧版一律按格宽步进,中文
+        // 叠字。标签悬停 tooltip 的标题/徽标备注以中文为主,此处锁排版。
+        let mut router = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |ch| ch >= '\u{2e80}', // CJK 部首起算宽字形
+        };
+        let quads = tooltip_quads(
+            "构建",
+            10.0,
+            20.0,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        // 首四边形 = 圆角底片,其后每字形一枚
+        assert_eq!(quads.len(), 3, "底片 + 两个字形");
+        assert!((quads[0].size_uv[0] - (2.0 * 16.0 + 12.0)).abs() < 1e-3);
+        let dx = quads[2].pos_uv[0] - quads[1].pos_uv[0];
+        assert!((dx - 16.0).abs() < 1e-3, "宽字形按 16px 步进,得 {dx}");
+        // 窄字形回退格宽(8px):ASCII 混排时长度的组成不变
+        let mut narrow = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |ch| ch >= '\u{2e80}',
+        };
+        let quads = tooltip_quads(
+            "ab",
+            10.0,
+            20.0,
+            &mut narrow,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        let dx = quads[2].pos_uv[0] - quads[1].pos_uv[0];
+        assert!((dx - 8.0).abs() < 1e-3, "窄字形按格宽步进,得 {dx}");
     }
 
     #[test]
