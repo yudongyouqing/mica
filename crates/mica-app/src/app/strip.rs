@@ -86,6 +86,17 @@ pub(super) fn tab_badges(tabs: &[TabState]) -> Vec<mica_core::ipc::BadgeState> {
         .collect()
 }
 
+/// 标签 tooltip 立即失效:点击标签(按下即消费,悬停语义结束)与拖拽
+/// 重排(标签几何在动,旧锚点必然漂移)都不得残留旧位置的悬浮文案。
+/// 有 tooltip 在挂时顺手重绘一帧。
+pub(super) fn clear_tab_tooltip() {
+    HOVER_TAB_TIP.with(|h| {
+        if h.borrow_mut().take().is_some() {
+            draw_frame();
+        }
+    });
+}
+
 /// 标签 tooltip 文案的格预算上限(格按单宽计,CJK/emoji 记 2 格);
 /// 渲染层的像素预算(80 格)兜底吸收估算误差。
 const TAB_TOOLTIP_CELL_BUDGET: usize = 72;
@@ -570,5 +581,17 @@ mod compact_tests {
             tab_tooltip_text("PowerShell", &[badge()]),
             "PowerShell · 构建中"
         );
+    }
+
+    #[test]
+    fn tab_tooltip_clears_immediately_and_idempotently() {
+        // 点击标签(WM_LBUTTONDOWN 按下即消费)与拖拽重排开始
+        // (tab_drag::begin)都调 clear_tab_tooltip:旧锚点不得残留。
+        HOVER_TAB_TIP.with(|h| *h.borrow_mut() = Some((0, 2, 5.0, 5.0)));
+        clear_tab_tooltip();
+        assert_eq!(HOVER_TAB_TIP.with(|h| *h.borrow()), None);
+        // 幂等:无 tooltip 在挂时再清零不出错、不重绘
+        clear_tab_tooltip();
+        assert_eq!(HOVER_TAB_TIP.with(|h| *h.borrow()), None);
     }
 }
