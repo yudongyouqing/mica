@@ -42,6 +42,7 @@ impl StripCache {
             || extras.capsule_dx != 0.0
             || extras.drag.is_some()
             || extras.tab_dx.iter().any(|x| *x != 0.0)
+            || extras.new_tab.is_some()
         {
             self.animation_quads =
                 strip_quads(titles, router, hint, metrics, palette, strip, extras);

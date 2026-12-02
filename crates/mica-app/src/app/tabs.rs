@@ -856,7 +856,13 @@ unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title:
         TAB_COUNT.with(|c| c.set(guard.len()));
     });
     ACTIVE.with(|a| a.set(TABS.with(|tabs| tabs.borrow().len() - 1)));
-    prime_capsule_slide(old_active, ACTIVE.get());
+    // 新增标签入场(2026-12-02):从零宽展开 + 邻位让位,不叠加胶囊
+    // 滑动;时长 0(显式关)回落旧节奏
+    if new_tab_anim_ms() > 0.0 {
+        arm_new_tab(ACTIVE.get());
+    } else {
+        prime_capsule_slide(old_active, ACTIVE.get());
+    }
     ensure_anim_timer();
     tab_follow_active();
     if let Some(slot) = SHARED_HWND.with(|s| s.borrow().clone()) {
@@ -890,6 +896,7 @@ pub(super) fn switch_tab(idx: usize) {
 /// 关闭指定标签:Drop 杀 pty(既有契约)→ 读线程 EOF → forwarder 自然退。
 /// 关的是活跃标签则邻位顶上;池空 → 退出应用。
 pub(super) fn close_tab(idx: usize) {
+    cancel_new_tab();
     let mut quit = false;
     let old_active = ACTIVE.get();
     let mut new_active: Option<usize> = None;

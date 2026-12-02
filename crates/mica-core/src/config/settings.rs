@@ -51,6 +51,9 @@ pub struct StripCfg {
     pub text: Option<Rgb>,
     pub dim: Option<Rgb>,
     pub anim_ms: f32,
+    /// `strip-animation-duration` 是否被显式写过:新增标签入场的默认
+    /// 时长(200ms)只被显式值覆盖;切换/关闭的胶囊滑动默认 120 不变。
+    pub anim_explicit: bool,
     pub focus_ms: f32,
 }
 
@@ -193,6 +196,7 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
                 text: None,
                 dim: None,
                 anim_ms: 0.0,
+                anim_explicit: false,
                 focus_ms: 0.0,
             },
         };
@@ -205,8 +209,11 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
         apply_pairs(&mut settings, pairs, &mut errors, &mut explicit);
         assert!(errors.is_empty(), "invalid built-in defaults: {errors:?}");
         // 默认层只供值不供显式性:内置源里的 `strip-title-align = left` 是
-        // 默认而非用户覆盖,单行窗口的默认居中不被它关掉。
+        // 默认而非用户覆盖,单行窗口的默认居中不被它关掉;
+        // `strip-animation-duration = 120` 同理(新增入场的 200ms 默认
+        // 只被用户显式值覆盖)。
         settings.strip.title_align_explicit = false;
+        settings.strip.anim_explicit = false;
         finish_palette(&mut settings, &explicit);
         (settings, explicit)
     })
@@ -700,6 +707,7 @@ fn apply_pairs(
                     Ok(n) if n.is_finite() && (0.0..=2000.0).contains(&n) => {
                         if key == "strip-animation-duration" {
                             settings.strip.anim_ms = n;
+                            settings.strip.anim_explicit = true;
                         } else {
                             settings.strip.focus_ms = n;
                         }
@@ -792,6 +800,7 @@ mod tests {
         // 标记——值语义不变,显式性按层区分(单行默认居中正依赖于此)。
         let mut as_user = resolve(&source).unwrap();
         as_user.strip.title_align_explicit = false;
+        as_user.strip.anim_explicit = false;
         assert_eq!(as_user, Settings::default());
         assert_eq!(Settings::default().font_size_pt, 12.0);
         assert_eq!(Settings::default().palette, Palette::DEFAULT);
@@ -843,6 +852,7 @@ mod tests {
                 text: None,
                 dim: None,
                 anim_ms: 120.0,
+                anim_explicit: false,
                 focus_ms: 150.0,
             }
         );
@@ -946,7 +956,7 @@ mod tests {
         assert!(d.strip.hide_single, "默认隐藏单标签第二行");
         assert!(!d.strip.title_align_explicit, "默认层不标显式");
         for (key, centered) in [("left", false), ("center", true)] {
-            let s = resolve(format!("strip-title-align = {key}")).unwrap();
+            let s = resolve(&format!("strip-title-align = {key}")).unwrap();
             assert!(s.strip.title_align_explicit, "用户写过 {key} 即显式");
             assert_eq!(s.strip.title_centered, centered);
         }

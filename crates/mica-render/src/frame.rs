@@ -355,6 +355,55 @@ pub fn tab_w_now(n: usize, avail_w: f32, sm: &StripMetrics) -> f32 {
     }
 }
 
+/// CSS `ease`(= cubic-bezier(0.25, 0.1, 0.25, 1))的纵向进度:给定
+/// 时间分数 t,二分解出横坐标参数 u(x(u)=t,24 次收敛到 2^-24)再取
+/// y(u)。曲线取自 libadwaita 新页入场的 ADW_EASE 路径(仅参考数值)。
+pub fn ease_css(t: f32) -> f32 {
+    const X1: f32 = 0.25;
+    const Y1: f32 = 0.1;
+    const X2: f32 = 0.25;
+    const Y2: f32 = 1.0;
+    let bezier = |a: f32, b: f32, u: f32| {
+        3.0 * (1.0 - u) * (1.0 - u) * u * a + 3.0 * (1.0 - u) * u * u * b + u * u * u
+    };
+    let t = t.clamp(0.0, 1.0);
+    if t <= 0.0 {
+        return 0.0;
+    }
+    if t >= 1.0 {
+        return 1.0;
+    }
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let mid = (lo + hi) * 0.5;
+        if bezier(X1, X2, mid) < t {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    bezier(Y1, Y2, (lo + hi) * 0.5)
+}
+
+/// 新增标签入场的逐格宽度:(进入标签宽, 其余标签宽)。进入标签从零
+/// 长到终宽,既有标签从 n-1 均分宽平滑过渡到 n 均分宽——p=1 时两者
+/// 都等于终宽(与无动画布局严格一致)。渲染与命中同取此几何。
+pub fn anim_tab_geometry(
+    n: usize,
+    avail_w: f32,
+    sm: &StripMetrics,
+    entering: usize,
+    p: f32,
+) -> (f32, f32) {
+    let final_w = tab_w_now(n, avail_w, sm);
+    let prev_w = tab_w_now(n.saturating_sub(1), avail_w, sm);
+    let p = p.clamp(0.0, 1.0);
+    if entering >= n {
+        return (final_w, final_w);
+    }
+    (final_w * p, prev_w + (final_w - prev_w) * p)
+}
+
 /// Scroll steps use tab_min_w pixels in every width policy. Half a physical
 /// pixel absorbs the round-off from equal-width division before ceil().
 pub fn tab_scroll_max(n: usize, avail_w: f32, sm: &StripMetrics) -> i32 {
@@ -439,6 +488,9 @@ pub struct StripExtras {
     /// 邻位滑移量(按原始下标):槽位变化时 app 侧记跳变差并指数衰减到
     /// 0——挤压是**滑**过去不是瞬移(2026-10-12 三版,用户裁定)
     pub tab_dx: Vec<f32>,
+    /// 新增标签入场:(进入中标签下标, 缓动进度 0..1)。进入标签宽 =
+    /// 进度×终宽,既有标签宽在旧/新均分宽间 lerp;命中与绘制同几何。
+    pub new_tab: Option<(usize, f32)>,
 }
 
 /// strip 悬停命中(与 app 层 hit-test 同几何单源;命中区互斥)。
@@ -606,6 +658,7 @@ pub fn strip_quads(
         capsule_dx,
         drag,
         tab_dx,
+        new_tab,
     } = extras;
     let mut out = Vec::new();
     let total_w = titles.len() as f32 * sm.tab_min_w + sm.plus_w;
@@ -883,6 +936,12 @@ pub fn strip_quads(
         ));
         // 拖拽槽位序(挤压式):被拖标签占目标槽,其余按原序填空——拖住的
         // 手粘光标(左缘 = drag_x),邻位实时让位;松手 app 侧提交顺序
+        // 入场动画几何(与 strip.rs 命中同源):拖拽期间取消动画,两不相扰
+        let anim = new_tab.filter(|(i, _)| *i < n && drag.is_none());
+        let (w_enter, w_rest) = match anim {
+            Some((entering, p)) => anim_tab_geometry(n, strip_w, sm, entering, p),
+            None => (w, w),
+        };
         let (drag_idx, drag_slot, drag_x) = match drag {
             Some((i, s, x)) if i < n => (i, s.min(n - 1), x),
             _ => (usize::MAX, 0, 0.0),
@@ -894,9 +953,22 @@ pub fn strip_quads(
         } else {
             (0..n).collect()
         };
-        for (slot, &i) in order.iter().enumerate() {
+        let mut cursor = tabs_x0(sm) - shift;
+        for &i in order.iter() {
             let &(title, active) = &titles[i];
-            let slot_x = tabs_x0(sm) + slot as f32 * (w + sm.tab_gap) - shift;
+            let slot_x = cursor;
+            // 入场中的标签从零宽展开;其余标签用过渡宽(循环体内 w 被
+            // 遮蔽为该槽实际宽,胶囊/标签/裁切几何自动一致)
+            let w = if let Some((entering, _)) = anim
+                && i == entering
+            {
+                w_enter
+            } else if anim.is_some() {
+                w_rest
+            } else {
+                w
+            };
+            cursor += w + sm.tab_gap;
             let squeeze = tab_dx.get(i).copied().unwrap_or(0.0);
             let x0 = if i == drag_idx {
                 drag_x - shift
@@ -2122,6 +2194,93 @@ mod tests {
             "长标题下角标同样无底面"
         );
     }
+    #[test]
+    fn css_ease_progress_ends_and_midpoint_match_reference() {
+        // CSS ease = cubic-bezier(0.25,0.1,0.25,1):首尾精确 0/1,单调,
+        // t=0.5 处 ≈0.802(libadwaita ADW_EASE 路径的参考值)
+        assert_eq!(ease_css(0.0), 0.0);
+        assert_eq!(ease_css(1.0), 1.0);
+        assert!(
+            (ease_css(0.5) - 0.802).abs() < 0.002,
+            "得 {}",
+            ease_css(0.5)
+        );
+        let mut prev = 0.0f32;
+        for i in 1..=50 {
+            let t = i as f32 / 50.0;
+            let p = ease_css(t);
+            assert!(p >= prev - 1e-6, "t={t} 进度回退:{p} < {prev}");
+            assert!((0.0..=1.0).contains(&p));
+            prev = p;
+        }
+        assert_eq!(ease_css(-0.5), 0.0, "越界钳到 [0,1]");
+        assert_eq!(ease_css(1.5), 1.0);
+    }
+
+    #[test]
+    fn anim_tab_geometry_grows_entering_and_lerps_neighbors() {
+        let sm = StripMetrics::default();
+        let area = 900.0;
+        let n = 3;
+        let final_w = tab_w_now(n, area, &sm);
+        let prev_w = tab_w_now(n - 1, area, &sm);
+        let (e0, r0) = anim_tab_geometry(n, area, &sm, 2, 0.0);
+        assert_eq!(e0, 0.0, "入场从零宽开始");
+        assert_eq!(r0, prev_w, "邻位起始 = 旧均分宽");
+        let (e1, r1) = anim_tab_geometry(n, area, &sm, 2, 1.0);
+        assert_eq!((e1, r1), (final_w, final_w), "p=1 严格等于终态");
+        let (eh, rh) = anim_tab_geometry(n, area, &sm, 2, 0.5);
+        assert!(eh > 0.0 && eh < final_w);
+        assert!(rh > final_w && rh < prev_w, "邻位在旧/新宽之间过渡");
+        // 越界进入下标:退化为终态几何(防御)
+        assert_eq!(anim_tab_geometry(n, area, &sm, 9, 0.5), (final_w, final_w));
+    }
+
+    #[test]
+    fn new_tab_animation_renders_growth_and_lands_on_final_layout() {
+        // 入场中的标签宽度随进度增长;p=1 时与无动画渲染逐字节一致
+        // (动画只是插值,终态不得漂移)
+        let sm = StripMetrics {
+            wide: false,
+            ..StripMetrics::default()
+        };
+        let caption = 700.0 - 3.0 * sm.caption_w;
+        let titles = [("one", true), ("two", false)];
+        let base = |extras_new: Option<(usize, f32)>| {
+            let mut router = fake8x12();
+            strip_quads_with_hint(
+                &titles,
+                &mut router,
+                &metrics_8x16(),
+                &Palette::DEFAULT,
+                &sm,
+                StripExtras {
+                    caption_x: Some(caption),
+                    focus: 1.0,
+                    new_tab: extras_new,
+                    ..Default::default()
+                },
+            )
+        };
+        let final_quads = base(None);
+        let landed = base(Some((1, 1.0)));
+        assert_eq!(landed, final_quads, "p=1 与无动画渲染完全一致");
+        // 半程:进入标签的胶囊面宽度 < 终宽(横向展开中)
+        let mid = base(Some((1, 0.5)));
+        let w_final = tab_w_now(2, 700.0, &sm);
+        let solid_w =
+            |q: &CellInstance| q.size_uv[2] == 0.0 && q.pos_uv[1] >= sm.title_h && q.bg[3] >= 5.0;
+        let widest_mid = mid
+            .iter()
+            .filter(|q| solid_w(q) && q.pos_uv[0] > 300.0)
+            .map(|q| q.size_uv[0])
+            .fold(0.0f32, f32::max);
+        assert!(
+            widest_mid > 0.0 && widest_mid < w_final,
+            "进入标签宽度 {widest_mid} 应在 (0, {w_final}) 内"
+        );
+    }
+
     #[test]
     fn tooltip_advances_wide_glyphs_by_their_own_width() {
         // 宽字形(CJK/emoji)按实际位宽推进:旧版一律按格宽步进,中文

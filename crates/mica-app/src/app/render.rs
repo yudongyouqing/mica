@@ -199,6 +199,8 @@ pub(super) fn draw_frame() {
     // 条高先取(动态:单标签隐藏第二行;取值含 TABS 借用,须在 guard 外)
     let _ = tab_scroll_adjust(0);
     let sh = strip_h();
+    // 终态条高:入场动画只做视觉位移,网格/PTY resize 以此为准
+    let sh_final = strip_h_final();
     // T05 批次容器:TABS 闭包填充,GPU 阶段消费(闭包早退 = 空批,
     // GPU 阶段退化为纯清屏帧)。实例缓冲取自池,帧尾归还(P2-1)
     let mut pane_batches: Vec<PaneBatch> = Vec::new();
@@ -307,8 +309,19 @@ pub(super) fn draw_frame() {
             if rect.w < 1.0 || rect.h < 1.0 {
                 continue;
             }
-            // 布局变了 → 网格按 pane 矩形重算(只在几何不匹配时)
-            resize_terminal(t, rect);
+            // 布局变了 → 网格按 pane 矩形重算(只在几何不匹配时)。
+            // 1→2 入场期间 rect 是动画视觉位置:网格/PTY 按**终态**条高
+            // 一次切换(不逐 15ms tick resize),绘制继续用视觉 rect——
+            // 终态 = 视觉位置 + 条高差(行展开量)。
+            let delta = sh_final - sh;
+            if delta != 0.0 {
+                resize_terminal(
+                    t,
+                    Rect::new(rect.x, rect.y + delta, rect.w, (rect.h - delta).max(1.0)),
+                );
+            } else {
+                resize_terminal(t, rect);
+            }
             // Reclaim only before building any grid/strip/overlay instances.
             let max_dimension = GPU.with(|g| {
                 g.borrow()
@@ -569,6 +582,7 @@ pub(super) fn draw_frame() {
                                     )
                                 }),
                                 tab_dx: TAB_DX.with(|d| d.borrow().clone()),
+                                new_tab: super::strip::new_tab_progress(),
                             },
                             atlas_key,
                         ),

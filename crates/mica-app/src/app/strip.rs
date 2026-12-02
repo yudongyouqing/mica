@@ -172,6 +172,20 @@ pub(super) fn strip_metrics() -> mica_render::frame::StripMetrics {
 /// Cell(无借用):任意路径安全可调
 pub(super) fn strip_h() -> f32 {
     let sm = strip_metrics();
+    let final_h = strip_h_final();
+    // 1→2 入场:第二行随同一进度从零展开。网格/PTY 在入场开始即按
+    // 终态切换(见 strip_h_final),这里只做视觉位移——不逐帧 resize。
+    if let Some((_, p)) = new_tab_progress()
+        && TAB_COUNT.with(std::cell::Cell::get) == 2
+    {
+        return sm.title_h + (final_h - sm.title_h) * p;
+    }
+    final_h
+}
+
+/// 网格/PTY 换算用的终态条高(单行/双行的二值,与动画无关)。
+pub(super) fn strip_h_final() -> f32 {
+    let sm = strip_metrics();
     if TAB_COUNT.with(std::cell::Cell::get) <= 1 && sm.hide_single {
         sm.title_h
     } else {
@@ -183,6 +197,10 @@ pub(super) fn strip_h() -> f32 {
 // 经过时间——Instant 不能进 const Cell,这是等价物
 thread_local! {
     static CLOCK0: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// 新增标签入场(2026-12-02 定稿):(进入中标签下标, CLOCK0 起点秒)。
+    /// 默认 200ms(libadwaita 新页节奏),显式 strip-animation-duration
+    /// 覆盖,0 = 直达终态;拖拽/关闭/热重载取消。
+    static NEW_TAB: std::cell::Cell<Option<(usize, f64)>> = const { std::cell::Cell::new(None) };
 }
 
 fn now_secs() -> f64 {
@@ -207,6 +225,41 @@ pub(super) fn capsule_dx_now() -> f32 {
     let k = (((now_secs() - t0) as f32) / dur).clamp(0.0, 1.0);
     let ease = 1.0 - (1.0 - k).powi(3);
     CAPS_START.with(std::cell::Cell::get) * (1.0 - ease)
+}
+
+/// 新增标签入场时长:显式 `strip-animation-duration` 用之,默认 200ms
+/// (切换/关闭的胶囊滑动默认 120ms 不受影响——只改新增的默认节奏)。
+pub(super) fn new_tab_anim_ms() -> f32 {
+    let (explicit, ms) = STRIP_CFG.with(|c| {
+        let cfg = c.borrow();
+        (cfg.anim_explicit, cfg.anim_ms)
+    });
+    if explicit { ms } else { 200.0 }
+}
+
+/// 武装新增标签入场(时长 0 = 不武装,调用方回落胶囊滑动)。
+pub(super) fn arm_new_tab(index: usize) {
+    if new_tab_anim_ms() <= 0.0 {
+        return;
+    }
+    NEW_TAB.with(|n| n.set(Some((index, now_secs()))));
+    ensure_anim_timer();
+}
+
+pub(super) fn cancel_new_tab() {
+    NEW_TAB.with(|n| n.set(None));
+}
+
+/// 当前入场 (下标, 缓动进度);到期或下标越界(动画中被关掉)自动作废。
+pub(super) fn new_tab_progress() -> Option<(usize, f32)> {
+    let (idx, t0) = NEW_TAB.with(std::cell::Cell::get)?;
+    let ms = new_tab_anim_ms();
+    let t = ((now_secs() - t0) * 1000.0) as f32 / ms.max(1.0);
+    if t >= 1.0 || idx >= TAB_COUNT.with(std::cell::Cell::get) {
+        NEW_TAB.with(|n| n.set(None));
+        return None;
+    }
+    Some((idx, mica_render::frame::ease_css(t)))
 }
 
 /// 起一次胶囊滑动(切换/新建/关闭标签后调用):从旧活跃位滑到新活跃位
@@ -279,6 +332,10 @@ pub(super) fn strip_anim_step() -> bool {
     } else if t0 >= 0.0 {
         CAPS_T0.with(|t| t.set(-1.0));
     }
+    // 新增标签入场:进度推进中即忙(timer 续命)
+    if new_tab_progress().is_some() {
+        busy = true;
+    }
     // 邻位滑移:指数衰减(15ms 一拍 ×0.72 ≈ 105ms 收敛),全落定即停
     TAB_DX.with(|d| {
         let mut d = d.borrow_mut();
@@ -319,6 +376,7 @@ pub(super) fn strip_hit(px: i32, py: i32) -> Option<mica_render::frame::StripTab
     }
     let w = mica_render::frame::tab_w_now(n, area_w, &sm);
     let span = w + sm.tab_gap;
+    let anim = new_tab_progress().filter(|(i, _)| *i < n);
     let right = mica_render::frame::tabs_right(area_w, &sm);
     // 溢出才显箭头(与渲染同判据);箭头绘制在固定屏幕坐标 [2k, 2k+arrow_w) /
     // [right-arrow_w, right),不随 TAB_SCROLL 偏移
@@ -336,6 +394,20 @@ pub(super) fn strip_hit(px: i32, py: i32) -> Option<mica_render::frame::StripTab
     }
     let shift = TAB_SCROLL.with(std::cell::Cell::get) as f32 * sm.tab_min_w;
     let local = x + shift - x0;
+    // 入场期间逐格宽度不等(进入标签从零展开):按实际几何走格,
+    // 与渲染同源(anim_tab_geometry)
+    if let Some((entering, p)) = anim {
+        let (w_enter, w_rest) = mica_render::frame::anim_tab_geometry(n, area_w, &sm, entering, p);
+        let mut cursor = 0.0f32;
+        for i in 0..n {
+            let w_i = if i == entering { w_enter } else { w_rest };
+            if local >= cursor && local < cursor + w_i {
+                return Some(StripTabHit::Tab(i));
+            }
+            cursor += w_i + sm.tab_gap;
+        }
+        return None;
+    }
     let idx = (local / span).floor();
     if idx >= 0.0 && (idx as usize) < n {
         Some(StripTabHit::Tab(idx as usize))
@@ -581,6 +653,38 @@ mod compact_tests {
             tab_tooltip_text("PowerShell", &[badge()]),
             "PowerShell · 构建中"
         );
+    }
+
+    #[test]
+    fn new_tab_entrance_arms_cancels_and_invalidates() {
+        // 入场状态机:武装即有缓动进度;取消即刻无;下标越界(动画中
+        // 关掉目标标签)自动作废;显式 0ms 不武装(直达终态)。
+        TAB_COUNT.with(|c| c.set(3));
+        cancel_new_tab();
+        assert_eq!(new_tab_progress(), None);
+        arm_new_tab(2);
+        let (idx, p) = new_tab_progress().expect("armed");
+        assert_eq!(idx, 2);
+        assert!(p > 0.0 && p < 1.0, "缓动进度在 (0,1),得 {p}");
+        cancel_new_tab();
+        assert_eq!(new_tab_progress(), None);
+        arm_new_tab(9);
+        assert_eq!(new_tab_progress(), None, "越界下标自动作废");
+        // 0ms:不武装(调用方回落胶囊滑动)
+        TAB_COUNT.with(|c| c.set(3));
+        STRIP_CFG.with(|c| {
+            c.borrow_mut().anim_explicit = true;
+            c.borrow_mut().anim_ms = 0.0;
+        });
+        arm_new_tab(0);
+        assert_eq!(new_tab_progress(), None);
+        // 还原全局状态(其他测试不受扰)
+        STRIP_CFG.with(|c| {
+            c.borrow_mut().anim_explicit = false;
+            c.borrow_mut().anim_ms = 120.0;
+        });
+        cancel_new_tab();
+        TAB_COUNT.with(|c| c.set(0));
     }
 
     #[test]
