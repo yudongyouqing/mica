@@ -16,6 +16,10 @@ thread_local! {
     /// (OSC 标题变更稀少,帧间零 String 克隆)。引用不能跨下方 TABS 的
     /// get_mut 存活,故快照放独立 TLS,消费方在各 with 闭包内取用。
     static TITLE_SNAP: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+    /// 角标小字路由(≈0.875× UI 字号,同链同权重,共享焦点 pane 图集):
+    /// 小字号栅格化避免缩放位图发虚;失效点与 STRIP_CACHE 同步
+    /// (strip 路由重建 = 热重载/DPI 变更时一并清空重建)。
+    static HINT_ROUTER: RefCell<Option<DwriteRouter>> = const { RefCell::new(None) };
 }
 
 fn take_inst_buf() -> Vec<mica_render::frame::CellInstance> {
@@ -422,6 +426,7 @@ pub(super) fn draw_frame() {
         let sm = strip_metrics();
         if t.strip_router.is_none() {
             STRIP_CACHE.with(|c| c.borrow_mut().clear());
+            HINT_ROUTER.with(|h| *h.borrow_mut() = None);
             let cfg = STRIP_CFG.with(|c| c.borrow().clone());
             let mut fams: Vec<String> = match &cfg.font_family {
                 Some(f) => vec![f.clone()],
@@ -446,6 +451,15 @@ pub(super) fn draw_frame() {
                 Some(t.router.shared_atlas()),
             )
             .ok();
+            HINT_ROUTER.with(|h| {
+                *h.borrow_mut() = DwriteRouter::new_ui(
+                    scaled_pt(cfg.font_size_pt) * 0.875,
+                    &fams,
+                    cfg.font_weight,
+                    Some(t.router.shared_atlas()),
+                )
+                .ok();
+            });
         }
         let Some(strip_r) = t.strip_router.as_mut() else {
             return; // 惰性建失败:本帧放弃,下帧重试
@@ -501,53 +515,65 @@ pub(super) fn draw_frame() {
                 .iter()
                 .map(|(t, active)| (t.as_str(), *active))
                 .collect();
-            STRIP_CACHE.with(|cache| {
-                strip_buf.extend_from_slice(
-                    cache.borrow_mut().get(
-                        &titles,
-                        strip_r,
-                        &ui_m,
-                        &t.palette,
-                        &sm,
-                        mica_render::frame::StripExtras {
-                            drop_slot: tab_drag::drop_slot(),
-                            window_title: lock.clone().or_else(|| t.term.cwd().map(str::to_owned)),
-                            tab_colors,
-                            tab_badges,
-                            tab_shortcuts: tab_shortcuts(titles.len()),
-                            exit_dot,
-                            caption_x: Some(area_w - 3.0 * sm.caption_w),
-                            layout: mica_render::frame::StripLayout {
-                                tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
-                            },
-                            pane_exit,
-                            hover: HOVER_STRIP.with(std::cell::Cell::get),
-                            zoomed: SHARED_HWND
-                                .with(|h| {
-                                    h.borrow()
-                                        .as_ref()
-                                        .and_then(|s| *s.lock().unwrap_or_else(|e| e.into_inner()))
-                                })
-                                .is_some_and(|v| unsafe {
-                                    windows::Win32::UI::WindowsAndMessaging::IsZoomed(
-                                        windows::Win32::Foundation::HWND(v as _),
+            HINT_ROUTER.with(|hint| {
+                // 角标小字路由建失败:本帧放弃 strip,下帧重试(与 strip
+                // 路由惰性建失败的语义一致)。RefMut 守卫先落局部变量,
+                // 借用要活过整个 cache 调用。
+                let mut hint = hint.borrow_mut();
+                let Some(hint_r) = hint.as_mut() else {
+                    return;
+                };
+                STRIP_CACHE.with(|cache| {
+                    strip_buf.extend_from_slice(
+                        cache.borrow_mut().get(
+                            &titles,
+                            strip_r,
+                            hint_r,
+                            &ui_m,
+                            &t.palette,
+                            &sm,
+                            mica_render::frame::StripExtras {
+                                drop_slot: tab_drag::drop_slot(),
+                                window_title: lock
+                                    .clone()
+                                    .or_else(|| t.term.cwd().map(str::to_owned)),
+                                tab_colors,
+                                tab_badges,
+                                tab_shortcuts: tab_shortcuts(titles.len()),
+                                exit_dot,
+                                caption_x: Some(area_w - 3.0 * sm.caption_w),
+                                layout: mica_render::frame::StripLayout {
+                                    tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
+                                },
+                                pane_exit,
+                                hover: HOVER_STRIP.with(std::cell::Cell::get),
+                                zoomed: SHARED_HWND
+                                    .with(|h| {
+                                        h.borrow().as_ref().and_then(|s| {
+                                            *s.lock().unwrap_or_else(|e| e.into_inner())
+                                        })
+                                    })
+                                    .is_some_and(|v| unsafe {
+                                        windows::Win32::UI::WindowsAndMessaging::IsZoomed(
+                                            windows::Win32::Foundation::HWND(v as _),
+                                        )
+                                        .as_bool()
+                                    }),
+                                focus: FOCUS_PHASE.with(std::cell::Cell::get),
+                                capsule_dx: capsule_dx_now(),
+                                drag: DRAG_TAB.with(std::cell::Cell::get).map(|i| {
+                                    (
+                                        i,
+                                        DRAG_SLOT.with(std::cell::Cell::get),
+                                        DRAG_X.with(std::cell::Cell::get),
                                     )
-                                    .as_bool()
                                 }),
-                            focus: FOCUS_PHASE.with(std::cell::Cell::get),
-                            capsule_dx: capsule_dx_now(),
-                            drag: DRAG_TAB.with(std::cell::Cell::get).map(|i| {
-                                (
-                                    i,
-                                    DRAG_SLOT.with(std::cell::Cell::get),
-                                    DRAG_X.with(std::cell::Cell::get),
-                                )
-                            }),
-                            tab_dx: TAB_DX.with(|d| d.borrow().clone()),
-                        },
-                        atlas_key,
-                    ),
-                )
+                                tab_dx: TAB_DX.with(|d| d.borrow().clone()),
+                            },
+                            atlas_key,
+                        ),
+                    )
+                });
             });
         });
         // D28 hover 气泡:悬停链接的 URI overlay(锚点在 WM_MOUSEHOVER 记录)
@@ -822,6 +848,8 @@ mod titlebar_perf {
     fn titlebar_build_time() {
         let mut router =
             DwriteRouter::new_ui(11.0, &["Segoe UI", "Microsoft YaHei UI"], 600, None).unwrap();
+        let mut hint_router =
+            DwriteRouter::new_ui(9.625, &["Segoe UI", "Microsoft YaHei UI"], 600, None).unwrap();
         let sm = StripMetrics::default();
         let metrics = router.metrics();
         let palette = Palette::DEFAULT;
@@ -861,6 +889,7 @@ mod titlebar_perf {
                         out.extend_from_slice(cache.get(
                             &title_refs,
                             &mut router,
+                            &mut hint_router,
                             &metrics,
                             &palette,
                             &sm,
