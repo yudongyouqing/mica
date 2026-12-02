@@ -25,6 +25,8 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
         "send" => "send-text",
         "read" => "read-text",
         "badge" => "set-badge",
+        "close" => "close-pane",
+        "title" => "set-title",
         "watch" => "watch",
         _ => return Err(format!("未知命令: {command}")),
     };
@@ -73,6 +75,7 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                     | "--events"
                     | "--target"
                     | "--direction"
+                    | "--set"
             );
             let value = if takes_value {
                 Some(match inline {
@@ -93,7 +96,7 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
             match flag {
                 "--json" if command != "watch" => json = true,
                 "--literal" if command == "send" => literal = true,
-                "--pane" if targetable || command == "watch" => {
+                "--pane" if targetable || matches!(command, "watch" | "close" | "title") => {
                     if target_set {
                         return Err("只能指定一个目标".into());
                     }
@@ -101,7 +104,7 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                         Some(value.unwrap().parse().map_err(|_| "--pane 应为非负整数")?);
                     target_set = true;
                 }
-                "--tab" if targetable => {
+                "--tab" if targetable || command == "close" => {
                     if target_set {
                         return Err("只能指定一个目标".into());
                     }
@@ -157,6 +160,22 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                         SplitDirection::from_cli_label(value.unwrap())
                             .ok_or("--direction 应为 right|down|horizontal|vertical")?,
                     );
+                }
+                "--set" if command == "title" => {
+                    if request.title.is_some() || request.title_clear.is_some() {
+                        return Err("--set 与 --clear 只能二选一".into());
+                    }
+                    let text = value.unwrap().trim();
+                    if text.is_empty() {
+                        return Err("--set 不能为空标题;清除请用 --clear".into());
+                    }
+                    request.title = Some(text.chars().take(64).collect());
+                }
+                "--clear" if command == "title" => {
+                    if request.title.is_some() || request.title_clear.is_some() {
+                        return Err("--set 与 --clear 只能二选一".into());
+                    }
+                    request.title_clear = Some(true);
                 }
                 "--font-size" | "-f" if profiled => {
                     let size: f32 = value.unwrap().parse().map_err(|_| "字号应为数字")?;
@@ -221,8 +240,14 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
     if command == "focus" && !target_set {
         return Err("focus 需要 --pane=ID、--tab=N 或 --qt".into());
     }
+    if command == "close" && !target_set {
+        return Err("close 需要 --pane=ID 或 --tab=N(Quick Terminal 不可经控制面关闭)".into());
+    }
     if command == "badge" && request.badge_state.is_none() {
         return Err("badge 需要 --state".into());
+    }
+    if command == "title" && request.title.is_none() && request.title_clear.is_none() {
+        return Err("title 需要 --set TEXT 或 --clear".into());
     }
     if command == "watch" {
         return Ok(Command::Watch {
@@ -298,6 +323,14 @@ mod tests {
             vec!["split", "--target=1", "--target=2"],
             vec!["split", "PowerShell"],
             vec!["split", "--font-size", "12"],
+            vec!["close"],
+            vec!["close", "--pane=x"],
+            vec!["close", "--pane=1", "--tab=0"],
+            vec!["close", "--qt"],
+            vec!["title"],
+            vec!["title", "--set", ""],
+            vec!["title", "--set", "a", "--clear"],
+            vec!["title", "--qt"],
         ] {
             assert!(parse(&args(&invalid), 1).is_err(), "{invalid:?}");
         }
@@ -397,6 +430,59 @@ mod tests {
         assert_eq!(
             request.text.as_deref(),
             Some("codex --resume --json --cwd C:/work \r")
+        );
+    }
+
+    #[test]
+    fn close_requires_exactly_one_pane_or_tab_target() {
+        let Command::Control { request, .. } = parse(&args(&["close", "--pane=7"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "close-pane");
+        assert_eq!(request.pane_id, Some(7));
+        let Command::Control { request, .. } = parse(&args(&["close", "--tab=2"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.tab, Some(2));
+        // --qt 不收:Quick Terminal 不经控制面关闭
+        assert!(parse(&args(&["close", "--qt"]), 1).is_err());
+    }
+
+    #[test]
+    fn title_set_and_clear_are_mutually_exclusive() {
+        let Command::Control { request, json } = parse(
+            &args(&["title", "--pane=7", "--set", "构建流水线", "--json"]),
+            1,
+        )
+        .unwrap() else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "set-title");
+        assert_eq!(request.pane_id, Some(7));
+        assert_eq!(request.title.as_deref(), Some("构建流水线"));
+        assert!(json);
+        let Command::Control { request, .. } = parse(&args(&["title", "--clear"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.title, None);
+        assert_eq!(request.title_clear, Some(true));
+        assert_eq!(request.pane_id, None, "缺省目标 = 活跃窗口的活跃标签");
+        // 64 字符封顶(标签条渲染本就截断,超长标题只会挤爆 strip 缓存键)
+        let long = "x".repeat(100);
+        let Command::Control { request, .. } = parse(&args(&["title", "--set", &long]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(
+            request
+                .title
+                .as_deref()
+                .map(str::chars)
+                .map(Iterator::count),
+            Some(64)
         );
     }
 

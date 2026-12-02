@@ -89,12 +89,20 @@ mica read --pane=$($pane.pane_id) --scrollback --lines 50
 mica focus --pane=$($pane.pane_id)
 mica badge --pane=$($pane.pane_id) --state attention --text '等待审批'
 mica watch --pane=$($pane.pane_id) --events cwd,prompt,badge,exit
+mica split --target=$($pane.pane_id) --direction down --command 'pwsh -NoLogo'
+mica title --pane=$($pane.pane_id) --set '构建流水线'
+mica close --pane=$($pane.pane_id)
 ```
 
-`new-window` 接受相同的启动选项；`--env KEY=VALUE` 可重复，`--font-size N`
-覆盖该标签字号。无实例时只有新建命令会启动 Mica，并将目录、命令、环境和字号
-传给首个 pane；显式无效目录会返回错误。新建命令的 `--json` 返回 pane 元数据，
-`list --json` 返回数组；不加 `--json` 时 `list` 输出可读表格。
+`new-window` 接受相同的启动选项；`split` 在既有 pane 旁分出新 pane
+（`--direction right|down`，别名 `horizontal|vertical` 按 Windows Terminal
+的分割线取向命名：`vertical` ≡ 右侧、`horizontal` ≡ 下方），接受
+`--cwd/--command/--env` 与 `--json`，但需要已运行的实例（无实例时报错退出，
+不自启）。`--env KEY=VALUE` 可重复，`--font-size N` 覆盖该标签字号；
+保留变量 `MICA_PANE_ID` 由 Mica 分配注入，不能经 `--env` 覆盖。无实例时只有
+新建命令会启动 Mica，并将目录、命令、环境和字号传给首个 pane；显式无效目录
+会返回错误。新建命令的 `--json` 返回 pane 元数据，`list --json` 返回数组；
+不加 `--json` 时 `list` 输出可读表格。
 
 `read` 默认读取当前屏幕，`--scrollback` 默认取最后 50 个物理行；软换行会拼接，
 Tab 按屏幕中的实际列位置导出，不会被消费方二次展开。
@@ -103,14 +111,22 @@ Tab 按屏幕中的实际列位置导出，不会被消费方二次展开。
 后的响应仍小于协议 1 MiB 帧限制。读取不会切换焦点或改变回滚位置。
 
 徽标状态为 `none/idle/running/attention`，标签显示所有分屏的最高优先级状态。
-`attention` 在聚焦时自动清除，`--sticky` 可保留；备注最多 32 个字符。
-`badge.text` 供 `list --json` 和事件消费者读取；当前标题栏只显示圆点，不提供备注 tooltip。
+`attention` 在聚焦时自动清除，`--sticky` 可保留；备注最多 32 个字符，
+悬停标签的 tooltip 以「标题 · 备注」展示（超长时备注保全、标题以省略号截断）。
+`badge.text` 供 `list --json` 和事件消费者读取。
 `watch` 逐行输出 NDJSON，可选事件包括 `lifecycle/exit/cwd/prompt/title/badge`；
 事件管道与控制管道独立，最多 8 个订阅者，积压过多或停止读取的客户端会断开；
 终端侧事件队列溢出也会断开订阅，避免把缺失事件的流当成完整流继续使用。
 重连后可用 `list` 重新同步状态。目录与命令状态事件依赖 shell 发出的 OSC 7/133。
 
 `focus/send/read/badge` 也兼容 `--tab=N` 和 `--qt`，每次只能指定一种目标。
+`close` 关闭目标 pane（`--pane`）或整标签（`--tab`）——分屏里摘单 pane，
+标签的最后一个 pane 关闭即整标签关闭，最后的标签关闭即窗口退出（与点 ×
+同语义）；每个被关 pane 都会发出 `pane_closed` 事件，订阅方（如 Conflux）
+可瞬间解除绑定。Quick Terminal 不能经控制面关闭（返回 `bad_target`），
+隐藏走快捷键或失焦收起。`title` 设置（`--set`，至多 64 字符）或清除
+（`--clear` 回落 shell/OSC 标题）目标标签的自定义标题，与手动重命名同
+语义——shell 后续发 OSC 0/2 标题仍会覆盖它。
 控制请求超时或断开可能意味着命令已经执行，外部工具应先查询状态再决定是否重试。
 
 ## 配置
