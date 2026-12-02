@@ -106,8 +106,12 @@ fn main() -> anyhow::Result<()> {
         let mut row_router =
             DwriteRouter::new_ui(size * scale, &families, weight, Some(router.shared_atlas()))?;
         let font = row_router.metrics();
+        let titles_view: Vec<(&str, bool)> = titles
+            .iter()
+            .map(|(s, active)| (s.as_str(), *active))
+            .collect();
         let mut row = strip_quads(
-            &titles,
+            &titles_view,
             &mut row_router,
             &font,
             &settings.palette,

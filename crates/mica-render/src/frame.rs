@@ -577,7 +577,7 @@ pub fn find_row_matches(
 /// pane_exit(M5b/T3):[exit N] 文本,状态点左侧。
 /// layout(T8):溢出滚动——越界标签不发射,滚轮驱动,箭头命中区暂缓。
 pub fn strip_quads(
-    titles: &[(String, bool)],
+    titles: &[(&str, bool)],
     router: &mut dyn GlyphRouter,
     metrics: &FontMetrics,
     palette: &Palette,
@@ -701,8 +701,7 @@ pub fn strip_quads(
         titles
             .iter()
             .find(|(_, active)| *active)
-            .map(|(t, _)| t.as_str())
-            .unwrap_or_default()
+            .map_or("", |(t, _)| *t)
     });
     let ell = router.route('\u{2026}', GlyphStyle::PLAIN);
     let ell_advance = router.ui_advance('\u{2026}').unwrap_or_else(|| adv(&ell));
@@ -915,12 +914,12 @@ pub fn strip_quads(
             (0..n).collect()
         };
         for (slot, &i) in order.iter().enumerate() {
-            let (title, active) = &titles[i];
+            let &(title, active) = &titles[i];
             let slot_x = tabs_x0(sm) + slot as f32 * (w + sm.tab_gap) - shift;
             let squeeze = tab_dx.get(i).copied().unwrap_or(0.0);
             let x0 = if i == drag_idx {
                 drag_x - shift
-            } else if *active {
+            } else if active {
                 slot_x + capsule_dx + squeeze
             } else {
                 slot_x + squeeze
@@ -931,14 +930,14 @@ pub fn strip_quads(
             let tab_start = out.len();
             let hovered = hover.tab == Some(i) && i != drag_idx;
             let hover_face = mix(inactive_face, white, 0.05);
-            let (backdrop, ink) = if *active {
+            let (backdrop, ink) = if active {
                 (active_face, white)
             } else if hovered {
                 (hover_face, white)
             } else {
                 (inactive_face, ink2)
             };
-            if *active || hovered {
+            if active || hovered {
                 let radius = sm.tab_top_r.min(pill_h * 0.5);
                 let border = mix(backdrop, white, 0.18);
                 out.push(rounded(
@@ -1010,7 +1009,7 @@ pub fn strip_quads(
             let full_avail = (label_right - label_left - badge_reserve).max(0.0);
             let available = (text_right - label_left - badge_reserve).max(0.0);
             let style = GlyphStyle {
-                bold: *active,
+                bold: active,
                 italic: false,
             };
             let mut label = Vec::new();
@@ -1775,22 +1774,60 @@ fn build_row_into(
 
 /// 平铺行结构为单实例缓冲,恢复全局两遍发射序:先所有行的 bg 段(行主序
 /// 连续),后所有行的字形段——与 [`build_instances`]/管线契约逐位一致
-/// (黄金对拍锁定)。逐帧分配暂留(计划的暂记账),缓冲复用另案。
-pub fn repack(rows: &[RowInst]) -> Vec<CellInstance> {
+/// (黄金对拍锁定)。`repack_into` 复用调用方缓冲(帧间容量保持,
+/// 2026-12 审计 P2-1:逐帧整份分配是渲染路径最大的分配churn来源);
+/// [`repack`] 为一次性路径的便捷形式。
+pub fn repack_into(rows: &[RowInst], out: &mut Vec<CellInstance>) {
     let bg_total: usize = rows.iter().map(|r| r.bg.len()).sum();
     let glyph_total: usize = rows.iter().map(|r| r.glyphs.len()).sum();
-    let mut out = Vec::with_capacity(bg_total + glyph_total);
+    out.clear();
+    out.reserve(bg_total + glyph_total);
     for row in rows {
         out.extend_from_slice(&row.bg);
     }
     for row in rows {
         out.extend_from_slice(&row.glyphs);
     }
+}
+
+pub fn repack(rows: &[RowInst]) -> Vec<CellInstance> {
+    let mut out = Vec::new();
+    repack_into(rows, &mut out);
     out
 }
 
 #[cfg(test)]
 mod tests {
+    /// P2-1:`repack_into` 与 `repack` 产物逐位一致;复用缓冲在同规模
+    /// 输入下不再增长(容量保持 = 帧间零分配)。
+    #[test]
+    fn repack_into_matches_repack_and_reuses_capacity() {
+        let zero = || CellInstance {
+            pos_uv: [0.0; 4],
+            size_uv: [0.0; 4],
+            fg: [0.0; 4],
+            bg: [0.0; 4],
+        };
+        let rows = vec![
+            RowInst {
+                bg: vec![zero(); 3],
+                glyphs: vec![zero(); 2],
+            },
+            RowInst {
+                bg: vec![zero(); 1],
+                glyphs: Vec::new(),
+            },
+            RowInst::default(),
+        ];
+        assert_eq!(repack(&rows).len(), 6, "3+2+1 个实例");
+        let mut buf = Vec::new();
+        repack_into(&rows, &mut buf);
+        assert_eq!(buf, repack(&rows));
+        let cap = buf.capacity();
+        repack_into(&rows, &mut buf);
+        assert_eq!(buf.capacity(), cap, "复用缓冲同规模输入不应再增长");
+    }
+
     #[test]
     fn changed_shared_ui_recovers_a_full_atlas_with_unchanged_grid() {
         use crate::font::atlas::{ByteBudget, GlyphAtlas, GlyphBitmap};
@@ -1880,7 +1917,7 @@ mod tests {
         let width = 600.0;
         let caption = width - 3.0 * metrics.caption_w;
         let quads = strip_quads(
-            &[("Mica".into(), true)],
+            &[("Mica", true)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,
@@ -1910,7 +1947,7 @@ mod tests {
             ((left + right) / 2.0 - width / 2.0).abs() <= 1.1,
             "title bounds {left}..{right}, viewport {width}"
         );
-        let many: Vec<_> = (0..20).map(|i| ("Mica".into(), i == 0)).collect();
+        let many: Vec<_> = (0..20).map(|i| ("Mica", i == 0)).collect();
         let quads = strip_quads(
             &many,
             &mut router,
@@ -1947,7 +1984,7 @@ mod tests {
                 wide: |_| false,
             };
             let quads = strip_quads(
-                &[("ab".into(), true), ("cd".into(), false)],
+                &[("ab", true), ("cd", false)],
                 &mut router,
                 &metrics_8x16(),
                 &Palette::DEFAULT,
@@ -2082,7 +2119,7 @@ mod tests {
         };
         let sm = StripMetrics::default();
         let quads = strip_quads(
-            &[("Mica".into(), true)],
+            &[("Mica", true)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,
@@ -2129,7 +2166,7 @@ mod tests {
                         wide: |_| false,
                     };
                     let quads = strip_quads(
-                        &[(title.clone(), true)],
+                        &[(title.as_str(), true)],
                         &mut router,
                         &font,
                         &Palette::DEFAULT,
@@ -2158,7 +2195,7 @@ mod tests {
                     let mut no_highlight = sm;
                     no_highlight.title_highlight = false;
                     let plain = strip_quads(
-                        &[(title, true)],
+                        &[(title.as_str(), true)],
                         &mut router,
                         &font,
                         &Palette::DEFAULT,
@@ -2322,7 +2359,7 @@ mod tests {
             wide: |_| false,
         };
         // 双标签:状态点属第二行,单标签整行隐藏
-        let titles = vec![("a".to_string(), true), ("b".to_string(), false)];
+        let titles = vec![("a", true), ("b", false)];
         let palette = Palette::DEFAULT;
         let none_len = strip_quads(
             &titles,
@@ -2394,7 +2431,7 @@ mod tests {
                 let sm = StripMetrics::from_scale_cfg(scale, &cfg);
                 let caption = 900.0 * scale;
                 let out = strip_quads(
-                    &[("terminal".into(), true)],
+                    &[("terminal", true)],
                     &mut router,
                     &metrics_8x16(),
                     &Palette::DEFAULT,
@@ -2458,9 +2495,13 @@ mod tests {
                         glyph_h: 8.0 * scale,
                         wide: |_| false,
                     };
-                    let titles = (0..count)
-                        .map(|i| ("long title ".repeat(30), i == 0))
-                        .collect::<Vec<_>>();
+                    let titles_owned: Vec<String> =
+                        (0..count).map(|_| "long title ".repeat(30)).collect();
+                    let titles: Vec<(&str, bool)> = titles_owned
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (t.as_str(), i == 0))
+                        .collect();
                     let output = strip_quads(
                         &titles,
                         &mut router,
@@ -2542,8 +2583,9 @@ mod tests {
                     };
                     let total_w = width * scale;
                     let caption = total_w - 3.0 * sm.caption_w;
+                    let title = "a long terminal title ".repeat(5);
                     let output = strip_quads(
-                        &[("a long terminal title ".repeat(5), true)],
+                        &[(title.as_str(), true)],
                         &mut router,
                         &metrics_8x16(),
                         &Palette::DEFAULT,
@@ -2601,7 +2643,7 @@ mod tests {
                 wide: |_| false,
             };
             let output = strip_quads(
-                &[("title".into(), true)],
+                &[("title", true)],
                 &mut router,
                 &metrics_8x16(),
                 &palette,
@@ -2666,9 +2708,12 @@ mod tests {
             wide: |_| false,
         };
         let sm = StripMetrics::default();
-        let titles = (0..5)
-            .map(|i| (format!("tab-{i}"), i == 3))
-            .collect::<Vec<_>>();
+        let titles_owned: Vec<String> = (0..5).map(|i| format!("tab-{i}")).collect();
+        let titles: Vec<(&str, bool)> = titles_owned
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.as_str(), i == 3))
+            .collect();
         let mut extras = StripExtras {
             caption_x: Some(1400.0),
             focus: 1.0,
@@ -2710,7 +2755,7 @@ mod tests {
             let sm = StripMetrics::from_scale(scale);
             let p = Palette::DEFAULT;
             let out = strip_quads(
-                &[("Folder".into(), true)],
+                &[("Folder", true)],
                 &mut router,
                 &metrics_8x16(),
                 &p,
@@ -2764,9 +2809,12 @@ mod tests {
         };
         let sm = StripMetrics::default();
         let width = 240.0;
+        let titles_owned: Vec<String> = (0..5).map(|_| "很长的窗口标题".repeat(6)).collect();
         let out = strip_quads(
-            &(0..5)
-                .map(|i| ("很长的窗口标题".repeat(6), i == 0))
+            &titles_owned
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.as_str(), i == 0))
                 .collect::<Vec<_>>(),
             &mut router,
             &metrics_8x16(),
@@ -2798,7 +2846,7 @@ mod tests {
         };
         let sm = StripMetrics::default();
         let out = strip_quads(
-            &[("one".into(), true), ("two".into(), false)],
+            &[("one", true), ("two", false)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,
@@ -2833,7 +2881,7 @@ mod tests {
             glyph_h: 8.0,
             wide: |_| false,
         };
-        let titles = vec![("a".to_string(), false), ("b".to_string(), true)];
+        let titles = vec![("a", false), ("b", true)];
         let out = strip_quads(
             &titles,
             &mut r,
@@ -2882,7 +2930,7 @@ mod tests {
             glyph_h: 8.0,
             wide: |_| false,
         };
-        let one = vec![("solo".to_string(), true)];
+        let one = vec![("solo", true)];
         let out = strip_quads(
             &one,
             &mut r,
@@ -2960,7 +3008,7 @@ mod tests {
         };
         let accent = [0x12, 0x34, 0x56];
         let quads = strip_quads(
-            &[("one".into(), true), ("two".into(), false)],
+            &[("one", true), ("two", false)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,
