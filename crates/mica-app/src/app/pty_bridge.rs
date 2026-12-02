@@ -146,12 +146,64 @@ pub enum PushError {
 
 struct BlState {
     wake: Arc<dyn WakeSink>,
-    data: Vec<u8>,
+    data: BacklogBuf,
     /// 一条 wake 在途(已投递待消费)或待重试。消费批清标记。
     wake_pending: bool,
     /// 投递失败待重试。与 wake_pending 同在 state 锁——monitor 的
     /// "读→补投→清位"与 arm 的"投递→置位"串行化,旧成功不清新失败。
     retry_needed: bool,
+}
+
+/// 有界积压缓冲:读偏移推进代替头部 `drain` 的整段搬运。旧实现每批
+/// `drain(..take)` 把剩余字节整体左移——满积压(pane 2MiB)下每消费
+/// 256KiB 都伴随 ~1.75MiB memmove(2026-12 审计 P2-2)。取批只付消费方
+/// 本来就要付的一次拷贝(产出独立 Vec);`head` 越过半满时一次性压缩,
+/// 摊还代价 ≤ 每消费一字节搬运一字节(峰值分配 ≤ 2×逻辑上限,同
+/// VecDeque 环形语义)。
+#[derive(Default)]
+struct BacklogBuf {
+    buf: Vec<u8>,
+    head: usize,
+}
+
+impl BacklogBuf {
+    /// 逻辑长度(未消费字节)。
+    fn len(&self) -> usize {
+        self.buf.len() - self.head
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.head = 0;
+    }
+
+    fn push(&mut self, chunk: &[u8]) {
+        if self.head * 2 >= self.buf.len() && self.head > 0 {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        self.buf.extend_from_slice(chunk);
+    }
+
+    /// 取走前 `take` 字节(调用方负责 ≤ len):拷出独立 Vec。
+    /// 恰好取尽则整体复位(UI 跟得上时的常态——每批清空零残留)。
+    fn take_front(&mut self, take: usize) -> Vec<u8> {
+        let take = take.min(self.len());
+        let out = self.buf[self.head..self.head + take].to_vec();
+        self.head += take;
+        if self.head == self.buf.len() {
+            self.buf.clear();
+            self.head = 0;
+        } else if self.head * 2 >= self.buf.len() {
+            self.buf.drain(..self.head);
+            self.head = 0;
+        }
+        out
+    }
 }
 
 /// 单 pane 输出积压:转发线程 `push`(阻塞,可取消),UI `drain_batch`。
@@ -174,7 +226,7 @@ impl PtyBacklog {
             cur_gen: AtomicU64::new(0),
             state: Mutex::new(BlState {
                 wake,
-                data: Vec::new(),
+                data: BacklogBuf::default(),
                 wake_pending: false,
                 retry_needed: false,
             }),
@@ -268,7 +320,7 @@ impl PtyBacklog {
                 BUDGET.release(chunk.len() as u64);
                 continue;
             }
-            st.data.extend_from_slice(chunk);
+            st.data.push(chunk);
             self.arm_wake_locked(&mut st);
             return Ok(());
         }
@@ -306,7 +358,7 @@ impl PtyBacklog {
                 return None;
             }
             let take = st.data.len().min(max);
-            let out: Vec<u8> = st.data.drain(..take).collect();
+            let out = st.data.take_front(take);
             st.wake_pending = false;
             st.retry_needed = false;
             out

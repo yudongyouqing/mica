@@ -26,7 +26,7 @@ use mica_core::surface::{
 };
 use mica_render::font::dwrite::DwriteRouter;
 use mica_render::font::metrics::FontMetrics;
-use mica_render::frame::{RowInst, build_rows, repack};
+use mica_render::frame::{RowInst, build_rows, repack_into};
 use mica_render::pipeline::{Renderer, create_context};
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};

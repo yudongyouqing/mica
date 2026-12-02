@@ -5,6 +5,32 @@
 use super::*;
 thread_local! {
     static STRIP_CACHE: RefCell<mica_render::strip_cache::StripCache> = RefCell::new(Default::default());
+    /// 帧实例缓冲池(2026-12 审计 P2-1):draw_frame 的 pane/strip 批缓冲
+    /// 帧间复用——每帧整份重分配是渲染路径最大的分配churn(120×40 视口
+    /// ≈ 450KiB/帧)。池上限 16 条,容量随网格峰值保留(RSS 上界有界)。
+    static INST_POOL: RefCell<Vec<Vec<mica_render::frame::CellInstance>>> =
+        const { RefCell::new(Vec::new()) };
+    /// UIA Name 快照:仅标签数或活跃标题变化才重写(免每帧 format)
+    static UIA_SNAP: RefCell<(usize, String)> = const { RefCell::new((0, String::new())) };
+    /// 标签标题快照(P2-1):owned 副本仅在长度/标题/活跃位变化时重写
+    /// (OSC 标题变更稀少,帧间零 String 克隆)。引用不能跨下方 TABS 的
+    /// get_mut 存活,故快照放独立 TLS,消费方在各 with 闭包内取用。
+    static TITLE_SNAP: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_inst_buf() -> Vec<mica_render::frame::CellInstance> {
+    INST_POOL.with(|p| p.borrow_mut().pop().unwrap_or_default())
+}
+
+/// 归还缓冲:清内容保容量;池满即弃(交还分配器)
+fn return_inst_buf(mut buf: Vec<mica_render::frame::CellInstance>) {
+    buf.clear();
+    INST_POOL.with(|p| {
+        let mut pool = p.borrow_mut();
+        if pool.len() < 16 {
+            pool.push(buf);
+        }
+    });
 }
 
 /// 窗口级 GPU 一次建:TAB_SEED 供 NewTab 复用启动设置。
@@ -170,23 +196,37 @@ pub(super) fn draw_frame() {
     let _ = tab_scroll_adjust(0);
     let sh = strip_h();
     // T05 批次容器:TABS 闭包填充,GPU 阶段消费(闭包早退 = 空批,
-    // GPU 阶段退化为纯清屏帧)
+    // GPU 阶段退化为纯清屏帧)。实例缓冲取自池,帧尾归还(P2-1)
     let mut pane_batches: Vec<PaneBatch> = Vec::new();
-    let mut strip_batch: (u64, Vec<mica_render::frame::CellInstance>) = (0, Vec::new());
+    let mut strip_buf = take_inst_buf();
+    let mut strip_pane = 0u64;
     TABS.with(|tabs| {
         let mut guard = tabs.borrow_mut();
-        // titles 先行收集(不可变借用),再取活跃标签可变借用
+        // titles 快照:仅当长度/标题(含锁定值)/活跃位变化时重写(见
+        // TITLE_SNAP 注释);比较零分配
         let lock = TITLE_LOCK.with(|t| t.borrow().clone());
-        let titles: Vec<(String, bool)> = guard
-            .iter()
-            .enumerate()
-            .map(|(i, tab)| {
-                (
-                    lock.clone().unwrap_or_else(|| tab.title.clone()),
-                    i == ACTIVE.get(),
-                )
-            })
-            .collect();
+        {
+            let active = ACTIVE.get();
+            TITLE_SNAP.with(|snap| {
+                let mut s = snap.borrow_mut();
+                let changed = s.len() != guard.len()
+                    || s.iter()
+                        .zip(guard.iter().enumerate())
+                        .any(|((a, was_active), (i, tab))| {
+                            *a != lock.as_deref().unwrap_or(tab.title.as_str())
+                                || *was_active != (i == active)
+                        });
+                if changed {
+                    s.clear();
+                    s.extend(guard.iter().enumerate().map(|(i, tab)| {
+                        (
+                            lock.as_deref().unwrap_or(tab.title.as_str()).to_owned(),
+                            i == active,
+                        )
+                    }));
+                }
+            });
+        }
         let tab_colors = guard.iter().map(|tab| tab.color).collect();
         let tab_badges = super::strip::tab_badges(&guard);
         // 标签悬停 tooltip 文案:每帧现算(pane 徽标备注即时反映,清空
@@ -194,10 +234,10 @@ pub(super) fn draw_frame() {
         let tab_tip = HOVER_TAB_TIP
             .with(|h| *h.borrow())
             .and_then(|(i, n, hx, hy)| {
-                if n != titles.len() {
+                if n != guard.len() {
                     return None;
                 }
-                let title = titles.get(i)?.0.clone();
+                let title = TITLE_SNAP.with(|s| s.borrow().get(i).map(|(t, _)| t.clone()))?;
                 let badges: Vec<_> = guard[i]
                     .panes
                     .iter()
@@ -214,13 +254,25 @@ pub(super) fn draw_frame() {
             return;
         };
         active.dirty = false;
-        // UIA Name 快照(M5c/T2):每帧刷新,Narrator 随时可读
+        // UIA Name 快照(M5c/T2):Narrator 随时可读;仅标签数或活跃标题
+        // 变化才重写(P2-1:免每帧 format)
         if let Ok(mut name) = uia::UIA_NAME.lock() {
-            let summary = titles
-                .get(ACTIVE.get())
-                .map(|(t, _)| t.as_str())
-                .unwrap_or("");
-            *name = format!("Mica,{} 个标签,{}", titles.len(), summary);
+            let (count, summary) = TITLE_SNAP.with(|s| {
+                let snap = s.borrow();
+                (
+                    snap.len(),
+                    snap.get(ACTIVE.get())
+                        .map(|(t, _)| t.clone())
+                        .unwrap_or_default(),
+                )
+            });
+            UIA_SNAP.with(|s| {
+                let mut snap = s.borrow_mut();
+                if snap.0 != count || snap.1 != summary {
+                    *name = format!("Mica,{count} 个标签,{summary}");
+                    *snap = (count, summary);
+                }
+            });
         }
 
         // ---- T7 分屏渲染:客户区(减 strip)按布局树切给各 pane,逐 pane
@@ -260,19 +312,22 @@ pub(super) fn draw_frame() {
                     .map_or(8192, |gpu| gpu.renderer.max_atlas_dimension())
             });
             let fingerprint = if t.router.needs_resource_recovery() {
-                let shared_ui = (pane.id == focused_pane_id).then(|| {
-                    (
-                        &titles,
-                        shortcuts_hidden(),
-                        SEARCH_OPEN.with(std::cell::Cell::get),
-                        SEARCH_QUERY.with(|q| q.borrow().clone()),
-                        HOVER_URL.with(|h| h.borrow().as_ref().map(|(url, _, _)| url.clone())),
-                        RENAME_OPEN.with(std::cell::Cell::get),
-                        RENAME_QUERY.with(|q| q.borrow().clone()),
-                        t.exited,
-                    )
-                });
-                mica_render::frame::resource_fingerprint(&t.term, &shared_ui)
+                TITLE_SNAP.with(|snap| {
+                    let titles = snap.borrow();
+                    let shared_ui = (pane.id == focused_pane_id).then(|| {
+                        (
+                            &*titles,
+                            shortcuts_hidden(),
+                            SEARCH_OPEN.with(std::cell::Cell::get),
+                            SEARCH_QUERY.with(|q| q.borrow().clone()),
+                            HOVER_URL.with(|h| h.borrow().as_ref().map(|(url, _, _)| url.clone())),
+                            RENAME_OPEN.with(std::cell::Cell::get),
+                            RENAME_QUERY.with(|q| q.borrow().clone()),
+                            t.exited,
+                        )
+                    });
+                    mica_render::frame::resource_fingerprint(&t.term, &shared_ui)
+                })
             } else {
                 0
             };
@@ -307,7 +362,8 @@ pub(super) fn draw_frame() {
                 &damage,
                 &mut t.row_insts,
             );
-            let mut insts = repack(&t.row_insts);
+            let mut insts = take_inst_buf();
+            repack_into(&t.row_insts, &mut insts);
             for inst in &mut insts {
                 inst.pos_uv[0] += rect.x;
                 inst.pos_uv[1] += rect.y;
@@ -403,15 +459,17 @@ pub(super) fn draw_frame() {
             channel(bg.b, fg.b),
             0.0,
         ];
-        let mut strip: Vec<_> = dividers
-            .into_iter()
-            .map(|r| mica_render::frame::CellInstance {
-                pos_uv: [r.x, r.y, 0.0, 0.0],
-                size_uv: [r.w, r.h, 0.0, 0.0],
-                fg: line,
-                bg: line,
-            })
-            .collect();
+        strip_buf.clear();
+        strip_buf.extend(
+            dividers
+                .into_iter()
+                .map(|r| mica_render::frame::CellInstance {
+                    pos_uv: [r.x, r.y, 0.0, 0.0],
+                    size_uv: [r.w, r.h, 0.0, 0.0],
+                    fg: line,
+                    bg: line,
+                }),
+        );
         if rects.len() > 1
             && let Some((_, rect)) = rects.iter().find(|(id, _)| *id == focused_pane_id)
         {
@@ -421,7 +479,7 @@ pub(super) fn draw_frame() {
                 f32::from(fg.b) / 255.0,
                 0.0,
             ];
-            strip.push(mica_render::frame::CellInstance {
+            strip_buf.push(mica_render::frame::CellInstance {
                 pos_uv: [rect.x, rect.y, 0.0, 0.0],
                 size_uv: [
                     (2.0 * sm.k).min(rect.w),
@@ -437,53 +495,64 @@ pub(super) fn draw_frame() {
             let a = strip_r.atlas();
             (a.identity(), a.version())
         };
-        STRIP_CACHE.with(|cache| {
-            strip.extend_from_slice(
-                cache.borrow_mut().get(
-                    &titles,
-                    strip_r,
-                    &ui_m,
-                    &t.palette,
-                    &sm,
-                    mica_render::frame::StripExtras {
-                        drop_slot: tab_drag::drop_slot(),
-                        window_title: lock.clone().or_else(|| t.term.cwd().map(str::to_owned)),
-                        tab_colors,
-                        tab_badges,
-                        tab_shortcuts: tab_shortcuts(titles.len()),
-                        exit_dot,
-                        caption_x: Some(area_w - 3.0 * sm.caption_w),
-                        layout: mica_render::frame::StripLayout {
-                            tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
-                        },
-                        pane_exit,
-                        hover: HOVER_STRIP.with(std::cell::Cell::get),
-                        zoomed: SHARED_HWND
-                            .with(|h| h.borrow().as_ref().and_then(|s| *s.lock().unwrap()))
-                            .is_some_and(|v| unsafe {
-                                windows::Win32::UI::WindowsAndMessaging::IsZoomed(
-                                    windows::Win32::Foundation::HWND(v as _),
+        TITLE_SNAP.with(|snap| {
+            let owned = snap.borrow();
+            let titles: Vec<(&str, bool)> = owned
+                .iter()
+                .map(|(t, active)| (t.as_str(), *active))
+                .collect();
+            STRIP_CACHE.with(|cache| {
+                strip_buf.extend_from_slice(
+                    cache.borrow_mut().get(
+                        &titles,
+                        strip_r,
+                        &ui_m,
+                        &t.palette,
+                        &sm,
+                        mica_render::frame::StripExtras {
+                            drop_slot: tab_drag::drop_slot(),
+                            window_title: lock.clone().or_else(|| t.term.cwd().map(str::to_owned)),
+                            tab_colors,
+                            tab_badges,
+                            tab_shortcuts: tab_shortcuts(titles.len()),
+                            exit_dot,
+                            caption_x: Some(area_w - 3.0 * sm.caption_w),
+                            layout: mica_render::frame::StripLayout {
+                                tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
+                            },
+                            pane_exit,
+                            hover: HOVER_STRIP.with(std::cell::Cell::get),
+                            zoomed: SHARED_HWND
+                                .with(|h| {
+                                    h.borrow()
+                                        .as_ref()
+                                        .and_then(|s| *s.lock().unwrap_or_else(|e| e.into_inner()))
+                                })
+                                .is_some_and(|v| unsafe {
+                                    windows::Win32::UI::WindowsAndMessaging::IsZoomed(
+                                        windows::Win32::Foundation::HWND(v as _),
+                                    )
+                                    .as_bool()
+                                }),
+                            focus: FOCUS_PHASE.with(std::cell::Cell::get),
+                            capsule_dx: capsule_dx_now(),
+                            drag: DRAG_TAB.with(std::cell::Cell::get).map(|i| {
+                                (
+                                    i,
+                                    DRAG_SLOT.with(std::cell::Cell::get),
+                                    DRAG_X.with(std::cell::Cell::get),
                                 )
-                                .as_bool()
                             }),
-                        focus: FOCUS_PHASE.with(std::cell::Cell::get),
-                        capsule_dx: capsule_dx_now(),
-                        drag: DRAG_TAB.with(std::cell::Cell::get).map(|i| {
-                            (
-                                i,
-                                DRAG_SLOT.with(std::cell::Cell::get),
-                                DRAG_X.with(std::cell::Cell::get),
-                            )
-                        }),
-                        tab_dx: TAB_DX.with(|d| d.borrow().clone()),
-                    },
-                    atlas_key,
-                ),
-            )
+                            tab_dx: TAB_DX.with(|d| d.borrow().clone()),
+                        },
+                        atlas_key,
+                    ),
+                )
+            });
         });
         // D28 hover 气泡:悬停链接的 URI overlay(锚点在 WM_MOUSEHOVER 记录)
         if let Some((url, hx, hy)) = HOVER_URL.with(|h| h.borrow().clone()) {
-            strip.extend(mica_render::frame::tooltip_quads(
+            strip_buf.extend(mica_render::frame::tooltip_quads(
                 &url,
                 hx,
                 hy,
@@ -495,7 +564,7 @@ pub(super) fn draw_frame() {
         // 标签悬停 tooltip:完整标题(溢出截断的长标题在此可见)+
         // 徽标备注,复用 D28 气泡管线(锚点在 WM_MOUSEHOVER 记录)
         if let Some((text, hx, hy)) = &tab_tip {
-            strip.extend(mica_render::frame::tooltip_quads(
+            strip_buf.extend(mica_render::frame::tooltip_quads(
                 text,
                 *hx,
                 *hy,
@@ -515,10 +584,15 @@ pub(super) fn draw_frame() {
             let offset = t.term.display_offset() as i32;
             let rows = t.rows as i32;
             let cur = SEARCH_IDX.with(std::cell::Cell::get);
-            let matches = if search_open {
-                SEARCH_MATCHES.with(|m| m.borrow().clone())
+            // P2-1:借用代替整表克隆。Ref 不能逃出 with 闭包,命中框在
+            // 闭包内构建;标签文案只需 len/empty 两个标量,提前取出。
+            let (m_len, m_empty) = if search_open {
+                SEARCH_MATCHES.with(|m| {
+                    let matches = m.borrow();
+                    (matches.len(), matches.is_empty())
+                })
             } else {
-                Vec::new()
+                (0, true)
             };
             let yellow = [
                 t.palette.colors[3].r,
@@ -549,27 +623,30 @@ pub(super) fn draw_frame() {
             if let Some(pr) = pane_rect {
                 if search_open {
                     let mut hit_rects: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
-                    for (mi, (line, col, len)) in matches.iter().enumerate() {
-                        let view = line + offset;
-                        if !(0..rows).contains(&view) {
-                            continue;
+                    SEARCH_MATCHES.with(|m| {
+                        let matches = m.borrow();
+                        for (mi, (line, col, len)) in matches.iter().enumerate() {
+                            let view = line + offset;
+                            if !(0..rows).contains(&view) {
+                                continue;
+                            }
+                            let (x, y, w) = (
+                                pr.x + *col as f32 * t.metrics.cell_width,
+                                pr.y + view as f32 * t.metrics.line_height,
+                                *len as f32 * t.metrics.cell_width,
+                            );
+                            if mi == cur {
+                                hit_rects.push((x, y, w, t.metrics.line_height, true));
+                            } else {
+                                let lh = t.metrics.line_height;
+                                let b = 2.0;
+                                search_overlay.push(mk_quad(x, y, w, b, yellow));
+                                search_overlay.push(mk_quad(x, y + lh - b, w, b, yellow));
+                                search_overlay.push(mk_quad(x, y, b, lh, yellow));
+                                search_overlay.push(mk_quad(x + w - b, y, b, lh, yellow));
+                            }
                         }
-                        let (x, y, w) = (
-                            pr.x + *col as f32 * t.metrics.cell_width,
-                            pr.y + view as f32 * t.metrics.line_height,
-                            *len as f32 * t.metrics.cell_width,
-                        );
-                        if mi == cur {
-                            hit_rects.push((x, y, w, t.metrics.line_height, true));
-                        } else {
-                            let lh = t.metrics.line_height;
-                            let b = 2.0;
-                            search_overlay.push(mk_quad(x, y, w, b, yellow));
-                            search_overlay.push(mk_quad(x, y + lh - b, w, b, yellow));
-                            search_overlay.push(mk_quad(x, y, b, lh, yellow));
-                            search_overlay.push(mk_quad(x + w - b, y, b, lh, yellow));
-                        }
-                    }
+                    });
                     let hl_cur = [
                         yellow[0] as f32 / 255.0,
                         yellow[1] as f32 / 255.0,
@@ -619,10 +696,10 @@ pub(super) fn draw_frame() {
                     }
                 } else if q.is_empty() {
                     "搜索当前分屏".into()
-                } else if matches.is_empty() {
+                } else if m_empty {
                     format!("本分屏 · 无结果 · {q}")
                 } else {
-                    format!("本分屏 · {}/{} · {q}", cur + 1, matches.len())
+                    format!("本分屏 · {}/{} · {q}", cur + 1, m_len)
                 };
                 let end = bar.x + bar.w;
                 let labels = if rename_open {
@@ -680,8 +757,8 @@ pub(super) fn draw_frame() {
                 }
             }
         }
-        strip.extend(search_overlay);
-        strip_batch = (focused_pane_id, strip);
+        strip_buf.extend(search_overlay);
+        strip_pane = focused_pane_id;
     });
     // ---- T05 分批绘制:一次取帧、一次 clear、每批各绑各的图集、一次 present。
     GPU.with(|g| {
@@ -712,14 +789,14 @@ pub(super) fn draw_frame() {
             });
         }
         // strip + 搜索 overlay:焦点图集,无 scissor(strip 在 pane 区外)
-        let (strip_pane, strip_insts) = &strip_batch;
+        let strip_insts = &strip_buf;
         if !strip_insts.is_empty() {
             TABS.with(|tabs| {
                 let guard = tabs.borrow();
                 let Some(p) = guard
                     .iter()
-                    .find(|tab| tab.panes.iter().any(|p| p.id == *strip_pane))
-                    .and_then(|tab| tab.panes.iter().find(|p| p.id == *strip_pane))
+                    .find(|tab| tab.panes.iter().any(|p| p.id == strip_pane))
+                    .and_then(|tab| tab.panes.iter().find(|p| p.id == strip_pane))
                 else {
                     return;
                 };
@@ -729,6 +806,11 @@ pub(super) fn draw_frame() {
         }
         gpu.renderer.end_frame();
     });
+    // 池归还:clear 保容量,下一帧 repack_into 直接复用
+    for batch in pane_batches {
+        return_inst_buf(batch.insts);
+    }
+    return_inst_buf(strip_buf);
 }
 
 #[cfg(test)]
@@ -747,11 +829,15 @@ mod titlebar_perf {
             ("short", "PowerShell".to_string()),
             ("long", "构建日志/Application/".repeat(256)),
         ] {
-            let titles = vec![
+            let titles = [
                 (title, true),
                 ("tests".to_string(), false),
                 ("docs".to_string(), false),
             ];
+            let title_refs: Vec<(&str, bool)> = titles
+                .iter()
+                .map(|(s, active)| (s.as_str(), *active))
+                .collect();
             for animated in [false, true] {
                 let mut cache = mica_render::strip_cache::StripCache::default();
                 let mut samples = Vec::new();
@@ -767,14 +853,13 @@ mod titlebar_perf {
                             },
                             ..Default::default()
                         };
-                        let owned = titles.clone();
                         let mut out = Vec::new();
                         let key = {
                             let a = router.atlas();
                             (a.identity(), a.version())
                         };
                         out.extend_from_slice(cache.get(
-                            &owned,
+                            &title_refs,
                             &mut router,
                             &metrics,
                             &palette,

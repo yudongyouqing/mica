@@ -135,6 +135,8 @@ pub struct Renderer {
     atlas_cache: std::collections::HashMap<u64, AtlasResource>,
     atlas_tick: u64,
     atlas_stats: AtlasStats,
+    /// 窄脏矩形上传的紧凑暂存(P2-3):紧步长行拷出,复用容量
+    upload_scratch: Vec<u8>,
     atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
     atlas_window_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
     glyph_sampler: wgpu::Sampler,
@@ -491,6 +493,7 @@ impl Renderer {
             atlas_cache: std::collections::HashMap::new(),
             atlas_tick: 0,
             atlas_stats: AtlasStats::default(),
+            upload_scratch: Vec::new(),
             atlas_budget,
             atlas_window_budget,
             glyph_sampler,
@@ -755,9 +758,27 @@ impl Renderer {
         if rect.w == 0 || rect.h == 0 {
             return;
         }
+        let full_row = (atlas.width() * 4) as usize;
+        let tight_row = rect.w as usize * 4;
         let offset = ((rect.v * atlas.width() + rect.u) * 4) as usize;
         // Queue::write_texture permits an unaligned row stride (wgpu 30); unlike
         // encoder buffer copies it does not require 256-byte row alignment.
+        // 窄脏矩形用紧步长(P2-3):write_texture 按行步长暂存源字节,全宽
+        // 步长会把单个 8px 字形的上传暂存量放大数十倍(512px 宽图集 ×
+        // rect.h 行)。整宽矩形保持零拷贝直传。
+        let data: &[u8] = if tight_row == full_row {
+            &atlas.texture()[offset..]
+        } else {
+            let src = atlas.texture();
+            self.upload_scratch.clear();
+            self.upload_scratch.reserve(tight_row * rect.h as usize);
+            for y in 0..rect.h as usize {
+                let row = offset + y * full_row;
+                self.upload_scratch
+                    .extend_from_slice(&src[row..row + tight_row]);
+            }
+            &self.upload_scratch
+        };
         self.queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
@@ -769,10 +790,10 @@ impl Renderer {
                 },
                 aspect: wgpu::TextureAspect::All,
             },
-            &atlas.texture()[offset..],
+            data,
             wgpu::TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(atlas.width() * 4),
+                bytes_per_row: Some(tight_row as u32),
                 rows_per_image: Some(rect.h),
             },
             wgpu::Extent3d {
@@ -1251,6 +1272,60 @@ mod tests {
         let data = slice.get_mapped_range().expect("map range").to_vec();
         buf.unmap();
         data
+    }
+
+    /// P2-3 回归:窄脏矩形走紧步长暂存上传,纹素必须逐位落位——
+    /// 步长算错会整行错位/垃圾。A 字形经全幅首传(整宽直传路径),
+    /// B 字形经窄脏矩形(紧步长路径),双路径同帧回读校验。
+    #[test]
+    fn dirty_rect_tight_stride_upload_lands_exact_texels() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return; // 无适配器(headless/CI 限制):跳过,不当作失败
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("mica-render-tight-stride-test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("test device");
+        let ctx = GpuContext {
+            adapter,
+            device: device.clone(),
+            queue: queue.clone(),
+        };
+        let mut renderer = Renderer::new(&ctx, TextureFormat::Bgra8Unorm).unwrap();
+        let mut atlas = GlyphAtlas::new(256, 64);
+        let a = atlas.insert(&GlyphBitmap::from_coverage(8, 8, vec![200; 64]));
+        renderer.set_atlas(&atlas); // 首传:revision 0 → 全幅(整宽直传)
+        let b = atlas.insert(&GlyphBitmap::from_coverage(8, 8, vec![90; 64]));
+        assert_ne!((b.u, b.v), (a.u, a.v), "两字形须落不同槽");
+        assert_eq!(renderer.atlas_stats().uploads, 1);
+        renderer.set_atlas(&atlas); // 窄脏矩形(w=8 ≠ 256)→ 紧步长暂存路径
+        assert_eq!(renderer.atlas_stats().uploads, 2);
+        let tex = renderer.atlas_texture.clone().expect("atlas bound");
+        let data = read_pixels(
+            &device,
+            &queue,
+            &tex,
+            wgpu::Extent3d {
+                width: 256,
+                height: 64,
+                depth_or_array_layers: 1,
+            },
+        );
+        let alpha = |x: u32, y: u32| data[((y * 256 + x) * 4 + 3) as usize];
+        for y in 0..8u32 {
+            for x in 0..8u32 {
+                assert_eq!(alpha(a.u + x, a.v + y), 200, "字形 A(全幅直传)");
+                assert_eq!(alpha(b.u + x, b.v + y), 90, "字形 B(紧步长暂存)");
+            }
+        }
     }
 
     /// T05 分屏图集归属的像素级回归:左右两批各绑自己的图集(相同 UV
