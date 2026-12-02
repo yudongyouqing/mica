@@ -17,7 +17,7 @@ use mica_core::surface::{CursorShape, Damage, Surface};
 use crate::color::{mix, relative_luminance, resolve, rgb3};
 use crate::font::GlyphStyle;
 use crate::font::metrics::FontMetrics;
-use crate::font::router::GlyphRouter;
+use crate::font::router::{GlyphInfo, GlyphRouter};
 
 /// Visible glyph/style working set, evaluated only under resource pressure.
 /// Scrollback outside the viewport cannot force resource-recovery rebuilds.
@@ -1289,8 +1289,8 @@ pub struct RowInst {
 
 /// D28 hover URI 气泡(2026-12 起标签悬停 tooltip 复用):主窗 overlay
 /// (spec 的 WS_POPUP 简化——零新窗口零新管线,同功能;越窗裁剪 v1 接受)。
-/// 圆角悬浮片 + 逐字路由文字(截断 40 字符;宽字形按实际位宽推进,
-/// CJK 标题/徽标备注不叠字),锚点为鼠标位 + 偏移(app 侧传入)。
+/// 圆角悬浮片 + 逐字路由文字(宽字形按实际位宽推进,CJK 标题/徽标备注
+/// 不叠字),超出像素预算以省略号收尾,锚点为鼠标位 + 偏移(app 侧传入)。
 pub fn tooltip_quads(
     url: &str,
     x: f32,
@@ -1299,22 +1299,42 @@ pub fn tooltip_quads(
     metrics: &FontMetrics,
     palette: &Palette,
 ) -> Vec<CellInstance> {
+    // tooltip 像素预算(格数 × 格宽,随字号/DPI 缩放):取代旧版 40 字符
+    // 硬截断——长标题不再吞掉徽标备注,超宽以 "…" 收尾(app 侧组装
+    // 文案时已优先保全备注,这里是渲染层兜底)
+    const TOOLTIP_BUDGET_CELLS: f32 = 80.0;
     let bg_of = |rgb: [u8; 3]| to_color(rgb);
-    let chars: Vec<char> = url.chars().take(40).collect();
+    let budget = metrics.cell_width * TOOLTIP_BUDGET_CELLS;
     // 先路由后排版:宽字形(CJK/emoji——标签标题与徽标备注的常态)按
     // 实际位宽推进,窄字回退格宽;旧版一律按等宽格步进,中文会叠字
-    let glyphs: Vec<_> = chars
-        .iter()
-        .map(|&ch| router.route(ch, GlyphStyle::PLAIN))
-        .collect();
-    let text_w = glyphs
-        .iter()
-        .map(|g| g.size_px[0].max(metrics.cell_width))
-        .sum::<f32>();
+    let mut kept: Vec<(GlyphInfo, f32)> = Vec::new();
+    let mut text_w = 0.0;
+    let mut truncated = false;
+    for ch in url.chars() {
+        let g = router.route(ch, GlyphStyle::PLAIN);
+        let adv = g.size_px[0].max(metrics.cell_width);
+        if !kept.is_empty() && text_w + adv > budget {
+            truncated = true;
+            break;
+        }
+        kept.push((g, adv));
+        text_w += adv;
+    }
+    if truncated {
+        // 省略号也要挤进预算:从尾部回退到放得下为止(至少留一枚正字)
+        let ellipsis = router.route('…', GlyphStyle::PLAIN);
+        let ellipsis_adv = ellipsis.size_px[0].max(metrics.cell_width);
+        while text_w + ellipsis_adv > budget && kept.len() > 1 {
+            let (_, adv) = kept.pop().expect("len > 1 已验");
+            text_w -= adv;
+        }
+        kept.push((ellipsis, ellipsis_adv));
+        text_w += ellipsis_adv;
+    }
     let pad = 6.0;
     let w = text_w + pad * 2.0;
     let h = metrics.line_height + pad;
-    let mut out = Vec::with_capacity(1 + chars.len());
+    let mut out = Vec::with_capacity(1 + kept.len());
     // 圆角悬浮片(2026-10):面色 = 背景向前景 18% 提亮(纯背景色会隐身),
     // 硬边圆角(discard 模式,rounded_hard)——悬浮层下是任意终端内容,
     // 底衬不可预知;旧 1px 边框随圆角化退役
@@ -1333,8 +1353,7 @@ pub fn tooltip_quads(
     out.push(rounded_hard(x, y, w, h, face, 6.0));
     let text_y = (h - metrics.line_height) / 2.0;
     let mut pen = x + pad;
-    for g in &glyphs {
-        let adv = g.size_px[0].max(metrics.cell_width);
+    for (g, adv) in &kept {
         if g.size_px[0] > 0.0 {
             out.push(CellInstance {
                 pos_uv: [
@@ -1348,7 +1367,7 @@ pub fn tooltip_quads(
                 bg: bg_of(face),
             });
         }
-        pen += adv;
+        pen += *adv;
     }
     out
 }
@@ -2006,6 +2025,50 @@ mod tests {
         );
         let dx = quads[2].pos_uv[0] - quads[1].pos_uv[0];
         assert!((dx - 8.0).abs() < 1e-3, "窄字形按格宽步进,得 {dx}");
+    }
+
+    #[test]
+    fn tooltip_truncates_to_pixel_budget_with_ellipsis() {
+        // 像素预算(80 格 × 8px = 640px)取代旧版 40 字符硬截断:超宽
+        // 文本以 "…" 收尾、底片宽度恰好封顶在预算内;短文本原样全渲染。
+        let mut router = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |_| false,
+        };
+        let quads = tooltip_quads(
+            &"a".repeat(100),
+            10.0,
+            20.0,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        // 640px 预算:79 个 a(632px)+ 省略号(8px)= 640 → 80 枚字形
+        assert_eq!(quads.len(), 81, "底片 + 79 字 + 省略号");
+        assert!((quads[0].size_uv[0] - (640.0 + 12.0)).abs() < 1e-3);
+        let last_dx = quads[80].pos_uv[0] - quads[79].pos_uv[0];
+        assert!((last_dx - 8.0).abs() < 1e-3, "省略号照常步进");
+        // 短文本:不截断、无省略号
+        let mut fresh = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |_| false,
+        };
+        let quads = tooltip_quads(
+            "short",
+            10.0,
+            20.0,
+            &mut fresh,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        assert_eq!(quads.len(), 6, "底片 + 5 字,无省略号");
+        assert!((quads[0].size_uv[0] - (5.0 * 8.0 + 12.0)).abs() < 1e-3);
     }
 
     #[test]

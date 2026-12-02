@@ -848,8 +848,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // strip 区(T7):命中标签则切换、+ 新建、箭头步进滚动(#39)
             match strip_hit(px, py) {
                 Some(mica_render::frame::StripTabHit::Tab(idx)) => {
-                    // 悬停态即刻同步到按下位(点击后旧高亮不再闪别的标签)
+                    // 悬停态即刻同步到按下位(点击后旧高亮不再闪别的标签);
+                    // 按下即消费悬停语义——标签 tooltip 不残留旧锚点
                     HOVER_STRIP.with(|s| s.set(strip_hover_at(px, py)));
+                    clear_tab_tooltip();
                     // × 关闭区(与渲染同几何,均分等宽):标签尾部 close_w;
                     // 单标签无 ×(整窗关闭走 caption),退回切换
                     let sm = strip_metrics();
