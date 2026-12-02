@@ -202,6 +202,8 @@ pub const TAB_PAD_BASE: f32 = 10.0;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StripMetrics {
     pub title_centered: bool,
+    /// `strip-title-align` 是否被显式写过:未写过时单行窗口默认居中。
+    pub title_align_explicit: bool,
     pub title_highlight: bool,
     pub title_highlight_color: Option<[u8; 3]>,
     pub title_highlight_opacity: f32,
@@ -260,6 +262,7 @@ impl StripMetrics {
         let c = |v: Option<Rgb>| v.map(|r| [r.r, r.g, r.b]);
         Self {
             title_centered: cfg.title_centered,
+            title_align_explicit: cfg.title_align_explicit,
             title_highlight: cfg.title_highlight,
             title_highlight_color: c(cfg.title_highlight_color),
             title_highlight_opacity: cfg.title_highlight_opacity,
@@ -645,6 +648,9 @@ pub fn strip_quads(
     // 可恒显):条高只余标题行
     let single = sm.hide_single && titles.len() <= 1 && drop_slot.is_none();
     let eff_h = if single { sm.title_h } else { sm.h };
+    // 未显式配置 `strip-title-align` 时,单行(单会话)窗口标题默认居中;
+    // 显式 left/center 与多标签默认对齐不受默认值变化波及。
+    let center_title = sm.title_centered || (single && !sm.title_align_explicit);
     // 全条底(两行同色;发丝线退役——活跃块要与内容区无缝相接)
     let strip_w = caption_x
         .map(|cx| (cx + 3.0 * sm.caption_w).max(0.0))
@@ -681,21 +687,13 @@ pub fn strip_quads(
     let right = (caption_x.unwrap_or(strip_w) - 8.0 * k).max(left);
     let center = (strip_w * 0.5).clamp(left, right);
     let pad_x = if sm.title_highlight { 8.0 * k } else { 0.0 };
-    let single_badge = single
-        .then(|| tab_badges.first().copied())
-        .flatten()
-        .and_then(|state| badge_color(state, bar));
-    let badge_reserve = if single_badge.is_some() {
-        badge_d + badge_gap
-    } else {
-        0.0
-    };
-    let title_avail = (if sm.title_centered {
+    // 单行(单会话)不再画标签状态点:第二行的一切标识随行退场,第一行
+    // 只剩窗口标题(定稿 2026-12-02)。
+    let title_avail = (if center_title {
         2.0 * (center - left).min(right - center)
     } else {
         right - left
-    } - 2.0 * pad_x
-        - badge_reserve)
+    } - 2.0 * pad_x)
         .max(0.0);
     let title = window_title.as_deref().unwrap_or_else(|| {
         titles
@@ -748,10 +746,10 @@ pub fn strip_quads(
     if ink_top.is_finite() && ink_bottom.is_finite() {
         title_y = (sm.title_h - (ink_bottom - ink_top)) * 0.5 - ink_top;
     }
-    let text_x = if sm.title_centered {
-        center - (text_w + badge_reserve) * 0.5 + badge_reserve
+    let text_x = if center_title {
+        center - text_w * 0.5
     } else {
-        left + pad_x + badge_reserve
+        left + pad_x
     };
     let title_face = if sm.title_highlight && text_w > 0.0 {
         let accent = sm.title_highlight_color.unwrap_or(white);
@@ -774,26 +772,6 @@ pub fn strip_quads(
             title_face,
             bar,
             (r, r),
-        ));
-    }
-    if let Some(color) = single_badge
-        && badge_d + badge_reserve <= right - left
-    {
-        // Title layout already reserves the capsule's padding on both sides.
-        // Place the badge outside that padding, preserving the full badge gap.
-        let highlight_inset = if sm.title_highlight && text_w > 0.0 {
-            pad_x
-        } else {
-            0.0
-        };
-        out.push(rounded(
-            text_x - badge_reserve - highlight_inset,
-            (sm.title_h - badge_d) * 0.5,
-            badge_d,
-            badge_d,
-            color,
-            bar,
-            (badge_d * 0.5, badge_d * 0.5),
         ));
     }
     let mut tx = text_x;
@@ -2426,6 +2404,7 @@ mod tests {
                 let cfg = StripCfg {
                     title_h: title_height,
                     tab_h: title_height + 2.0,
+                    hide_single: false,
                     ..Default::default()
                 };
                 let sm = StripMetrics::from_scale_cfg(scale, &cfg);
@@ -2484,8 +2463,9 @@ mod tests {
         for scale in [1.0, 1.5] {
             for count in [1, 2, 6] {
                 for hovered in [false, true] {
+                    // 单行模式不再画标签徽标,徽标占位语义只在双行标签里
                     let mut sm = StripMetrics::from_scale(scale);
-                    sm.hide_single = count == 1;
+                    sm.hide_single = false;
                     let d = (6.0 * scale).round();
                     let gap = (6.0 * scale).round();
                     let mut router = FakeRouter {
@@ -2532,9 +2512,7 @@ mod tests {
                     let dot = dots[0];
                     let left = dot.pos_uv[0];
                     let end = left + d;
-                    if count > 1 {
-                        assert!(left >= tabs_x0(&sm) + sm.tab_close_w);
-                    }
+                    assert!(left >= tabs_x0(&sm) + sm.tab_close_w);
                     let glyphs = output
                         .iter()
                         .filter(|q| {
@@ -2562,66 +2540,122 @@ mod tests {
     }
 
     #[test]
-    fn single_badge_stays_outside_highlight_capsule_at_all_dpis() {
+    fn single_row_hides_tab_badge_centers_title_and_keeps_multi_tab_badges() {
+        // 单会话单行(2026-12-02 定稿):状态点随第二行退场;未显式配置
+        // `strip-title-align` 时标题默认居中,显式 left 保持左对齐;显式
+        // 标题高亮胶囊保留;多标签(双行)的徽标圆点不受影响。
         for scale in [1.0, 1.25, 1.5, 2.0] {
-            for centered in [false, true] {
-                for width in [180.0, 300.0, 620.0] {
-                    let mut sm = StripMetrics::from_scale(scale);
-                    sm.hide_single = true;
-                    sm.title_highlight = true;
-                    sm.title_centered = centered;
-                    let d = (6.0 * scale).round();
-                    let gap = (6.0 * scale).round();
-                    let h = (metrics_8x16().line_height + 6.0 * scale)
-                        .min((sm.title_h - 6.0 * scale).max(0.0));
-                    let mut router = FakeRouter {
-                        atlas_w: 128.0,
-                        atlas_h: 128.0,
-                        glyph_w: 4.0 * scale,
-                        glyph_h: 8.0 * scale,
-                        wide: |_| false,
-                    };
-                    let total_w = width * scale;
-                    let caption = total_w - 3.0 * sm.caption_w;
-                    let title = "a long terminal title ".repeat(5);
-                    let output = strip_quads(
-                        &[(title.as_str(), true)],
-                        &mut router,
+            for width in [180.0, 300.0, 620.0] {
+                let mut sm = StripMetrics::from_scale(scale);
+                sm.title_highlight = true;
+                let d = (6.0 * scale).round();
+                let h = (metrics_8x16().line_height + 6.0 * scale)
+                    .min((sm.title_h - 6.0 * scale).max(0.0));
+                let mut router = FakeRouter {
+                    atlas_w: 128.0,
+                    atlas_h: 128.0,
+                    glyph_w: 4.0 * scale,
+                    glyph_h: 8.0 * scale,
+                    wide: |_| false,
+                };
+                let total_w = width * scale;
+                let caption = total_w - 3.0 * sm.caption_w;
+                let title = "a long terminal title ".repeat(5);
+                let render = |router: &mut FakeRouter, sm: &StripMetrics| {
+                    strip_quads(
+                        &[(&title, true)],
+                        router,
                         &metrics_8x16(),
                         &Palette::DEFAULT,
-                        &sm,
+                        sm,
                         StripExtras {
                             tab_badges: vec![BadgeState::Attention],
                             caption_x: Some(caption),
                             focus: 1.0,
                             ..Default::default()
                         },
-                    );
-                    let dot = output
-                        .iter()
-                        .find(|q| q.size_uv == [d, d, 0.0, 0.0] && q.bg[3] == d * 0.5)
-                        .expect("single-tab badge");
-                    let dot_right = dot.pos_uv[0] + d;
-                    assert!(dot.pos_uv[0] >= 28.0 * scale - 0.01);
-                    assert!(dot_right <= caption - 8.0 * scale + 0.01);
-                    if let Some(capsule) = output.iter().find(|q| {
-                        q.size_uv[2] == 0.0
-                            && q.size_uv[0] > d
+                    )
+                };
+                let out = render(&mut router, &sm);
+                // 1) 单行:没有任何徽标圆点(旧 single_badge 行为退役)
+                assert!(
+                    !out.iter()
+                        .any(|q| q.size_uv == [d, d, 0.0, 0.0] && q.bg[3] == d * 0.5),
+                    "scale={scale} width={width}: single row must hide the tab badge"
+                );
+                // 3) 未显式对齐 → 单行标题默认居中(几何先算:窄窗居中
+                // 可用宽会塌缩为 0——基线行为,胶囊/居中只在有余量时断言)
+                let left = 28.0 * scale;
+                let right = caption - 8.0 * scale;
+                let center = (total_w * 0.5).clamp(left, right);
+                let has_room = right - left > 2.0 * 8.0 * scale + 40.0 * scale;
+                // 2) 显式标题高亮胶囊保留
+                if has_room {
+                    assert!(
+                        out.iter().any(|q| q.size_uv[2] == 0.0
                             && (q.size_uv[1] - h).abs() < 0.01
-                            && (q.pos_uv[1] - (sm.title_h - h) * 0.5).abs() < 0.01
-                    }) {
-                        assert!(
-                            capsule.pos_uv[0] >= dot_right + gap - 0.01,
-                            "scale={scale} centered={centered} width={width}: badge right {dot_right}, capsule left {}",
-                            capsule.pos_uv[0]
-                        );
-                        if centered {
-                            let group_center =
-                                (dot.pos_uv[0] + capsule.pos_uv[0] + capsule.size_uv[0]) * 0.5;
-                            assert!((group_center - total_w * 0.5).abs() < 0.01);
-                        }
-                    }
+                            && (q.pos_uv[1] - (sm.title_h - h) * 0.5).abs() < 0.01),
+                        "scale={scale} width={width}: highlight capsule stays"
+                    );
                 }
+                let xs: Vec<f32> = out
+                    .iter()
+                    .filter(|q| {
+                        q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h && q.pos_uv[0] < caption
+                    })
+                    .map(|q| q.pos_uv[0])
+                    .collect();
+                assert_eq!(!xs.is_empty(), has_room, "scale={scale} width={width}");
+                if has_room {
+                    let group_center = (xs.iter().cloned().fold(f32::INFINITY, f32::min)
+                        + xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max))
+                        * 0.5;
+                    // 笔位采样(含字形 1px 偏移与末字 advance 尾差):
+                    // 组中心与几何中心的差在半格内即判居中
+                    assert!(
+                        (group_center - center).abs() < 4.5 * scale,
+                        "scale={scale} width={width}: default-centered title at {group_center}, want {center}"
+                    );
+                }
+                // 4) 显式 left → 左对齐不被默认值波及
+                let mut sm_left = sm;
+                sm_left.title_align_explicit = true;
+                sm_left.title_centered = false;
+                let out = render(&mut router, &sm_left);
+                if has_room {
+                    let first_x = out
+                        .iter()
+                        .filter(|q| {
+                            q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h && q.pos_uv[0] < caption
+                        })
+                        .map(|q| q.pos_uv[0])
+                        .fold(f32::INFINITY, f32::min);
+                    assert!(
+                        (first_x - (left + 8.0 * scale)).abs() < 2.0 * scale,
+                        "scale={scale}: explicit left stays left at {first_x}"
+                    );
+                }
+                // 5) 多标签(双行)徽标不受单行默认影响
+                let mut sm2 = StripMetrics::from_scale(scale);
+                sm2.hide_single = false;
+                let out = strip_quads(
+                    &[("one", true), ("two", false)],
+                    &mut router,
+                    &metrics_8x16(),
+                    &Palette::DEFAULT,
+                    &sm2,
+                    StripExtras {
+                        tab_badges: vec![BadgeState::Attention, BadgeState::Idle],
+                        caption_x: Some(caption),
+                        focus: 1.0,
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    out.iter()
+                        .any(|q| q.size_uv == [d, d, 0.0, 0.0] && q.bg[3] == d * 0.5),
+                    "scale={scale}: multi-tab badge dots survive"
+                );
             }
         }
     }
@@ -2647,7 +2681,10 @@ mod tests {
                 &mut router,
                 &metrics_8x16(),
                 &palette,
-                &StripMetrics::default(),
+                &StripMetrics {
+                    hide_single: false,
+                    ..StripMetrics::default()
+                },
                 StripExtras {
                     tab_badges: vec![state],
                     caption_x: Some(900.0),
@@ -2991,6 +3028,30 @@ mod tests {
                 && q.size_uv == [3.0 * sm.k, sm.h - sm.title_h, 0.0, 0.0]),
             "external drag exposes the insertion marker even for a single tab"
         );
+        // 显式双行(strip-hide-single-tab = false):单标签也画第二行
+        let sm_dual = StripMetrics {
+            hide_single: false,
+            ..StripMetrics::default()
+        };
+        let out = strip_quads(
+            &one,
+            &mut r,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            &sm_dual,
+            StripExtras {
+                caption_x: Some(400.0),
+                focus: 1.0,
+                ..Default::default()
+            },
+        );
+        assert!(
+            out.iter()
+                .any(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h),
+            "显式双行:单标签第二行照常"
+        );
+        // 配置默认经 from_scale_cfg 流入:单标签即单行
+        assert!(StripMetrics::from_scale(1.0).hide_single);
     }
 
     #[test]
