@@ -15,7 +15,7 @@ use mica_core::{
     surface::{Damage, ScreenSize, Surface},
 };
 use mica_render::font::dwrite::DwriteRouter;
-use mica_render::frame::{build_rows, repack};
+use mica_render::frame::{build_rows, repack_into};
 use mica_render::pipeline::{Renderer, create_context};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -44,6 +44,8 @@ struct QtState {
     config: wgpu::SurfaceConfiguration,
     /// 输入辅助:QT 窗口自己的代理对暂存(与主窗共用 TLS 会串号,故本地)
     pending_surrogate: u32,
+    /// 帧实例缓冲(P2-1):qt_draw 帧间复用,清内容保容量
+    frame_scratch: Vec<mica_render::frame::CellInstance>,
 }
 
 thread_local! {
@@ -279,6 +281,7 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
             wgpu_surface,
             config,
             pending_surrogate: 0,
+            frame_scratch: Vec::new(),
         })
     });
 
@@ -375,6 +378,7 @@ pub fn forget_state() {
             wgpu_surface,
             config,
             pending_surrogate: _,
+            frame_scratch: _,
         } = st;
         *wake_hwnd.lock().unwrap_or_else(|e| e.into_inner()) = None;
         let mut renderer = renderer;
@@ -935,7 +939,9 @@ fn qt_draw(st: &mut QtState) {
         &damage,
         &mut t.row_insts,
     );
-    let mut instances = repack(&t.row_insts);
+    // P2-1:实例缓冲帧间复用(take 出来避开对 st 的重复可变借用)
+    let mut instances = std::mem::take(&mut st.frame_scratch);
+    repack_into(&t.row_insts, &mut instances);
     // #37:退出横幅(顶行,后发先至盖在内容上):色板红/绿槽 + 白字,
     // 提示收起后重开。先于图集装载段(路由要可变借 router)
     if let Some(code) = t.exited {
@@ -978,6 +984,7 @@ fn qt_draw(st: &mut QtState) {
     // the CPU revision has not changed. Renderer handles no-upload cache hits.
     st.renderer.set_atlas(&t.router.atlas());
     st.renderer.draw(&st.wgpu_surface, &st.config, &instances);
+    st.frame_scratch = instances;
 }
 
 static GLOBAL_QT_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
@@ -1053,6 +1060,14 @@ pub(super) fn apply_ipc(
                 super::window_ipc::read_terminal(req, t)
             }
             "set-badge" => super::window_ipc::badge_terminal(req, t),
+            // Quick Terminal 是覆盖层不是普通标签:控制面关闭一律安全
+            // 拒绝(隐藏走系统快捷键/失焦),绝不误杀主窗
+            "close-pane" => {
+                eprintln!("ipc: close-pane 指向 Quick Terminal,已拒绝");
+                IpcResponse::error(req.id, IpcError::BadTarget)
+            }
+            // Quick Terminal 没有标签条,自定义标签标题无落点
+            "set-title" => IpcResponse::error(req.id, IpcError::BadTarget),
             "send-text" => {
                 let bytes = req.text.as_deref().unwrap_or_default().as_bytes();
                 let payload = if t.term.bracketed_paste_active() {

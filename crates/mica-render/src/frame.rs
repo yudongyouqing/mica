@@ -17,7 +17,7 @@ use mica_core::surface::{CursorShape, Damage, Surface};
 use crate::color::{mix, relative_luminance, resolve, rgb3};
 use crate::font::GlyphStyle;
 use crate::font::metrics::FontMetrics;
-use crate::font::router::GlyphRouter;
+use crate::font::router::{GlyphInfo, GlyphRouter};
 
 /// Visible glyph/style working set, evaluated only under resource pressure.
 /// Scrollback outside the viewport cannot force resource-recovery rebuilds.
@@ -577,7 +577,7 @@ pub fn find_row_matches(
 /// pane_exit(M5b/T3):[exit N] 文本,状态点左侧。
 /// layout(T8):溢出滚动——越界标签不发射,滚轮驱动,箭头命中区暂缓。
 pub fn strip_quads(
-    titles: &[(String, bool)],
+    titles: &[(&str, bool)],
     router: &mut dyn GlyphRouter,
     metrics: &FontMetrics,
     palette: &Palette,
@@ -701,8 +701,7 @@ pub fn strip_quads(
         titles
             .iter()
             .find(|(_, active)| *active)
-            .map(|(t, _)| t.as_str())
-            .unwrap_or_default()
+            .map_or("", |(t, _)| *t)
     });
     let ell = router.route('\u{2026}', GlyphStyle::PLAIN);
     let ell_advance = router.ui_advance('\u{2026}').unwrap_or_else(|| adv(&ell));
@@ -915,12 +914,12 @@ pub fn strip_quads(
             (0..n).collect()
         };
         for (slot, &i) in order.iter().enumerate() {
-            let (title, active) = &titles[i];
+            let &(title, active) = &titles[i];
             let slot_x = tabs_x0(sm) + slot as f32 * (w + sm.tab_gap) - shift;
             let squeeze = tab_dx.get(i).copied().unwrap_or(0.0);
             let x0 = if i == drag_idx {
                 drag_x - shift
-            } else if *active {
+            } else if active {
                 slot_x + capsule_dx + squeeze
             } else {
                 slot_x + squeeze
@@ -931,14 +930,14 @@ pub fn strip_quads(
             let tab_start = out.len();
             let hovered = hover.tab == Some(i) && i != drag_idx;
             let hover_face = mix(inactive_face, white, 0.05);
-            let (backdrop, ink) = if *active {
+            let (backdrop, ink) = if active {
                 (active_face, white)
             } else if hovered {
                 (hover_face, white)
             } else {
                 (inactive_face, ink2)
             };
-            if *active || hovered {
+            if active || hovered {
                 let radius = sm.tab_top_r.min(pill_h * 0.5);
                 let border = mix(backdrop, white, 0.18);
                 out.push(rounded(
@@ -1004,9 +1003,13 @@ pub fn strip_quads(
             } else {
                 0.0
             };
+            // 居中锚恒为完整标签文字区:提示药丸的出现/消失(按下标签时
+            // 暂时隐藏、窄标签触宽度门控)不得挪动文字,否则每次点击
+            // 标签标题都会左右跳。药丸可见时只把放不下的部分向左让位。
+            let full_avail = (label_right - label_left - badge_reserve).max(0.0);
             let available = (text_right - label_left - badge_reserve).max(0.0);
             let style = GlyphStyle {
-                bold: *active,
+                bold: active,
                 italic: false,
             };
             let mut label = Vec::new();
@@ -1034,7 +1037,8 @@ pub fn strip_quads(
                     label_width += ell_advance;
                 }
             }
-            let content_x = label_left + (available - label_width).max(0.0) * 0.5;
+            let content_x = (label_left + (full_avail - label_width).max(0.0) * 0.5)
+                .min((text_right - badge_reserve - label_width).max(label_left));
             if let Some(color) = badge {
                 out.push(rounded(
                     content_x,
@@ -1282,9 +1286,10 @@ pub struct RowInst {
     pub glyphs: Vec<CellInstance>,
 }
 
-/// D28 hover URI 气泡:主窗 overlay(spec 的 WS_POPUP 简化——零新窗口零
-/// 新管线,同功能;越窗裁剪 v1 接受)。bg + 1px 边框 + 等宽文字(截断
-/// 40 字符),锚点为鼠标位 + 偏移(app 侧传入)。
+/// D28 hover URI 气泡(2026-12 起标签悬停 tooltip 复用):主窗 overlay
+/// (spec 的 WS_POPUP 简化——零新窗口零新管线,同功能;越窗裁剪 v1 接受)。
+/// 圆角悬浮片 + 逐字路由文字(宽字形按实际位宽推进,CJK 标题/徽标备注
+/// 不叠字),超出像素预算以省略号收尾,锚点为鼠标位 + 偏移(app 侧传入)。
 pub fn tooltip_quads(
     url: &str,
     x: f32,
@@ -1293,13 +1298,42 @@ pub fn tooltip_quads(
     metrics: &FontMetrics,
     palette: &Palette,
 ) -> Vec<CellInstance> {
+    // tooltip 像素预算(格数 × 格宽,随字号/DPI 缩放):取代旧版 40 字符
+    // 硬截断——长标题不再吞掉徽标备注,超宽以 "…" 收尾(app 侧组装
+    // 文案时已优先保全备注,这里是渲染层兜底)
+    const TOOLTIP_BUDGET_CELLS: f32 = 80.0;
     let bg_of = |rgb: [u8; 3]| to_color(rgb);
-    let chars: Vec<char> = url.chars().take(40).collect();
-    let text_w = chars.len() as f32 * metrics.cell_width;
+    let budget = metrics.cell_width * TOOLTIP_BUDGET_CELLS;
+    // 先路由后排版:宽字形(CJK/emoji——标签标题与徽标备注的常态)按
+    // 实际位宽推进,窄字回退格宽;旧版一律按等宽格步进,中文会叠字
+    let mut kept: Vec<(GlyphInfo, f32)> = Vec::new();
+    let mut text_w = 0.0;
+    let mut truncated = false;
+    for ch in url.chars() {
+        let g = router.route(ch, GlyphStyle::PLAIN);
+        let adv = g.size_px[0].max(metrics.cell_width);
+        if !kept.is_empty() && text_w + adv > budget {
+            truncated = true;
+            break;
+        }
+        kept.push((g, adv));
+        text_w += adv;
+    }
+    if truncated {
+        // 省略号也要挤进预算:从尾部回退到放得下为止(至少留一枚正字)
+        let ellipsis = router.route('…', GlyphStyle::PLAIN);
+        let ellipsis_adv = ellipsis.size_px[0].max(metrics.cell_width);
+        while text_w + ellipsis_adv > budget && kept.len() > 1 {
+            let (_, adv) = kept.pop().expect("len > 1 已验");
+            text_w -= adv;
+        }
+        kept.push((ellipsis, ellipsis_adv));
+        text_w += ellipsis_adv;
+    }
     let pad = 6.0;
     let w = text_w + pad * 2.0;
     let h = metrics.line_height + pad;
-    let mut out = Vec::with_capacity(1 + chars.len());
+    let mut out = Vec::with_capacity(1 + kept.len());
     // 圆角悬浮片(2026-10):面色 = 背景向前景 18% 提亮(纯背景色会隐身),
     // 硬边圆角(discard 模式,rounded_hard)——悬浮层下是任意终端内容,
     // 底衬不可预知;旧 1px 边框随圆角化退役
@@ -1317,22 +1351,22 @@ pub fn tooltip_quads(
     );
     out.push(rounded_hard(x, y, w, h, face, 6.0));
     let text_y = (h - metrics.line_height) / 2.0;
-    for (ci, ch) in chars.iter().enumerate() {
-        let g = router.route(*ch, GlyphStyle::PLAIN);
-        if g.size_px[0] <= 0.0 {
-            continue;
+    let mut pen = x + pad;
+    for (g, adv) in &kept {
+        if g.size_px[0] > 0.0 {
+            out.push(CellInstance {
+                pos_uv: [
+                    pen + g.offset_px[0],
+                    y + text_y + g.offset_px[1],
+                    g.uv[0],
+                    g.uv[1],
+                ],
+                size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
+                fg: glyph_tint(bg_of(rgb3(palette.fg)), g.color),
+                bg: bg_of(face),
+            });
         }
-        out.push(CellInstance {
-            pos_uv: [
-                x + pad + ci as f32 * metrics.cell_width + g.offset_px[0],
-                y + text_y + g.offset_px[1],
-                g.uv[0],
-                g.uv[1],
-            ],
-            size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-            fg: glyph_tint(bg_of(rgb3(palette.fg)), g.color),
-            bg: bg_of(face),
-        });
+        pen += *adv;
     }
     out
 }
@@ -1740,22 +1774,60 @@ fn build_row_into(
 
 /// 平铺行结构为单实例缓冲,恢复全局两遍发射序:先所有行的 bg 段(行主序
 /// 连续),后所有行的字形段——与 [`build_instances`]/管线契约逐位一致
-/// (黄金对拍锁定)。逐帧分配暂留(计划的暂记账),缓冲复用另案。
-pub fn repack(rows: &[RowInst]) -> Vec<CellInstance> {
+/// (黄金对拍锁定)。`repack_into` 复用调用方缓冲(帧间容量保持,
+/// 2026-12 审计 P2-1:逐帧整份分配是渲染路径最大的分配churn来源);
+/// [`repack`] 为一次性路径的便捷形式。
+pub fn repack_into(rows: &[RowInst], out: &mut Vec<CellInstance>) {
     let bg_total: usize = rows.iter().map(|r| r.bg.len()).sum();
     let glyph_total: usize = rows.iter().map(|r| r.glyphs.len()).sum();
-    let mut out = Vec::with_capacity(bg_total + glyph_total);
+    out.clear();
+    out.reserve(bg_total + glyph_total);
     for row in rows {
         out.extend_from_slice(&row.bg);
     }
     for row in rows {
         out.extend_from_slice(&row.glyphs);
     }
+}
+
+pub fn repack(rows: &[RowInst]) -> Vec<CellInstance> {
+    let mut out = Vec::new();
+    repack_into(rows, &mut out);
     out
 }
 
 #[cfg(test)]
 mod tests {
+    /// P2-1:`repack_into` 与 `repack` 产物逐位一致;复用缓冲在同规模
+    /// 输入下不再增长(容量保持 = 帧间零分配)。
+    #[test]
+    fn repack_into_matches_repack_and_reuses_capacity() {
+        let zero = || CellInstance {
+            pos_uv: [0.0; 4],
+            size_uv: [0.0; 4],
+            fg: [0.0; 4],
+            bg: [0.0; 4],
+        };
+        let rows = vec![
+            RowInst {
+                bg: vec![zero(); 3],
+                glyphs: vec![zero(); 2],
+            },
+            RowInst {
+                bg: vec![zero(); 1],
+                glyphs: Vec::new(),
+            },
+            RowInst::default(),
+        ];
+        assert_eq!(repack(&rows).len(), 6, "3+2+1 个实例");
+        let mut buf = Vec::new();
+        repack_into(&rows, &mut buf);
+        assert_eq!(buf, repack(&rows));
+        let cap = buf.capacity();
+        repack_into(&rows, &mut buf);
+        assert_eq!(buf.capacity(), cap, "复用缓冲同规模输入不应再增长");
+    }
+
     #[test]
     fn changed_shared_ui_recovers_a_full_atlas_with_unchanged_grid() {
         use crate::font::atlas::{ByteBudget, GlyphAtlas, GlyphBitmap};
@@ -1797,23 +1869,23 @@ mod tests {
         atlas_h: f32,
         glyph_w: f32,
         glyph_h: f32,
-        #[allow(dead_code)]
         wide: fn(char) -> bool,
     }
     impl crate::font::router::GlyphRouter for FakeRouter {
         fn route(
             &mut self,
-            _ch: char,
+            ch: char,
             _style: crate::font::GlyphStyle,
         ) -> crate::font::router::GlyphInfo {
+            // 宽字形 = 双倍位宽(CJK 在等宽栅格里的常规占位)
+            let (w, h) = if (self.wide)(ch) {
+                (self.glyph_w * 2.0, self.glyph_h)
+            } else {
+                (self.glyph_w, self.glyph_h)
+            };
             crate::font::router::GlyphInfo {
-                uv: [
-                    0.25,
-                    0.25,
-                    self.glyph_w / self.atlas_w,
-                    self.glyph_h / self.atlas_h,
-                ],
-                size_px: [self.glyph_w, self.glyph_h],
+                uv: [0.25, 0.25, w / self.atlas_w, h / self.atlas_h],
+                size_px: [w, h],
                 offset_px: [1.0, 2.0],
                 color: false,
             }
@@ -1845,7 +1917,7 @@ mod tests {
         let width = 600.0;
         let caption = width - 3.0 * metrics.caption_w;
         let quads = strip_quads(
-            &[("Mica".into(), true)],
+            &[("Mica", true)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,
@@ -1875,7 +1947,7 @@ mod tests {
             ((left + right) / 2.0 - width / 2.0).abs() <= 1.1,
             "title bounds {left}..{right}, viewport {width}"
         );
-        let many: Vec<_> = (0..20).map(|i| ("Mica".into(), i == 0)).collect();
+        let many: Vec<_> = (0..20).map(|i| ("Mica", i == 0)).collect();
         let quads = strip_quads(
             &many,
             &mut router,
@@ -1895,6 +1967,148 @@ mod tests {
     }
 
     #[test]
+    fn tab_label_centering_is_stable_across_shortcut_pill_visibility() {
+        // 提示药丸(⌃⇧N)出现/消失时,标签文字的居中锚不得移动:锚恒为
+        // 完整标签文字区,药丸只在会碰撞时把放不下的文字向左让位。
+        // 回归来源:按下标签时提示暂时隐藏,旧实现以"扣除药丸后的区域"
+        // 居中,文字每次点击都左右跳。
+        let sm = StripMetrics::default();
+        let width = 600.0;
+        let caption = width - 3.0 * sm.caption_w;
+        let label_glyph_x = |shortcuts: Vec<Option<String>>| -> Vec<f32> {
+            let mut router = FakeRouter {
+                atlas_w: 256.0,
+                atlas_h: 256.0,
+                glyph_w: 8.0,
+                glyph_h: 12.0,
+                wide: |_| false,
+            };
+            let quads = strip_quads(
+                &[("ab", true), ("cd", false)],
+                &mut router,
+                &metrics_8x16(),
+                &Palette::DEFAULT,
+                &sm,
+                StripExtras {
+                    caption_x: Some(caption),
+                    focus: 1.0,
+                    tab_shortcuts: shortcuts,
+                    ..Default::default()
+                },
+            );
+            // 标签行(title_h 以下)的字形按 x 排序,取最左两个 = 首标签
+            // "ab" 的两个字形(次标签居中在更右侧)
+            let mut xs: Vec<f32> = quads
+                .iter()
+                .filter(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h)
+                .map(|q| q.pos_uv[0])
+                .collect();
+            xs.sort_by(f32::total_cmp);
+            xs
+        };
+        let without = label_glyph_x(vec![]);
+        let with = label_glyph_x(vec![Some("⌃⇧1".into()), Some("⌃⇧2".into())]);
+        // 无药丸:两标签 4 个文字字形 + 右端 "+" 1 个;有药丸再加 2×3
+        assert_eq!(without.len(), 5, "无提示时 = 标签文字 + 加号字形");
+        assert_eq!(with.len(), 11, "提示药丸每枚 3 个字形");
+        assert_eq!(
+            without[..2],
+            with[..2],
+            "首标签文字位置不得因药丸显隐而移动"
+        );
+        // 提示字形必须钉在标签右端(让位语义):远大于文字区中心
+        assert!(with[9] > with[1], "提示药丸右锚,不与文字混排");
+    }
+
+    #[test]
+    fn tooltip_advances_wide_glyphs_by_their_own_width() {
+        // 宽字形(CJK/emoji)按实际位宽推进:旧版一律按格宽步进,中文
+        // 叠字。标签悬停 tooltip 的标题/徽标备注以中文为主,此处锁排版。
+        let mut router = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |ch| ch >= '\u{2e80}', // CJK 部首起算宽字形
+        };
+        let quads = tooltip_quads(
+            "构建",
+            10.0,
+            20.0,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        // 首四边形 = 圆角底片,其后每字形一枚
+        assert_eq!(quads.len(), 3, "底片 + 两个字形");
+        assert!((quads[0].size_uv[0] - (2.0 * 16.0 + 12.0)).abs() < 1e-3);
+        let dx = quads[2].pos_uv[0] - quads[1].pos_uv[0];
+        assert!((dx - 16.0).abs() < 1e-3, "宽字形按 16px 步进,得 {dx}");
+        // 窄字形回退格宽(8px):ASCII 混排时长度的组成不变
+        let mut narrow = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |ch| ch >= '\u{2e80}',
+        };
+        let quads = tooltip_quads(
+            "ab",
+            10.0,
+            20.0,
+            &mut narrow,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        let dx = quads[2].pos_uv[0] - quads[1].pos_uv[0];
+        assert!((dx - 8.0).abs() < 1e-3, "窄字形按格宽步进,得 {dx}");
+    }
+
+    #[test]
+    fn tooltip_truncates_to_pixel_budget_with_ellipsis() {
+        // 像素预算(80 格 × 8px = 640px)取代旧版 40 字符硬截断:超宽
+        // 文本以 "…" 收尾、底片宽度恰好封顶在预算内;短文本原样全渲染。
+        let mut router = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |_| false,
+        };
+        let quads = tooltip_quads(
+            &"a".repeat(100),
+            10.0,
+            20.0,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        // 640px 预算:79 个 a(632px)+ 省略号(8px)= 640 → 80 枚字形
+        assert_eq!(quads.len(), 81, "底片 + 79 字 + 省略号");
+        assert!((quads[0].size_uv[0] - (640.0 + 12.0)).abs() < 1e-3);
+        let last_dx = quads[80].pos_uv[0] - quads[79].pos_uv[0];
+        assert!((last_dx - 8.0).abs() < 1e-3, "省略号照常步进");
+        // 短文本:不截断、无省略号
+        let mut fresh = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |_| false,
+        };
+        let quads = tooltip_quads(
+            "short",
+            10.0,
+            20.0,
+            &mut fresh,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+        );
+        assert_eq!(quads.len(), 6, "底片 + 5 字,无省略号");
+        assert!((quads[0].size_uv[0] - (5.0 * 8.0 + 12.0)).abs() < 1e-3);
+    }
+
+    #[test]
     fn ui_glyph_bitmaps_are_positioned_on_physical_pixel_boundaries() {
         let mut router = FakeRouter {
             atlas_w: 256.0,
@@ -1905,7 +2119,7 @@ mod tests {
         };
         let sm = StripMetrics::default();
         let quads = strip_quads(
-            &[("Mica".into(), true)],
+            &[("Mica", true)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,
@@ -1952,7 +2166,7 @@ mod tests {
                         wide: |_| false,
                     };
                     let quads = strip_quads(
-                        &[(title.clone(), true)],
+                        &[(title.as_str(), true)],
                         &mut router,
                         &font,
                         &Palette::DEFAULT,
@@ -1981,7 +2195,7 @@ mod tests {
                     let mut no_highlight = sm;
                     no_highlight.title_highlight = false;
                     let plain = strip_quads(
-                        &[(title, true)],
+                        &[(title.as_str(), true)],
                         &mut router,
                         &font,
                         &Palette::DEFAULT,
@@ -2145,7 +2359,7 @@ mod tests {
             wide: |_| false,
         };
         // 双标签:状态点属第二行,单标签整行隐藏
-        let titles = vec![("a".to_string(), true), ("b".to_string(), false)];
+        let titles = vec![("a", true), ("b", false)];
         let palette = Palette::DEFAULT;
         let none_len = strip_quads(
             &titles,
@@ -2217,7 +2431,7 @@ mod tests {
                 let sm = StripMetrics::from_scale_cfg(scale, &cfg);
                 let caption = 900.0 * scale;
                 let out = strip_quads(
-                    &[("terminal".into(), true)],
+                    &[("terminal", true)],
                     &mut router,
                     &metrics_8x16(),
                     &Palette::DEFAULT,
@@ -2281,9 +2495,13 @@ mod tests {
                         glyph_h: 8.0 * scale,
                         wide: |_| false,
                     };
-                    let titles = (0..count)
-                        .map(|i| ("long title ".repeat(30), i == 0))
-                        .collect::<Vec<_>>();
+                    let titles_owned: Vec<String> =
+                        (0..count).map(|_| "long title ".repeat(30)).collect();
+                    let titles: Vec<(&str, bool)> = titles_owned
+                        .iter()
+                        .enumerate()
+                        .map(|(i, t)| (t.as_str(), i == 0))
+                        .collect();
                     let output = strip_quads(
                         &titles,
                         &mut router,
@@ -2365,8 +2583,9 @@ mod tests {
                     };
                     let total_w = width * scale;
                     let caption = total_w - 3.0 * sm.caption_w;
+                    let title = "a long terminal title ".repeat(5);
                     let output = strip_quads(
-                        &[("a long terminal title ".repeat(5), true)],
+                        &[(title.as_str(), true)],
                         &mut router,
                         &metrics_8x16(),
                         &Palette::DEFAULT,
@@ -2424,7 +2643,7 @@ mod tests {
                 wide: |_| false,
             };
             let output = strip_quads(
-                &[("title".into(), true)],
+                &[("title", true)],
                 &mut router,
                 &metrics_8x16(),
                 &palette,
@@ -2489,9 +2708,12 @@ mod tests {
             wide: |_| false,
         };
         let sm = StripMetrics::default();
-        let titles = (0..5)
-            .map(|i| (format!("tab-{i}"), i == 3))
-            .collect::<Vec<_>>();
+        let titles_owned: Vec<String> = (0..5).map(|i| format!("tab-{i}")).collect();
+        let titles: Vec<(&str, bool)> = titles_owned
+            .iter()
+            .enumerate()
+            .map(|(i, t)| (t.as_str(), i == 3))
+            .collect();
         let mut extras = StripExtras {
             caption_x: Some(1400.0),
             focus: 1.0,
@@ -2533,7 +2755,7 @@ mod tests {
             let sm = StripMetrics::from_scale(scale);
             let p = Palette::DEFAULT;
             let out = strip_quads(
-                &[("Folder".into(), true)],
+                &[("Folder", true)],
                 &mut router,
                 &metrics_8x16(),
                 &p,
@@ -2587,9 +2809,12 @@ mod tests {
         };
         let sm = StripMetrics::default();
         let width = 240.0;
+        let titles_owned: Vec<String> = (0..5).map(|_| "很长的窗口标题".repeat(6)).collect();
         let out = strip_quads(
-            &(0..5)
-                .map(|i| ("很长的窗口标题".repeat(6), i == 0))
+            &titles_owned
+                .iter()
+                .enumerate()
+                .map(|(i, t)| (t.as_str(), i == 0))
                 .collect::<Vec<_>>(),
             &mut router,
             &metrics_8x16(),
@@ -2621,7 +2846,7 @@ mod tests {
         };
         let sm = StripMetrics::default();
         let out = strip_quads(
-            &[("one".into(), true), ("two".into(), false)],
+            &[("one", true), ("two", false)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,
@@ -2656,7 +2881,7 @@ mod tests {
             glyph_h: 8.0,
             wide: |_| false,
         };
-        let titles = vec![("a".to_string(), false), ("b".to_string(), true)];
+        let titles = vec![("a", false), ("b", true)];
         let out = strip_quads(
             &titles,
             &mut r,
@@ -2705,7 +2930,7 @@ mod tests {
             glyph_h: 8.0,
             wide: |_| false,
         };
-        let one = vec![("solo".to_string(), true)];
+        let one = vec![("solo", true)];
         let out = strip_quads(
             &one,
             &mut r,
@@ -2783,7 +3008,7 @@ mod tests {
         };
         let accent = [0x12, 0x34, 0x56];
         let quads = strip_quads(
-            &[("one".into(), true), ("two".into(), false)],
+            &[("one", true), ("two", false)],
             &mut router,
             &metrics_8x16(),
             &Palette::DEFAULT,

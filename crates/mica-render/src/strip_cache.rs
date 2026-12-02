@@ -28,7 +28,7 @@ impl StripCache {
     #[allow(clippy::too_many_arguments)]
     pub fn get(
         &mut self,
-        titles: &[(String, bool)],
+        titles: &[(&str, bool)],
         router: &mut dyn GlyphRouter,
         metrics: &FontMetrics,
         palette: &Palette,
@@ -46,8 +46,13 @@ impl StripCache {
             return &self.animation_quads;
         }
         let hit = self.entry.as_ref().is_some_and(|e| {
-            e.titles.as_deref() == Some(titles)
-                && e.extras == extras
+            e.titles.as_deref().is_some_and(|cached| {
+                cached.len() == titles.len()
+                    && cached
+                        .iter()
+                        .zip(titles)
+                        .all(|((a, ba), (b, bb))| a.as_str() == *b && ba == bb)
+            }) && e.extras == extras
                 && e.metrics == *metrics
                 && e.palette == *palette
                 && e.strip == *strip
@@ -58,7 +63,12 @@ impl StripCache {
             // Keep only bounded copies of untrusted OSC titles. Oversized
             // inputs render normally and deliberately miss on the next frame.
             let titles = if titles.iter().map(|(s, _)| s.len()).sum::<usize>() <= 64 * 1024 {
-                Some(titles.to_vec())
+                Some(
+                    titles
+                        .iter()
+                        .map(|(s, active)| ((*s).to_string(), *active))
+                        .collect(),
+                )
             } else {
                 None
             };
@@ -96,7 +106,11 @@ mod tests {
     fn unchanged_chrome_reuses_quads_and_all_visual_inputs_invalidate() {
         let mut cache = StripCache::default();
         let mut router = Router(0);
-        let mut titles = vec![("PowerShell".into(), true)];
+        let mut titles = vec![("PowerShell".to_string(), true)];
+        // 生产面是借用视图(&str):owned 局部仅模拟 TABS 里的真实标题
+        fn view(t: &[(String, bool)]) -> Vec<(&str, bool)> {
+            t.iter().map(|(s, b)| (s.as_str(), *b)).collect()
+        }
         let mut sm = StripMetrics::default();
         let mut p = Palette::DEFAULT;
         let mut m = FontMetrics {
@@ -112,11 +126,11 @@ mod tests {
         };
         let mut atlas = (1, 0);
         let original = cache
-            .get(&titles, &mut router, &m, &p, &sm, e.clone(), atlas)
+            .get(&view(&titles), &mut router, &m, &p, &sm, e.clone(), atlas)
             .to_vec();
         let calls = router.0;
         assert_eq!(
-            cache.get(&titles, &mut router, &m, &p, &sm, e.clone(), atlas),
+            cache.get(&view(&titles), &mut router, &m, &p, &sm, e.clone(), atlas),
             original
         );
         assert_eq!(router.0, calls);
@@ -134,23 +148,23 @@ mod tests {
             }
             let before = router.0;
             let cached = cache
-                .get(&titles, &mut router, &m, &p, &sm, e.clone(), atlas)
+                .get(&view(&titles), &mut router, &m, &p, &sm, e.clone(), atlas)
                 .to_vec();
             assert!(router.0 > before, "step {step} must rebuild");
             assert_eq!(
                 cached,
-                strip_quads(&titles, &mut router, &m, &p, &sm, e.clone())
+                strip_quads(&view(&titles), &mut router, &m, &p, &sm, e.clone())
             );
         }
         cache.clear();
         let before = router.0;
-        cache.get(&titles, &mut router, &m, &p, &sm, e, atlas);
+        cache.get(&view(&titles), &mut router, &m, &p, &sm, e, atlas);
         assert!(router.0 > before);
 
         let long = vec![("界".repeat(25_000), true)];
         let before = router.0;
         cache.get(
-            &long,
+            &view(&long),
             &mut router,
             &m,
             &p,

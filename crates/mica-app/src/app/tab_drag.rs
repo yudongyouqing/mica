@@ -120,6 +120,8 @@ pub(super) fn track(hwnd: HWND, x: i32, y: i32) -> bool {
 pub(super) fn begin(index: usize) {
     SOURCE_ID.set(id(index));
     DRAG_TAB.set(Some(index));
+    // 拖拽重排开始:标签几何即将移动,悬停 tooltip 的旧锚点即刻失效
+    super::strip::clear_tab_tooltip();
 }
 pub(super) fn owns(index: usize) -> bool {
     SOURCE_ID

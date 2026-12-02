@@ -450,6 +450,120 @@ pub(super) unsafe fn split_pane(hwnd: HWND, dir: mica_core::layout::SplitDir) {
     });
 }
 
+/// IPC `split`(L2 控制面):在 `--target` pane(缺省 = 目标窗口活跃
+/// 标签的焦点 pane)旁分出新 pane。严格复用 pane 创建管线——pane_id
+/// 预分配、`MICA_PANE_ID` 注入、`--env`/`--cwd`/`--command`、
+/// `pane_created` 事件、新 pane 聚焦(WT 语义);显式 `--cwd` 无效直接
+/// `bad_target`(与 new-tab 同语义,不静默回退)。解析锚 pane 与装 pane
+/// 同持一把 TABS 写借用(apply 在 UI 线程消息处理内,无重入;与键盘
+/// split_pane 同构),spawn 失败不触碰布局,无半装 pane。
+pub(super) unsafe fn split_pane_with_options(
+    hwnd: HWND,
+    req: &IpcRequest,
+) -> Result<mica_core::ipc::PaneInfo, IpcError> {
+    use mica_core::ipc::SplitDirection;
+    if let Some(cwd) = &req.cwd
+        && !std::path::Path::new(cwd).is_dir()
+    {
+        return Err(IpcError::BadTarget);
+    }
+    let dir = match req.direction.unwrap_or(SplitDirection::Right) {
+        SplitDirection::Right => mica_core::layout::SplitDir::Horizontal,
+        SplitDirection::Down => mica_core::layout::SplitDir::Vertical,
+    };
+    let mut outcome: Result<(), IpcError> = Ok(());
+    let mut built: Option<(usize, u64)> = None;
+    TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        // 解析锚 pane(与 target_position 同规则:pane_id 优先,缺省目标
+        // 标签的焦点 pane)
+        let anchor = if let Some(id) = req.pane_id {
+            guard.iter().enumerate().find_map(|(i, tab)| {
+                tab.panes
+                    .iter()
+                    .position(|p| p.id == id)
+                    .map(|pos| (i, pos, id))
+            })
+        } else {
+            let index = match req.tab {
+                Some(n) if n >= 0 => n as usize,
+                _ => ACTIVE.get(),
+            };
+            guard.get(index).and_then(|tab| {
+                tab.panes
+                    .get(tab.focused)
+                    .map(|p| (index, tab.focused, p.id))
+            })
+        };
+        let Some((tab_index, pane_pos, anchor_id)) = anchor else {
+            outcome = Err(IpcError::BadTarget);
+            return;
+        };
+        let Some(tab) = guard.get_mut(tab_index) else {
+            outcome = Err(IpcError::BadTarget);
+            return;
+        };
+        let shell = req.command.clone().unwrap_or_else(|| launch_command(None));
+        // cwd:显式优先,否则继承锚 pane 当前目录(OSC 7 语义同 new-tab)
+        let cwd = req.cwd.clone().or_else(|| {
+            tab.panes.get(pane_pos).and_then(|p| {
+                p.terminal
+                    .term
+                    .cwd()
+                    .map(str::to_owned)
+                    .or_else(|| p.terminal.initial_cwd.clone())
+            })
+        });
+        if !lifecycle::spawn_capacity_ok() {
+            outcome = Err(IpcError::Degraded);
+            return;
+        }
+        let (pane, reader) =
+            match create_pane_with_options(hwnd, &shell, None, cwd.as_deref(), req.env.as_ref()) {
+                Ok(pair) => pair,
+                Err(e) => {
+                    eprintln!("ipc spawn: {e}");
+                    outcome = Err(IpcError::SpawnFailed);
+                    return;
+                }
+            };
+        let pane_id = pane.id;
+        let pty_buf = Arc::clone(&pane.terminal.pty_buf);
+        let fwd_epoch = pane.terminal.session_gen;
+        tab.layout.split(anchor_id, dir, pane_id);
+        window_ipc::pane_created(hwnd, tab_index, &pane);
+        tab.panes.push(pane);
+        tab.focused = tab.panes.len() - 1; // 新 pane 焦点(WT 语义)
+        for p in tab.panes.iter_mut() {
+            p.terminal.force_full = true;
+        }
+        spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
+        built = Some((tab_index, pane_id));
+    });
+    outcome?;
+    let (tab_index, pane_id) = built.expect("outcome Ok 时新 pane 必已装上");
+    // 目标在非活跃标签:切过去让新 pane 可见(与 focus 的聚焦语义对齐)
+    if tab_index != ACTIVE.get() {
+        switch_tab(tab_index);
+    }
+    TABS.with(|tabs| {
+        let tabs = tabs.borrow();
+        let tab = &tabs[tab_index];
+        let pos = tab
+            .panes
+            .iter()
+            .rposition(|p| p.id == pane_id)
+            .expect("刚装的 pane 在位");
+        Ok(window_ipc::pane_info(
+            hwnd,
+            tab_index,
+            tab,
+            &tab.panes[pos],
+            false,
+        ))
+    })
+}
+
 pub(super) unsafe fn create_pane(
     hwnd: HWND,
     shell_command: &str,

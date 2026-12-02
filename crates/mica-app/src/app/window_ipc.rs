@@ -443,6 +443,122 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
             Err(e) => IpcResponse::error(req.id, e),
         };
     }
+    if req.op == "split" {
+        // 目标 pane 归属已由 dispatch 按 OWNERS 路由到本窗口;此处锚
+        // pane 解析失败(竞态关闭)= bad_target
+        return match unsafe { super::tabs::split_pane_with_options(hwnd, req) } {
+            Ok(info) => {
+                draw_frame();
+                IpcResponse::applied_with_data(req.id, serde_json::to_value(info).unwrap())
+            }
+            Err(e) => IpcResponse::error(req.id, e),
+        };
+    }
+    if req.op == "close-pane" {
+        // 关闭目标 pane(--pane)或整标签(--tab),复用手动关闭管线:
+        // 每个被关 pane 经 lifecycle 发 pane_closed(订阅方瞬间解绑);
+        // 标签的末 pane = 关整标签,最后的标签关掉即窗口退出(点 × 同
+        // 语义)。QT 窗口的 pane 不会路由到这里(quickterm 侧安全拒绝)。
+        let mut close_tab_idx: Option<usize> = None;
+        let closed = TABS.with(|tabs| {
+            let mut guard = tabs.borrow_mut();
+            let index = if let Some(id) = req.pane_id {
+                guard
+                    .iter()
+                    .position(|tab| tab.panes.iter().any(|p| p.id == id))
+            } else {
+                match req.tab {
+                    Some(n) if n >= 0 && (n as usize) < guard.len() => Some(n as usize),
+                    _ => None,
+                }
+            };
+            let Some(index) = index else {
+                return false;
+            };
+            let pane_pos = req
+                .pane_id
+                .and_then(|id| guard[index].panes.iter().position(|p| p.id == id));
+            // --tab 关整标签;--pane 命中该标签的末 pane 时同样是整标签
+            // (布局塌缩只剩空壳),其余只摘该 pane
+            let whole_tab = match pane_pos {
+                None => true,
+                Some(_) => guard[index].panes.len() == 1,
+            };
+            if whole_tab {
+                close_tab_idx = Some(index);
+                return true;
+            }
+            let pos = pane_pos.expect("whole_tab 为 false 时 pane_pos 必为 Some");
+            let tab = &mut guard[index];
+            let pid = tab.panes[pos].id;
+            if !tab.layout.remove(pid) {
+                return false;
+            }
+            let removed = tab.panes.remove(pos);
+            lifecycle::close_terminal(removed.terminal);
+            tab.focused = tab.focused.min(tab.panes.len() - 1);
+            for p in tab.panes.iter_mut() {
+                p.terminal.force_full = true;
+            }
+            true
+        });
+        if !closed {
+            return IpcResponse::error(req.id, IpcError::BadTarget);
+        }
+        match close_tab_idx {
+            // close_tab 自带 terminal 关闭/pane_closed/活跃邻位/池空退出
+            Some(index) => close_tab(index),
+            None => {
+                clear_active_attention();
+                draw_frame();
+            }
+        }
+        return IpcResponse::applied(req.id);
+    }
+    if req.op == "set-title" {
+        // 与手动重命名同语义:写 tab.title(OSC 0/2 仍可随后覆盖),
+        // --clear 回落焦点 pane 的 shell/OSC 观测标题。QT 无标签条,
+        // 其 pane 不会路由到这里(quickterm 侧安全拒绝)。
+        let clear = req.title_clear.unwrap_or(false);
+        if req.title.is_none() && !clear {
+            return IpcResponse::error(req.id, IpcError::BadTarget);
+        }
+        let applied_title = TABS.with(|tabs| {
+            let mut guard = tabs.borrow_mut();
+            let index = if let Some(id) = req.pane_id {
+                guard
+                    .iter()
+                    .position(|tab| tab.panes.iter().any(|p| p.id == id))
+            } else {
+                match req.tab {
+                    Some(n) if n >= 0 && (n as usize) < guard.len() => Some(n as usize),
+                    _ => Some(ACTIVE.get()).filter(|i| *i < guard.len()),
+                }
+            };
+            let index = index?;
+            let tab = &mut guard[index];
+            let next = if clear {
+                tab.panes
+                    .get(tab.focused)
+                    .map(|p| pretty_title(&p.terminal.observed_title))
+                    .unwrap_or_default()
+            } else {
+                req.title.clone().unwrap_or_default()
+            };
+            tab.title = next.clone();
+            Some((next, index))
+        });
+        return match applied_title {
+            Some((title, tab_index)) => {
+                draw_frame();
+                IpcResponse::applied_with_data(
+                    req.id,
+                    serde_json::json!({ "title": title, "tab_index": tab_index }),
+                )
+            }
+            None => IpcResponse::error(req.id, IpcError::BadTarget),
+        };
+    }
     if req.op == "activate" {
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(

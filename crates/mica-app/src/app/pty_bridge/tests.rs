@@ -476,6 +476,42 @@ fn budget_exact_conservation_across_small_pushes() {
     assert_eq!(reserved_bytes(), before);
 }
 
+/// 读偏移缓冲(2026-12 审计 P2-2):交错"部分取批 + 续推"反复越过
+/// 压缩阈值(head ≥ 半满),字节序必须严格守恒——旧的头部 drain 语义
+/// 在此场景下的正确性由本测试锁定为回归基线。
+fn push_pattern(b: &PtyBacklog, expected: &mut Vec<u8>, seed: &mut u32, n: usize) {
+    let mut v = Vec::with_capacity(n);
+    for _ in 0..n {
+        *seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        v.push((*seed >> 24) as u8);
+    }
+    b.push(0, &v).unwrap();
+    expected.extend_from_slice(&v);
+}
+
+#[test]
+fn partial_drains_across_compaction_keep_byte_order() {
+    let _g = budget_guard();
+    let b = PtyBacklog::new(9, 64 * 1024, ScriptWake::new());
+    let mut expected = Vec::new();
+    let mut drained = Vec::new();
+    let mut seed = 0x2A2A_2A2Au32;
+    // 三轮:推入 → 小批部分消费(head 逐轮越过半满触发压缩)→ 续推。
+    // 全部消费拼接后与推入流逐位比较(部分批的内容也在校验内)。
+    for round in 0..3 {
+        push_pattern(&b, &mut expected, &mut seed, 24 * 1024);
+        for _ in 0..(7 + round) {
+            let part = b.drain_batch(2 * 1024).expect("未取尽前有批可取");
+            assert_eq!(part.len(), 2 * 1024);
+            drained.extend_from_slice(&part);
+        }
+        push_pattern(&b, &mut expected, &mut seed, 4 * 1024);
+    }
+    assert!(b.has_more());
+    drained.extend_from_slice(&drain_all(&b));
+    assert_eq!(drained, expected, "压缩/复位路径不得改变字节序");
+}
+
 #[test]
 fn drop_clear_bump_close_all_release_exactly_once() {
     let _g = budget_guard();

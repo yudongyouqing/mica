@@ -38,6 +38,9 @@ pub fn handle_cli() -> i32 {
         Some("--help" | "-h") => {
             println!(
                 "mica [new-tab|new-window] [profile] [--cwd DIR] [--command CMD] [--env KEY=VALUE] [--font-size N] [--json]\n\
+mica split [--target PANE_ID] [--direction right|down|horizontal|vertical] [--cwd DIR] [--command CMD] [--env KEY=VALUE] [--json]\n\
+mica close (--pane=ID|--tab=N)\n\
+mica title [--pane=ID] (--set TEXT|--clear)\n\
 mica list [--json]\n\
 mica focus (--pane=ID|--tab=N|--qt)\n\
 mica send [--pane=ID|--tab=N|--qt] [--literal] [--] TEXT...\n\
@@ -138,24 +141,25 @@ mica wsl [distro] | list-profiles | +show-config --default | +validate-config"
                 }
             }
         }
-        Some("new-tab" | "new-window" | "list" | "focus" | "send" | "read" | "badge" | "watch") => {
-            match cli::parse(&args, next_id()) {
-                Ok(cli::Command::Control { request, json }) => run_control(*request, json),
-                Ok(cli::Command::Watch { pane_id, events }) => {
-                    match app::events::watch(pane_id, events.as_deref()) {
-                        Ok(()) => 0,
-                        Err(error) => {
-                            eprintln!("mica watch: {}", error.code());
-                            1
-                        }
+        Some(
+            "new-tab" | "new-window" | "split" | "close" | "title" | "list" | "focus" | "send"
+            | "read" | "badge" | "watch",
+        ) => match cli::parse(&args, next_id()) {
+            Ok(cli::Command::Control { request, json }) => run_control(*request, json),
+            Ok(cli::Command::Watch { pane_id, events }) => {
+                match app::events::watch(pane_id, events.as_deref()) {
+                    Ok(()) => 0,
+                    Err(error) => {
+                        eprintln!("mica watch: {}", error.code());
+                        1
                     }
                 }
-                Err(error) => {
-                    eprintln!("mica: {error}");
-                    2
-                }
             }
-        }
+            Err(error) => {
+                eprintln!("mica: {error}");
+                2
+            }
+        },
         // 开发旗标:跳过单实例分流强制起独立 GUI(隔离调试用,2026-10-13
         // #38 排查落地——单实例门使第二实例永远量不到首窗行为)。
         // 必须排在 Some(other) 兜底之前

@@ -188,7 +188,10 @@ impl MainFixture {
         }
     }
     fn until(&mut self, marker: &str) {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        // 30s = ConPTY 冷启动在系统高负载下的实测预算(CLAUDE.md 在案),
+        // 与退出死线(#124 → 两段式)同理:死线不与机器负载耦合。全量
+        // 套件并发跑时 15s 死线曾把冷启动误报成 probe timeout。
+        let deadline = Instant::now() + Duration::from_secs(30);
         while !String::from_utf8_lossy(&self.output).contains(marker) {
             assert!(
                 Instant::now() < deadline,
