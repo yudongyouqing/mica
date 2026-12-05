@@ -209,13 +209,24 @@ pub struct StripMetrics {
     pub h: f32,
     /// 第一行高:窗口标题 + caption 三键
     pub title_h: f32,
+    /// 最大化时标题行额外增高
+    pub title_maximized_extra_h: f32,
+    pub folder_icon_x: f32,
+    pub title_left: f32,
     /// 第二行高:标签 + 右端 "+"
     pub tab_h: f32,
+    pub rail_top: f32,
+    pub rail_vertical_trim: f32,
+    pub pill_inset: f32,
+    pub tabs_left: f32,
     /// DPI 缩放系数(96dpi 逻辑 px → 物理 px;曾以 h/STRIP_H_BASE 反推,
     /// 双行后不再成立,显式持有)
     pub k: f32,
     pub tab_w: f32, // 退役兼容字段(溢出滚动步进用,值为 min_w)
     pub plus_w: f32,
+    pub plus_btn_size: f32,
+    pub plus_btn_r: f32,
+    pub plus_icon_size: f32,
     pub tab_min_w: f32,
     pub tab_max_w: f32,
     pub tab_gap: f32,
@@ -244,6 +255,12 @@ pub struct StripMetrics {
     /// auto 条底的提亮比例(聚焦/失焦两档,聚焦位)
     pub bar_wash: f32,
     pub bar_wash_unfocused: f32,
+    pub active_tab_mix: f32,
+    pub rail_mix: f32,
+    pub hover_tab_mix: f32,
+    pub tab_border_mix: f32,
+    pub shortcut_hint_mix: f32,
+    pub button_hover_mix: f32,
     /// 活跃标签面色覆盖(None = auto:聚焦 = bg 原样)
     pub active_c: Option<[u8; 3]>,
     /// 主文字色覆盖(None = auto:调色板 fg)
@@ -263,18 +280,28 @@ impl StripMetrics {
             title_highlight_opacity: cfg.title_highlight_opacity,
             title_highlight_radius: cfg.title_highlight_radius * s,
             title_h: cfg.title_h * s,
+            title_maximized_extra_h: cfg.title_maximized_extra_h * s,
+            folder_icon_x: cfg.folder_icon_x * s,
+            title_left: cfg.title_left * s,
             tab_h: cfg.tab_h * s,
+            rail_top: cfg.rail_top * s,
+            rail_vertical_trim: cfg.rail_vertical_trim * s,
+            pill_inset: cfg.pill_inset * s,
+            tabs_left: cfg.tabs_left * s,
             h: (cfg.title_h + cfg.tab_h) * s,
             k: s,
             tab_w: cfg.tab_min_w * s,
             tab_min_w: cfg.tab_min_w * s,
             tab_max_w: TAB_MAX_W_BASE * s,
-            tab_gap: TAB_GAP_BASE * s,
-            tab_pad: TAB_PAD_BASE * s,
+            tab_gap: cfg.tab_gap * s,
+            tab_pad: cfg.tab_pad * s,
             tab_close_w: ((cfg.tab_h - 10.0) * s).max(1.0) * cfg.tab_close_width_ratio,
             tab_close_icon_padding: cfg.tab_close_icon_padding,
             caption_icon_padding: cfg.caption_icon_padding,
-            plus_w: TAB_PLUS_W_BASE * s,
+            plus_w: cfg.plus_w * s,
+            plus_btn_size: cfg.plus_btn_size * s,
+            plus_btn_r: cfg.plus_btn_r * s,
+            plus_icon_size: cfg.plus_icon_size * s,
             caption_w: cfg.title_h * s * cfg.caption_width_ratio,
             tab_top_r: cfg.tab_corner_r * s,
             arrow_w: 24.0 * s,
@@ -286,6 +313,12 @@ impl StripMetrics {
             bar_c: c(cfg.bar),
             bar_wash: cfg.bar_wash,
             bar_wash_unfocused: cfg.bar_wash_unfocused,
+            active_tab_mix: cfg.active_tab_mix,
+            rail_mix: cfg.rail_mix,
+            hover_tab_mix: cfg.hover_tab_mix,
+            tab_border_mix: cfg.tab_border_mix,
+            shortcut_hint_mix: cfg.shortcut_hint_mix,
+            button_hover_mix: cfg.button_hover_mix,
             active_c: c(cfg.active_tab),
             text_c: c(cfg.text),
             dim_c: c(cfg.dim),
@@ -314,7 +347,7 @@ pub enum ExitDot {
 
 /// 第二行标签区起点(条左内边距)
 pub fn tabs_x0(sm: &StripMetrics) -> f32 {
-    6.0 * sm.k
+    sm.tabs_left
 }
 
 /// 第二行右端 "+" 按钮左缘(total_w = 条全宽/客户区宽)
@@ -665,7 +698,7 @@ pub fn strip_quads(
     let bar = sm.bar_c.unwrap_or_else(|| mix(bg3, [0; 3], wash));
     let active_face = sm
         .active_c
-        .unwrap_or_else(|| mix(bar, rgb3(palette.fg), 0.22));
+        .unwrap_or_else(|| mix(bar, rgb3(palette.fg), sm.active_tab_mix));
     let white = sm
         .text_c
         .unwrap_or([palette.fg.r, palette.fg.g, palette.fg.b]);
@@ -711,10 +744,10 @@ pub fn strip_quads(
 
     // ---- 第一行:窗口标题(caption 左界内,超宽省略号)
     let mut title_y = (sm.title_h - metrics.line_height).max(0.0) / 2.0;
-    let left = 37.0 * k;
+    let left = sm.title_left;
     let folder = rgb3(palette.colors[4]);
     out.push(rounded(
-        13.0 * k,
+        sm.folder_icon_x,
         (sm.title_h - 11.0 * k) * 0.5 + 2.0 * k,
         12.0 * k,
         9.0 * k,
@@ -723,7 +756,7 @@ pub fn strip_quads(
         (1.5 * k, 1.5 * k),
     ));
     out.push(rounded(
-        13.0 * k,
+        sm.folder_icon_x,
         (sm.title_h - 11.0 * k) * 0.5,
         5.0 * k,
         3.0 * k,
@@ -859,7 +892,7 @@ pub fn strip_quads(
                     1 => CaptionBtn::Max,
                     _ => CaptionBtn::Close,
                 });
-            let lighten = mix(bar, white, 0.08);
+            let lighten = mix(bar, white, sm.button_hover_mix);
             let red = [
                 palette.colors[1].r,
                 palette.colors[1].g,
@@ -895,12 +928,12 @@ pub fn strip_quads(
     if !single {
         let tab_y = sm.title_h;
         let tab_d = sm.h - sm.title_h;
-        let rail_y = tab_y + 3.0 * k;
-        let rail_h = (tab_d - 6.0 * k).max(1.0);
-        let pill_y = rail_y + 2.0 * k;
-        let pill_h = (rail_h - 4.0 * k).max(1.0);
+        let rail_y = tab_y + sm.rail_top;
+        let rail_h = (tab_d - sm.rail_vertical_trim).max(1.0);
+        let pill_y = rail_y + sm.pill_inset;
+        let pill_h = (rail_h - 2.0 * sm.pill_inset).max(1.0);
         let text_y = pill_y + (pill_h - metrics.line_height) * 0.5;
-        let inactive_face = mix(bar, white, 0.07);
+        let inactive_face = mix(bar, white, sm.rail_mix);
         let n = titles.len();
         let w = tab_w_now(n, strip_w, sm);
         let shift =
@@ -962,7 +995,7 @@ pub fn strip_quads(
             }
             let tab_start = out.len();
             let hovered = hover.tab == Some(i) && i != drag_idx;
-            let hover_face = mix(inactive_face, white, 0.05);
+            let hover_face = mix(inactive_face, white, sm.hover_tab_mix);
             let (backdrop, ink) = if active {
                 (active_face, white)
             } else if hovered {
@@ -972,7 +1005,7 @@ pub fn strip_quads(
             };
             if active || hovered {
                 let radius = sm.tab_top_r.min(pill_h * 0.5);
-                let border = mix(backdrop, white, 0.21);
+                let border = mix(backdrop, white, sm.tab_border_mix);
                 out.push(rounded(
                     x0,
                     pill_y,
@@ -1098,7 +1131,7 @@ pub fn strip_quads(
                 // 提案 B(定稿):无底无框,与标签同底色,只留淡色小字
                 // 右锚——提示是辅助信息而不是控件。墨色按当前标签底色
                 // 与标题墨推导(浅/深主题自适应),不引入新配置键。
-                let hint_ink = mix(backdrop, ink, 0.33);
+                let hint_ink = mix(backdrop, ink, sm.shortcut_hint_mix);
                 let mut x = label_right - shortcut_ink_width;
                 for ch in shortcut.chars() {
                     let g = hint.route(ch, GlyphStyle::PLAIN);
@@ -1150,9 +1183,9 @@ pub fn strip_quads(
         // New-tab icon and hover face are independent of the full-width hit target.
         {
             let x = plus_x(strip_w, sm);
-            let button_size = (28.0 * k).min(sm.plus_w).min(tab_d);
+            let button_size = sm.plus_btn_size.min(sm.plus_w).min(tab_d);
             let face = if hover.plus {
-                let face = mix(bar, white, 0.08);
+                let face = mix(bar, white, sm.button_hover_mix);
                 out.push(rounded(
                     x + (sm.plus_w - button_size) * 0.5,
                     tab_y + (tab_d - button_size) * 0.5,
@@ -1160,7 +1193,7 @@ pub fn strip_quads(
                     button_size,
                     face,
                     bar,
-                    (5.0 * k, 5.0 * k),
+                    (sm.plus_btn_r, sm.plus_btn_r),
                 ));
                 face
             } else {
@@ -1168,7 +1201,7 @@ pub fn strip_quads(
             };
             let g = router.route('\u{E710}', GlyphStyle::PLAIN);
             if g.size_px[0] > 0.0 {
-                let icon_size = (12.0 * k).min(button_size);
+                let icon_size = sm.plus_icon_size.min(button_size);
                 out.push(centered_icon(
                     &g,
                     [x, tab_y + (tab_d - icon_size) * 0.5, sm.plus_w, icon_size],

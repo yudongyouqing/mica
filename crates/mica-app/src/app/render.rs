@@ -461,7 +461,7 @@ pub(super) fn draw_frame() {
                 return;
             };
             let Ok(hint) = DwriteRouter::new_ui(
-                scaled_pt(cfg.font_size_pt) * 0.875,
+                scaled_pt(cfg.font_size_pt) * cfg.shortcut_font_scale,
                 &fams,
                 cfg.font_weight,
                 Some(t.router.shared_atlas()),

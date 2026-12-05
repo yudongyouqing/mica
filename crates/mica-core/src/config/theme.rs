@@ -65,6 +65,74 @@ pub fn find_theme(name: &str) -> Result<String, String> {
     Err(format!("主题 `{name}` 不存在;{hint}"))
 }
 
+/// 供可视化配置器与 CLI 浏览的主题摘要(名字 + 关键预览色 + 深浅判定)。
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct ThemeSummary {
+    pub name: String,
+    pub bg: String,
+    pub fg: String,
+    pub p1: String,
+    pub p2: String,
+    pub p3: String,
+    pub p4: String,
+    pub p8: String,
+    pub is_light: bool,
+}
+
+fn hex(c: alacritty_terminal::vte::ansi::Rgb) -> String {
+    format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
+}
+
+/// 枚举内置主题库全部主题(按名不区分大小写排序),供 `+config-ui` 实时搜索与预览。
+pub fn list_themes() -> Vec<ThemeSummary> {
+    let mut out = Vec::new();
+    for entry in THEME_LIB.entries() {
+        let DirEntry::File(f) = entry else {
+            continue;
+        };
+        let Some(name) = f
+            .path()
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+        else {
+            continue;
+        };
+        if is_meta(&name) {
+            continue;
+        }
+        let Some(text) = f.contents_utf8() else {
+            continue;
+        };
+        let (pairs, _) = crate::config::parse::parse(text);
+        let mut pal = crate::config::palette::Palette::DEFAULT;
+        for (k, v) in pairs {
+            if matches!(k.as_str(), "palette" | "foreground" | "background") {
+                let _ = pal.apply_pair(&k, &v);
+            }
+        }
+        let luma = 0.2126 * f32::from(pal.bg.r)
+            + 0.7152 * f32::from(pal.bg.g)
+            + 0.0722 * f32::from(pal.bg.b);
+        out.push(ThemeSummary {
+            name,
+            bg: hex(pal.bg),
+            fg: hex(pal.fg),
+            p1: hex(pal.colors[1]),
+            p2: hex(pal.colors[2]),
+            p3: hex(pal.colors[3]),
+            p4: hex(pal.colors[4]),
+            p8: hex(pal.colors[8]),
+            is_light: luma > 140.0,
+        });
+    }
+    out.sort_by(|a, b| {
+        a.name
+            .to_ascii_lowercase()
+            .cmp(&b.name.to_ascii_lowercase())
+    });
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -119,6 +187,22 @@ mod tests {
         assert_eq!(
             count, 630,
             "主题库规模变化:同步 themes/README.md 与此金样本"
+        );
+    }
+
+    #[test]
+    fn list_themes_returns_all_630_sorted_summaries() {
+        let themes = list_themes();
+        assert_eq!(themes.len(), 630);
+        let dracula = themes
+            .iter()
+            .find(|t| t.name == "Dracula")
+            .expect("Dracula");
+        assert!(!dracula.is_light);
+        assert!(dracula.bg.starts_with('#') && dracula.bg.len() == 7);
+        assert!(
+            themes.iter().any(|t| t.is_light),
+            "should include light themes"
         );
     }
 }

@@ -115,13 +115,16 @@ strip-bar-wash-unfocused = 0
 strip-animation-duration = 120
 ```
 
-查看内置默认值、配置路径与语法校验：
+查看内置默认值、配置路径、语法校验或启动可视化配置器：
 
 ```powershell
+mica +config-ui                 # 浏览器打开可视化配置器（含 630+ 主题、背景图预览与热重载保存）
 mica +show-config --default
 mica +show-config --path
 mica +validate-config
 ```
+
+也可以直接打开仓库中的独立静态页 [`docs/config-editor.html`](docs/config-editor.html) 离线调参并导出配置文件。
 
 > [!IMPORTANT]
 > 注释必须独占一行，不可追加在值末尾；切勿把全部默认颜色直接拷贝进用户配置，否则会覆盖所选 `theme` 的调色板。

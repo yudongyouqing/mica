@@ -164,7 +164,7 @@ pub(super) fn strip_metrics() -> mica_render::frame::StripMetrics {
         mica_render::frame::StripMetrics::from_scale_cfg(DPI_SCALE.get(), &cfg.borrow())
     });
     if WINDOW_MAXIMIZED.get() {
-        let extra = 6.0 * metrics.k;
+        let extra = metrics.title_maximized_extra_h;
         metrics.title_h += extra;
         metrics.h += extra;
     }
@@ -232,14 +232,19 @@ pub(super) fn capsule_dx_now() -> f32 {
     CAPS_START.with(std::cell::Cell::get) * (1.0 - ease)
 }
 
-/// 新增标签入场时长:显式 `strip-animation-duration` 用之,默认 200ms
-/// (切换/关闭的胶囊滑动默认 120ms 不受影响——只改新增的默认节奏)。
+/// 新增标签入场时长:显式 `strip-new-tab-animation-duration` 优先,
+/// 其次兼容显式 `strip-animation-duration`,否则默认 200ms。
 pub(super) fn new_tab_anim_ms() -> f32 {
-    let (explicit, ms) = STRIP_CFG.with(|c| {
+    STRIP_CFG.with(|c| {
         let cfg = c.borrow();
-        (cfg.anim_explicit, cfg.anim_ms)
-    });
-    if explicit { ms } else { 200.0 }
+        if cfg.new_tab_anim_explicit {
+            cfg.new_tab_anim_ms
+        } else if cfg.anim_explicit {
+            cfg.anim_ms
+        } else {
+            cfg.new_tab_anim_ms
+        }
+    })
 }
 
 /// 武装新增标签入场(时长 0 = 不武装,调用方回落胶囊滑动)。
