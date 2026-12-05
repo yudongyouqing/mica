@@ -384,7 +384,8 @@ fn hover_path_span(px: i32, py: i32) -> Option<PathHover> {
             return None;
         }
         let (text, cell_of) = mica_render::frame::row_string(t.term.grid(), point.line.0);
-        let (column, cells) = span_of_token(&text, &cell_of, point.column.0)?;
+        let (column, cells) = detect_url_span(&text, &cell_of, point.column.0)
+            .or_else(|| span_of_token(&text, &cell_of, point.column.0))?;
         let row = &t.term.grid()[point.line];
         if (column..column + cells).any(|c| {
             row[Column(c)]
@@ -452,10 +453,114 @@ pub(super) fn link_at(px: i32, py: i32) -> Option<String> {
         if let Some(l) = cell.hyperlink() {
             return Some(l.uri().to_string());
         }
-        // #58:OSC 8 未命中 → 行文本路径检测(编译器输出裸路径可点击)
+        // 纯文本 http(s):// URL 与编译器裸路径(#58)检测
         let (text, cell_of) = mica_render::frame::row_string(t.term.grid(), line);
+        if let Some(url) = detect_url_token(&text, &cell_of, col) {
+            return Some(url);
+        }
         path_at_in_row(t, &text, &cell_of, col)
     })
+}
+
+/// 纯文本 http:// / https:// URL 扫描:返回 (起始列, 占格宽, 规范 URL)。
+/// 剥离末尾标点(如句号/逗号/引号),并按括号配平保留维基/文档链接里的 `(...)`。
+pub(super) fn all_url_spans(text: &str, cell_of: &[usize]) -> Vec<(usize, usize, String)> {
+    if !text.contains("://") {
+        return Vec::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let is_url_char = |c: char| {
+        c.is_ascii()
+            && !c.is_ascii_control()
+            && !c.is_ascii_whitespace()
+            && !matches!(c, '<' | '>' | '"' | '\'' | '`' | '{' | '}' | '|' | '^')
+    };
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < chars.len() {
+        let scheme_len = if starts_with_ascii_ci(&chars[i..], "https://") {
+            8
+        } else if starts_with_ascii_ci(&chars[i..], "http://") {
+            7
+        } else {
+            i += 1;
+            continue;
+        };
+        let start = i;
+        let mut end = i + scheme_len;
+        while end < chars.len() && is_url_char(chars[end]) {
+            end += 1;
+        }
+        while end > start + scheme_len {
+            let last = chars[end - 1];
+            let strip = match last {
+                '.' | ',' | ';' | ':' | '!' | '?' => true,
+                ')' => {
+                    let slice = &chars[start..end];
+                    slice.iter().filter(|&&c| c == ')').count()
+                        > slice.iter().filter(|&&c| c == '(').count()
+                }
+                ']' => {
+                    let slice = &chars[start..end];
+                    slice.iter().filter(|&&c| c == ']').count()
+                        > slice.iter().filter(|&&c| c == '[').count()
+                }
+                _ => false,
+            };
+            if strip {
+                end -= 1;
+            } else {
+                break;
+            }
+        }
+        if end > start + scheme_len
+            && (chars[start + scheme_len].is_ascii_alphanumeric()
+                || chars[start + scheme_len] == '[')
+        {
+            let url: String = chars[start..end].iter().collect();
+            let c0 = *cell_of.get(start).unwrap_or(&start);
+            let c_end = cell_of
+                .get(end)
+                .copied()
+                .unwrap_or_else(|| cell_of.get(end - 1).copied().unwrap_or(c0) + 1);
+            if c_end > c0 {
+                out.push((c0, c_end - c0, url));
+            }
+        }
+        i = end.max(start + 1);
+    }
+    out
+}
+
+fn starts_with_ascii_ci(chars: &[char], prefix: &str) -> bool {
+    let mut it = chars.iter();
+    for want in prefix.chars() {
+        let Some(&got) = it.next() else {
+            return false;
+        };
+        if !got.eq_ignore_ascii_case(&want) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(super) fn detect_url_span(
+    text: &str,
+    cell_of: &[usize],
+    cursor_col: usize,
+) -> Option<(usize, usize)> {
+    all_url_spans(text, cell_of)
+        .into_iter()
+        .find(|(start, width, _)| (*start..*start + *width).contains(&cursor_col))
+        .map(|(start, width, _)| (start, width))
+}
+
+pub(super) fn detect_url_token(text: &str, cell_of: &[usize], cursor_col: usize) -> Option<String> {
+    all_url_spans(text, cell_of)
+        .into_iter()
+        .find(|(start, width, _)| (*start..*start + *width).contains(&cursor_col))
+        .map(|(_, _, url)| url)
 }
 
 /// 裸路径检测(#58)入口:命中 token 后相对路径用 OSC 7 cwd 补全
