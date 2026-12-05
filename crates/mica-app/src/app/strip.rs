@@ -20,9 +20,18 @@ pub(super) fn shortcuts_hidden() -> bool {
 }
 
 /// Show only numeric accelerators that actually select this tab.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn tab_shortcuts(count: usize) -> Vec<Option<String>> {
+    let mut out = Vec::new();
+    fill_tab_shortcuts(count, &mut out);
+    out
+}
+
+/// 复用调用方 `Vec<Option<String>>` 与其内部 `String` 容量,避免每帧克隆 9 个快捷键标签。
+pub(super) fn fill_tab_shortcuts(count: usize, out: &mut Vec<Option<String>>) {
     if shortcuts_hidden() {
-        return Vec::new();
+        out.clear();
+        return;
     }
     KEYMAP.with(|keys| {
         let keys = keys.borrow();
@@ -31,9 +40,6 @@ pub(super) fn tab_shortcuts(count: usize) -> Vec<Option<String>> {
             if memo.as_ref().is_none_or(|(previous, _)| previous != &*keys) {
                 let hints = (1..=9)
                     .map(|i| {
-                        if i > 9 {
-                            return None;
-                        }
                         for mask in 1..16 {
                             let mods = Mods {
                                 ctrl: mask & 1 != 0,
@@ -65,25 +71,39 @@ pub(super) fn tab_shortcuts(count: usize) -> Vec<Option<String>> {
                 *memo = Some((keys.clone(), hints));
             }
             let hints = &memo.as_ref().expect("shortcut cache initialized").1;
-            (0..count)
-                .map(|i| hints.get(i).cloned().flatten())
-                .collect()
+            out.truncate(count);
+            for i in 0..count {
+                let src = hints.get(i).and_then(|s| s.as_deref());
+                if i < out.len() {
+                    match (&mut out[i], src) {
+                        (Some(dst), Some(s)) => {
+                            if dst.as_str() != s {
+                                dst.clear();
+                                dst.push_str(s);
+                            }
+                        }
+                        (slot, Some(s)) => *slot = Some(s.to_owned()),
+                        (slot, None) => *slot = None,
+                    }
+                } else {
+                    out.push(src.map(str::to_owned));
+                }
+            }
         })
     })
 }
 
 /// A split tab displays its highest-priority pane badge.
-pub(super) fn tab_badges(tabs: &[TabState]) -> Vec<mica_core::ipc::BadgeState> {
-    tabs.iter()
-        .map(|tab| {
-            tab.panes
-                .iter()
-                .filter_map(|pane| pane.terminal.badge.as_ref())
-                .map(|badge| badge.state)
-                .max()
-                .unwrap_or(mica_core::ipc::BadgeState::None)
-        })
-        .collect()
+pub(super) fn fill_tab_badges(tabs: &[TabState], out: &mut Vec<mica_core::ipc::BadgeState>) {
+    out.clear();
+    out.extend(tabs.iter().map(|tab| {
+        tab.panes
+            .iter()
+            .filter_map(|pane| pane.terminal.badge.as_ref())
+            .map(|badge| badge.state)
+            .max()
+            .unwrap_or(mica_core::ipc::BadgeState::None)
+    }));
 }
 
 /// 标签 tooltip 立即失效:点击标签(按下即消费,悬停语义结束)与拖拽
@@ -177,7 +197,12 @@ pub(super) fn strip_metrics() -> mica_render::frame::StripMetrics {
 /// Cell(无借用):任意路径安全可调
 pub(super) fn strip_h() -> f32 {
     let sm = strip_metrics();
-    let final_h = strip_h_final();
+    strip_h_for(&sm)
+}
+
+/// 复用已算好的 `StripMetrics` 计算当前条高(含 1→2 / 2→1 过渡高度),避免每帧重复解析配置。
+pub(super) fn strip_h_for(sm: &mica_render::frame::StripMetrics) -> f32 {
+    let final_h = strip_h_final_for(sm);
     // 1→2 入场:第二行随同一进度从零展开。网格/PTY 在入场开始即按
     // 终态切换(见 strip_h_final),这里只做视觉位移——不逐帧 resize。
     if let Some((_, p)) = new_tab_progress()
@@ -198,6 +223,10 @@ pub(super) fn strip_h() -> f32 {
 /// 网格/PTY 换算用的终态条高(单行/双行的二值,与动画无关)。
 pub(super) fn strip_h_final() -> f32 {
     let sm = strip_metrics();
+    strip_h_final_for(&sm)
+}
+
+pub(super) fn strip_h_final_for(sm: &mica_render::frame::StripMetrics) -> f32 {
     if TAB_COUNT.with(std::cell::Cell::get) <= 1 && sm.hide_single {
         sm.title_h
     } else {

@@ -164,9 +164,14 @@ fn search_rescan() {
                 .and_then(|tab| tab.active_pane_ref())
             {
                 let (hist, rows, grid) = t.term.grid_dims();
+                let cols = usize::from(t.cols);
+                let mut hay = Vec::with_capacity(cols);
+                let mut spans = Vec::with_capacity(cols);
+                let mut row_hits = Vec::new();
                 for l in -(hist as i32)..rows as i32 {
-                    let (hay, spans) = mica_render::frame::row_fold(grid, l);
-                    for (col, len) in mica_render::frame::find_row_matches(&hay, &spans, &needle) {
+                    mica_render::frame::row_fold_into(grid, l, &mut hay, &mut spans);
+                    mica_render::frame::find_row_matches_into(&hay, &spans, &needle, &mut row_hits);
+                    for &(col, len) in &row_hits {
                         matches.push((l, col, len));
                     }
                 }
