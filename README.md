@@ -7,7 +7,7 @@
 > Mica [ˈmaɪkə] —— 得名于 Windows 11 的招牌材质,而窗口真的用它
 > (`DWMWA_SYSTEMBACKDROP_TYPE`)。原生到名字里。
 
-[English intro below 中文]
+[English intro below](#what-is-this)
 
 ## 这是什么
 
