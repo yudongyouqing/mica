@@ -195,6 +195,8 @@ pub(super) fn draw_frame() {
     // 条高先取(动态:单标签隐藏第二行;取值含 TABS 借用,须在 guard 外)
     let _ = tab_scroll_adjust(0);
     let sh = strip_h();
+    // 终态条高:入场动画只做视觉位移,网格/PTY resize 以此为准
+    let sh_final = strip_h_final();
     // T05 批次容器:TABS 闭包填充,GPU 阶段消费(闭包早退 = 空批,
     // GPU 阶段退化为纯清屏帧)。实例缓冲取自池,帧尾归还(P2-1)
     let mut pane_batches: Vec<PaneBatch> = Vec::new();
@@ -303,8 +305,19 @@ pub(super) fn draw_frame() {
             if rect.w < 1.0 || rect.h < 1.0 {
                 continue;
             }
-            // 布局变了 → 网格按 pane 矩形重算(只在几何不匹配时)
-            resize_terminal(t, rect);
+            // 布局变了 → 网格按 pane 矩形重算(只在几何不匹配时)。
+            // 1→2 入场期间 rect 是动画视觉位置:网格/PTY 按**终态**条高
+            // 一次切换(不逐 15ms tick resize),绘制继续用视觉 rect——
+            // 终态 = 视觉位置 + 条高差(行展开量)。
+            let delta = sh_final - sh;
+            if delta != 0.0 {
+                resize_terminal(
+                    t,
+                    Rect::new(rect.x, rect.y + delta, rect.w, (rect.h - delta).max(1.0)),
+                );
+            } else {
+                resize_terminal(t, rect);
+            }
             // Reclaim only before building any grid/strip/overlay instances.
             let max_dimension = GPU.with(|g| {
                 g.borrow()
@@ -439,15 +452,25 @@ pub(super) fn draw_frame() {
                 }
             }
             let fams: Vec<&str> = fams.iter().map(String::as_str).collect();
-            t.strip_router = DwriteRouter::new_ui(
+            let Ok(strip) = DwriteRouter::new_ui(
                 scaled_pt(cfg.font_size_pt),
                 &fams,
                 cfg.font_weight,
                 Some(t.router.shared_atlas()),
-            )
-            .ok();
+            ) else {
+                return;
+            };
+            let Ok(hint) = DwriteRouter::new_ui(
+                scaled_pt(cfg.font_size_pt) * 0.875,
+                &fams,
+                cfg.font_weight,
+                Some(t.router.shared_atlas()),
+            ) else {
+                return;
+            };
+            t.strip_router = Some((strip, hint));
         }
-        let Some(strip_r) = t.strip_router.as_mut() else {
+        let Some((strip_r, hint_r)) = t.strip_router.as_mut() else {
             return; // 惰性建失败:本帧放弃,下帧重试
         };
         let ui_m = strip_r.metrics();
@@ -495,6 +518,11 @@ pub(super) fn draw_frame() {
             let a = strip_r.atlas();
             (a.identity(), a.version())
         };
+        debug_assert_eq!(
+            atlas_key.0,
+            hint_r.atlas().identity(),
+            "shortcut hints must use the focused pane's glyph atlas"
+        );
         TITLE_SNAP.with(|snap| {
             let owned = snap.borrow();
             let titles: Vec<(&str, bool)> = owned
@@ -506,6 +534,7 @@ pub(super) fn draw_frame() {
                     cache.borrow_mut().get(
                         &titles,
                         strip_r,
+                        hint_r,
                         &ui_m,
                         &t.palette,
                         &sm,
@@ -544,6 +573,7 @@ pub(super) fn draw_frame() {
                                 )
                             }),
                             tab_dx: TAB_DX.with(|d| d.borrow().clone()),
+                            new_tab: super::strip::new_tab_progress(),
                         },
                         atlas_key,
                     ),
@@ -822,6 +852,8 @@ mod titlebar_perf {
     fn titlebar_build_time() {
         let mut router =
             DwriteRouter::new_ui(11.0, &["Segoe UI", "Microsoft YaHei UI"], 600, None).unwrap();
+        let mut hint_router =
+            DwriteRouter::new_ui(9.625, &["Segoe UI", "Microsoft YaHei UI"], 600, None).unwrap();
         let sm = StripMetrics::default();
         let metrics = router.metrics();
         let palette = Palette::DEFAULT;
@@ -861,6 +893,7 @@ mod titlebar_perf {
                         out.extend_from_slice(cache.get(
                             &title_refs,
                             &mut router,
+                            &mut hint_router,
                             &metrics,
                             &palette,
                             &sm,

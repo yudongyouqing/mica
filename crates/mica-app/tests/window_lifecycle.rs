@@ -654,6 +654,57 @@ fn pixel_size_configuration_sets_exact_native_outer_dimensions() {
     );
 }
 
+#[test]
+fn maximized_titlebar_fits_work_area_and_extends_its_drag_region() {
+    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClientRect, HTCAPTION, HTCLIENT, SC_MAXIMIZE, SC_RESTORE, WM_NCHITTEST, WM_SYSCOMMAND,
+    };
+
+    let _g = guard().lock().unwrap_or_else(|e| e.into_inner());
+    let (app, _) = launch_config_source(
+        true,
+        "strip-hide-single-tab = true\nquick-terminal-key = none\n",
+    );
+    let hwnd = wait_windows(app.0.id(), 1, Duration::from_secs(10))[0];
+
+    // x=100 is clear of the caption buttons. y=35 DIP is inside only the taller row.
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let probe_titlebar = || {
+            let dpi = GetDpiForWindow(hwnd) as i32;
+            let mut point = windows::Win32::Foundation::POINT {
+                x: 100,
+                y: 35 * dpi / 96,
+            };
+            assert!(ClientToScreen(hwnd, &mut point).as_bool());
+            let packed = (i32::from(point.x as u16) | (i32::from(point.y as u16) << 16)) as isize;
+            SendMessageW(hwnd, WM_NCHITTEST, None, Some(LPARAM(packed))).0
+        };
+        let set_size =
+            |command| SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(command as usize)), None);
+        assert_eq!(probe_titlebar(), HTCLIENT as isize);
+        set_size(SC_MAXIMIZE);
+        let (_, work) = outer_rect_and_work_area(hwnd);
+        let mut client = RECT::default();
+        GetClientRect(hwnd, &mut client).unwrap();
+        let mut origin = windows::Win32::Foundation::POINT::default();
+        assert!(ClientToScreen(hwnd, &mut origin).as_bool());
+        assert_eq!((origin.x, origin.y), (work.left, work.top));
+        assert_eq!(
+            (client.right, client.bottom),
+            (work.right - work.left, work.bottom - work.top)
+        );
+        assert_eq!(probe_titlebar(), HTCAPTION as isize);
+        set_size(SC_RESTORE);
+        assert_eq!(probe_titlebar(), HTCLIENT as isize);
+        SetThreadDpiAwarenessContext(previous);
+    }
+}
+
 /// 契约 B:超屏请求按**窗口所在显示器实际工作区**约束,期望随环境计算
 /// (不写死某 runner 的 OS 兜底值 1044×788);大屏(本机 2560×1440)上
 /// 期望即 2032×1041,保留 Windows Terminal 参考尺寸精确回归。

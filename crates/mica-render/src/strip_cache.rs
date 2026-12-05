@@ -30,6 +30,7 @@ impl StripCache {
         &mut self,
         titles: &[(&str, bool)],
         router: &mut dyn GlyphRouter,
+        hint: &mut dyn GlyphRouter,
         metrics: &FontMetrics,
         palette: &Palette,
         strip: &StripMetrics,
@@ -41,8 +42,10 @@ impl StripCache {
             || extras.capsule_dx != 0.0
             || extras.drag.is_some()
             || extras.tab_dx.iter().any(|x| *x != 0.0)
+            || extras.new_tab.is_some()
         {
-            self.animation_quads = strip_quads(titles, router, metrics, palette, strip, extras);
+            self.animation_quads =
+                strip_quads(titles, router, hint, metrics, palette, strip, extras);
             return &self.animation_quads;
         }
         let hit = self.entry.as_ref().is_some_and(|e| {
@@ -59,7 +62,15 @@ impl StripCache {
                 && e.atlas == atlas
         });
         if !hit {
-            let quads = strip_quads(titles, router, metrics, palette, strip, extras.clone());
+            let quads = strip_quads(
+                titles,
+                router,
+                hint,
+                metrics,
+                palette,
+                strip,
+                extras.clone(),
+            );
             // Keep only bounded copies of untrusted OSC titles. Oversized
             // inputs render normally and deliberately miss on the next frame.
             let titles = if titles.iter().map(|(s, _)| s.len()).sum::<usize>() <= 64 * 1024 {
@@ -106,6 +117,7 @@ mod tests {
     fn unchanged_chrome_reuses_quads_and_all_visual_inputs_invalidate() {
         let mut cache = StripCache::default();
         let mut router = Router(0);
+        let mut hint = Router(0);
         let mut titles = vec![("PowerShell".to_string(), true)];
         // 生产面是借用视图(&str):owned 局部仅模拟 TABS 里的真实标题
         fn view(t: &[(String, bool)]) -> Vec<(&str, bool)> {
@@ -126,11 +138,29 @@ mod tests {
         };
         let mut atlas = (1, 0);
         let original = cache
-            .get(&view(&titles), &mut router, &m, &p, &sm, e.clone(), atlas)
+            .get(
+                &view(&titles),
+                &mut router,
+                &mut hint,
+                &m,
+                &p,
+                &sm,
+                e.clone(),
+                atlas,
+            )
             .to_vec();
         let calls = router.0;
         assert_eq!(
-            cache.get(&view(&titles), &mut router, &m, &p, &sm, e.clone(), atlas),
+            cache.get(
+                &view(&titles),
+                &mut router,
+                &mut hint,
+                &m,
+                &p,
+                &sm,
+                e.clone(),
+                atlas
+            ),
             original
         );
         assert_eq!(router.0, calls);
@@ -148,17 +178,43 @@ mod tests {
             }
             let before = router.0;
             let cached = cache
-                .get(&view(&titles), &mut router, &m, &p, &sm, e.clone(), atlas)
+                .get(
+                    &view(&titles),
+                    &mut router,
+                    &mut hint,
+                    &m,
+                    &p,
+                    &sm,
+                    e.clone(),
+                    atlas,
+                )
                 .to_vec();
             assert!(router.0 > before, "step {step} must rebuild");
             assert_eq!(
                 cached,
-                strip_quads(&view(&titles), &mut router, &m, &p, &sm, e.clone())
+                strip_quads(
+                    &view(&titles),
+                    &mut router,
+                    &mut hint,
+                    &m,
+                    &p,
+                    &sm,
+                    e.clone()
+                )
             );
         }
         cache.clear();
         let before = router.0;
-        cache.get(&view(&titles), &mut router, &m, &p, &sm, e, atlas);
+        cache.get(
+            &view(&titles),
+            &mut router,
+            &mut hint,
+            &m,
+            &p,
+            &sm,
+            e,
+            atlas,
+        );
         assert!(router.0 > before);
 
         let long = vec![("界".repeat(25_000), true)];
@@ -166,6 +222,7 @@ mod tests {
         cache.get(
             &view(&long),
             &mut router,
+            &mut hint,
             &m,
             &p,
             &sm,
@@ -178,8 +235,25 @@ mod tests {
         );
         assert!(cache.entry.as_ref().unwrap().titles.is_none());
         assert_eq!(
-            cache.get(&[], &mut router, &m, &p, &sm, StripExtras::default(), atlas),
-            strip_quads(&[], &mut Router(0), &m, &p, &sm, StripExtras::default())
+            cache.get(
+                &[],
+                &mut router,
+                &mut hint,
+                &m,
+                &p,
+                &sm,
+                StripExtras::default(),
+                atlas
+            ),
+            strip_quads(
+                &[],
+                &mut Router(0),
+                &mut Router(0),
+                &m,
+                &p,
+                &sm,
+                StripExtras::default()
+            )
         );
     }
 }

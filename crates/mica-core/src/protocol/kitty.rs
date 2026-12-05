@@ -59,8 +59,9 @@ fn kitty_mods(mods: Mods) -> u32 {
 /// key + mods + kind → kitty CSI-u 序列。
 /// None = 当前 flags 下不走 kitty(调用方回 legacy `input::encode`/文本路径)。
 pub fn kitty_encode(key: Key, mods: Mods, kind: EventKind, flags: KittyFlags) -> Option<Vec<u8>> {
-    // release/repeat 仅在 REPORT_EVENT_TYPES 开启时上报
-    if !flags.contains(KittyFlags::REPORT_EVENT_TYPES) && !matches!(kind, EventKind::Press) {
+    // release 仅在 REPORT_EVENT_TYPES 开启时上报;未开时 repeat 仍按普通按键发送
+    // (否则长按 Backspace/Enter/Esc 在 disambiguate 模式下会被吞掉)。
+    if !flags.contains(KittyFlags::REPORT_EVENT_TYPES) && matches!(kind, EventKind::Release) {
         return None;
     }
     // 功能键在 disambiguate 任一形态开启时编码;全关时功能键本来就不歧义
@@ -210,13 +211,23 @@ mod tests {
         );
         assert_eq!(
             kitty_encode(
+                Key::Backspace,
+                plain(),
+                EventKind::Repeat,
+                KittyFlags::DISAMBIGUATE
+            ),
+            Some(b"\x1b[127;1u".to_vec()),
+            "repeat without REPORT_EVENT_TYPES encodes as a normal press"
+        );
+        assert_eq!(
+            kitty_encode(
                 Key::Down,
                 plain(),
                 EventKind::Repeat,
                 KittyFlags(1 << 18 | 1 << 19)
             ),
             Some(b"\x1b[1;1:2B".to_vec()),
-            "repeat 同门(编码还需 disambiguate 路由)"
+            "repeat with REPORT_EVENT_TYPES carries :2"
         );
     }
 

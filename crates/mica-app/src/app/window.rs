@@ -5,8 +5,13 @@
 use super::*;
 use std::sync::mpsc;
 use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
+    MonitorFromWindow,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
 
-// WM_NCCALCSIZE makes the entire window the client area. Account for our
+// WM_NCCALCSIZE uses the full window at normal size. Account for our
 // own strip exactly once; round up so a fractional cell never loses a column.
 pub(super) fn initial_window_rect(settings: &Settings, metrics: &FontMetrics) -> RECT {
     if let Some((width, height)) = settings.window_size_pixels {
@@ -45,24 +50,36 @@ pub(super) fn fit_outer_size(request: (i32, i32), work: (i32, i32)) -> (i32, i32
     (request.0.min(work.0).max(1), request.1.min(work.1).max(1))
 }
 
-/// 窗口所在显示器工作区(物理像素,窗口本身 PMv2):只认正尺寸矩形,
-/// 查询失败/退化矩形返回 None——由调用方保留请求原值,不把失败当 1×1 窗口
-fn window_work_area(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
-    // SAFETY: 只读查询
+/// Monitor work area in physical pixels for the PMv2 window thread.
+fn monitor_work_area(monitor: HMONITOR) -> Option<(i32, i32, i32, i32)> {
     unsafe {
-        let mon = windows::Win32::Graphics::Gdi::MonitorFromWindow(
-            hwnd,
-            windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
-        );
-        let mut mi = windows::Win32::Graphics::Gdi::MONITORINFO {
-            cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
+        let mut mi = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        if windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi) == false {
+        if !GetMonitorInfoW(monitor, &mut mi).as_bool() {
             return None;
         }
         let w = mi.rcWork;
         (w.right > w.left && w.bottom > w.top).then_some((w.left, w.top, w.right, w.bottom))
+    }
+}
+
+pub(super) fn maximized_client_rect(proposed: RECT) -> RECT {
+    let monitor = unsafe { MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST) };
+    let Some((left, top, right, bottom)) = monitor_work_area(monitor) else {
+        return proposed;
+    };
+    let client = RECT {
+        left: proposed.left.max(left),
+        top: proposed.top.max(top),
+        right: proposed.right.min(right),
+        bottom: proposed.bottom.min(bottom),
+    };
+    if client.right > client.left && client.bottom > client.top {
+        client
+    } else {
+        proposed
     }
 }
 
@@ -93,7 +110,8 @@ pub(super) fn constrained_window_placement(hwnd: HWND, request: RECT, auto_posit
             right: current.left + request.right - request.left,
             bottom: current.top + request.bottom - request.top,
         };
-        let Some((wl, wt, wr, wb)) = window_work_area(hwnd) else {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let Some((wl, wt, wr, wb)) = monitor_work_area(monitor) else {
             eprintln!(
                 "[window] 工作区查询失败,保留请求外框 {}x{}(OS max track 兜底)",
                 placed.right - placed.left,
@@ -422,6 +440,7 @@ unsafe fn bootstrap_window(
     is_primary: bool,
     drop_at: Option<POINT>,
     t0: Option<std::time::Instant>,
+    cwd: Option<&str>,
 ) -> Option<(HWND, SharedHwnd)> {
     let start_translucent = seed_window_settings(settings);
     let hwnd = create_and_place_window(hinstance, settings, is_primary, drop_at)?;
@@ -476,7 +495,7 @@ unsafe fn bootstrap_window(
             if profile.is_some() {
                 std::env::remove_var("MICA_START_PROFILE");
             }
-            let _ = start_tab_with_profile(hwnd, profile.as_deref(), None);
+            let _ = start_tab_with_profile(hwnd, profile.as_deref(), cwd);
         }
     }
     // GPU 建后补一次 clear_color 与背景图(create_tab 不碰窗口资源)
@@ -606,7 +625,7 @@ pub fn run() {
 
         // T4:字号与字体链来自配置(%APPDATA%\mica\config;缺失 = 全默认)
         let settings = load_settings();
-        let window = bootstrap_window(hinstance, &settings, true, None, Some(t0));
+        let window = bootstrap_window(hinstance, &settings, true, None, Some(t0), None);
         if let Some(path) = start_response {
             let response = INITIAL_RESPONSE
                 .with(|r| r.borrow_mut().take())
@@ -658,10 +677,8 @@ pub fn run() {
 /// 窗口级状态(GPU/TABS/strip TLS)全线程本地,天然隔离;类已注册、
 /// IPC 服务/配置 watcher/孤儿清理/Quick Terminal 留在主窗(副窗不重复起)。
 /// 主窗退出序后 park 等计数归零(见 run() 尾),副窗随最后一窗关闭退出。
-/// profile:Some = IPC new-window 的 profile(暂走默认 shell,预留)。
-pub(super) fn spawn_window(profile: Option<String>) {
-    let _ = profile; // 预留
-    spawn_window_impl(None);
+pub(super) fn spawn_window() {
+    spawn_window_impl(None, active_reported_cwd());
 }
 
 // A hidden destination owns no PTY until the source accepts its offer.
@@ -699,7 +716,7 @@ pub(super) fn detach_live_tab(id: u64, pos: POINT) {
         pending.push((id, rx));
         true
     }) {
-        spawn_window_impl(Some((pos, source, tx)));
+        spawn_window_impl(Some((pos, source, tx)), None);
     }
 }
 
@@ -731,7 +748,10 @@ pub(super) fn finish_detach() {
     }
 }
 
-fn spawn_window_impl(detach: Option<(POINT, SharedHwnd, mpsc::Sender<EmptyWindow>)>) {
+fn spawn_window_impl(
+    detach: Option<(POINT, SharedHwnd, mpsc::Sender<EmptyWindow>)>,
+    cwd: Option<String>,
+) {
     if let Err(err) = std::thread::Builder::new()
         .name("mica-window".into())
         .spawn(move || unsafe {
@@ -743,6 +763,7 @@ fn spawn_window_impl(detach: Option<(POINT, SharedHwnd, mpsc::Sender<EmptyWindow
                 false,
                 detach.as_ref().map(|d| d.0),
                 None,
+                cwd.as_deref(),
             );
             if let Some((_, source, tx)) = detach {
                 if let Some((_, slot)) = &window {
@@ -894,7 +915,7 @@ pub(super) fn spawn_controlled_window(
             INITIAL_DEADLINE.set(Some(deadline));
             let settings = load_settings();
             let hinstance = HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW").0);
-            let window = bootstrap_window(hinstance, &settings, false, None, None);
+            let window = bootstrap_window(hinstance, &settings, false, None, None, None);
             let response = INITIAL_RESPONSE
                 .with(|r| r.borrow_mut().take())
                 .unwrap_or_else(|| IpcResponse::error(id, IpcError::SpawnFailed));
