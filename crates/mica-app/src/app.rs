@@ -230,6 +230,14 @@ thread_local! {
     /// 定时器(id 9)按它与焦点 pane 边缘的溢出量决定滚动方向与速度)
     static DRAG_SEL_POS: std::cell::Cell<(i32, i32)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// 双击命中完整路径/URL 选区时的像素锚点:防止松手前 1~4px 微抖把
+    /// 整段路径选区缩回点击处半截;真正拖离 >4px 即解除并允许继续扩选。
+    static DBLCLK_SPAN_POS: std::cell::Cell<Option<(i32, i32)>> =
+        const { std::cell::Cell::new(None) };
+    /// 拖选去重缓存:仅当 `(pane_id, point, side)` 真正变化时才标脏并重绘,
+    /// 避免 500-1000Hz 高回报率鼠标在同格内微移引发同步全屏重绘风暴。
+    static LAST_DRAG_SEL_PT: std::cell::Cell<Option<(u64, Point, Side)>> =
+        const { std::cell::Cell::new(None) };
     /// 边缘滚动定时器(id 9)武装标记:Win32 对同 ID 重复 SetTimer 会把
     /// 倒计时清零重置——拖选中鼠标在窗外微动(高回报率鼠标 1-8ms/帧)
     /// 会持续重置 40ms 节拍导致定时器饥饿("动着不滚,手停才滚"),
@@ -351,6 +359,10 @@ pub(crate) struct Terminal<R = DwriteRouter> {
     /// 强制全量重建。Term::resize 自身会标 full,但那属于上游实现细节,
     /// 几何失配必须显式钉死在本层
     force_full: bool,
+    /// 光标闪烁单行标脏:500ms 闪烁仅重建光标所在行,免整屏重建
+    blink_dirty: bool,
+    /// 内容代号(每次 feed/resize 递增):供 WM_MOUSEMOVE 悬停路径同格缓存判鲜
+    content_gen: u64,
 }
 
 /// #88 关闭标签的恢复元数据(首个 pane;多 pane 标签重开为单 pane——
@@ -450,16 +462,9 @@ pub(crate) fn spawn_qt_forwarder(
     std::thread::Builder::new()
         .name("qt-forwarder".into())
         .spawn(move || {
-            use mica_core::pty::RecvEvent;
-            loop {
-                match reader.recv_event(Duration::from_millis(200)) {
-                    RecvEvent::Data(chunk) => {
-                        if backlog.push(epoch, &chunk).is_err() {
-                            return;
-                        }
-                    }
-                    RecvEvent::Timeout => {} /* 唤醒重试由 monitor 专职 */
-                    RecvEvent::Closed => return,
+            while let Some(chunk) = reader.recv_block() {
+                if backlog.push(epoch, &chunk).is_err() {
+                    return;
                 }
             }
         })
@@ -994,6 +999,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
             }
             MOUSE_DOWN.with(|m| m.set(true));
+            DBLCLK_SPAN_POS.with(|p| p.set(None));
+            LAST_DRAG_SEL_PT.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
             draw_frame();
             LRESULT(0)
@@ -1106,8 +1113,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = forward_mouse(px, py, 32, true, true);
                 return LRESULT(0);
             }
-            // 拖选在焦点 pane 内(坐标相对 pane 原点)
+            // 双击刚选中完整路径/URL 后忽略 ≤4px 的手部微抖,避免把整段选区缩回半截
+            if let Some((dx, dy)) = DBLCLK_SPAN_POS.with(std::cell::Cell::get) {
+                if (px - dx).abs() <= 4 && (py - dy).abs() <= 4 {
+                    return LRESULT(0);
+                }
+                DBLCLK_SPAN_POS.with(|p| p.set(None));
+            }
+            // 拖选在焦点 pane 内(坐标相对 pane 原点):仅当目标格或侧边真正变化时
+            // 才触发 selection_update + 重绘,消除高回报率鼠标的冗余同步全屏重绘
             let rects = active_pane_rects();
+            let mut sel_changed = false;
             TABS.with(|tabs| {
                 let mut guard = tabs.borrow_mut();
                 let Some(tab) = guard.get_mut(ACTIVE.get()) else {
@@ -1127,8 +1143,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         offset,
                         t.rows as usize,
                     );
-                    t.term.selection_update(point, side);
-                    t.force_full = true;
+                    let next = Some((pid, point, side));
+                    if LAST_DRAG_SEL_PT.with(|p| p.replace(next)) != next {
+                        t.term.selection_update(point, side);
+                        t.force_full = true;
+                        sel_changed = true;
+                    }
                 }
             });
             // 拖选边缘自动滚动:光标悬到焦点 pane 上/下边缘外才武装
@@ -1148,7 +1168,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     disarm_edge_scroll(hwnd);
                 }
             }
-            draw_frame();
+            if sel_changed {
+                draw_frame();
+            }
             LRESULT(0)
         }
         WM_MOUSEHOVER => {
@@ -1211,6 +1233,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSELEAVE => {
             // TrackMouseEvent TME_LEAVE 投递(675,本地声明——windows-rs 未收录)
             HOVER_ARMED.with(|a| a.set(false));
+            clear_hover_path_cache();
             let had = HOVER_URL.with(|h| h.borrow_mut().take().is_some());
             let path_had = HOVER_PATH.with(|h| h.borrow_mut().take().is_some());
             let tip_had = HOVER_TAB_TIP.with(|h| h.borrow_mut().take().is_some());
@@ -1310,6 +1333,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             MOUSE_DOWN.with(|m| m.set(false));
+            DBLCLK_SPAN_POS.with(|p| p.set(None));
+            LAST_DRAG_SEL_PT.with(|p| p.set(None));
             // 松手必停:边缘自动滚动定时器立刻解除,不留惯性
             disarm_edge_scroll(hwnd);
             // 拖拽换序提交:被拖标签从原位拔出插入目标槽,活跃跟过去
@@ -1403,17 +1428,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             t.term.display_offset(),
                             t.rows as usize,
                         );
-                        t.term.selection_begin(ty, point, side);
+                        if ty == SelectionType::Semantic
+                            && let Some((start_col, cells)) =
+                                semantic_click_span(&t.term, point.line.0, point.column.0)
+                            && cells > 0
+                        {
+                            let start = Point::new(point.line, Column(start_col));
+                            let end = Point::new(point.line, Column(start_col + cells - 1));
+                            t.term
+                                .selection_begin(SelectionType::Simple, start, Side::Left);
+                            t.term.selection_update(end, Side::Right);
+                            DBLCLK_SPAN_POS.with(|p| p.set(Some((px, py))));
+                        } else {
+                            DBLCLK_SPAN_POS.with(|p| p.set(None));
+                            t.term.selection_begin(ty, point, side);
+                        }
                         t.force_full = true;
                     }
                 });
             }
             MOUSE_DOWN.with(|m| m.set(true));
+            LAST_DRAG_SEL_PT.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
             draw_frame();
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            clear_hover_path_cache();
             HOVER_PATH.with(|h| h.borrow_mut().take());
             HOVER_URL.with(|h| h.borrow_mut().take());
             // 高位有符号 delta,120/格;WT 惯例 3 行/格(=delta/40)。
@@ -1585,6 +1626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 if let Some(bytes) = bytes {
                     t.term.feed(&bytes);
+                    t.content_gen = t.content_gen.wrapping_add(1);
                 }
                 flush_input(t);
 
@@ -1783,15 +1825,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 1 => {
-                    // 光标闪烁(D20):翻相位,只重绘(光标行在 damage 里自然带出;
-                    // 无输入时 term 脏区为空,force_full 兜底成本可接受——闪烁期
-                    // 本来就是持续重绘)
+                    // 光标闪烁(D20):翻相位,仅标脏光标所在行(免整屏 rebuild)
                     BLINK_PHASE.with(|p| p.set(!p.get()));
                     TABS.with(|tabs| {
                         if let Some(t) = tabs.borrow_mut().get_mut(ACTIVE.get())
                             && let Some(p) = t.active_pane()
                         {
-                            p.force_full = true;
+                            p.blink_dirty = true;
                         }
                     });
                     draw_frame();
@@ -2332,6 +2372,80 @@ mod tests {
             Some("http://127.0.0.1:18765/ui.html")
         );
         assert_eq!(super::detect_url_token(text, &cell_of, 0), None);
+    }
+
+    #[test]
+    fn spaced_paths_quoted_and_unquoted_select_completely_without_swallowing_prose() {
+        use mica_core::surface::{Column, Line, Point, SelectionType, Side};
+        let mut surface =
+            mica_core::surface::Surface::new(mica_core::surface::ScreenSize::new(120, 4));
+        let path = r"C:\Project folder\项目\mica\docs\previews";
+        surface.feed(format!("open \"{path}\" now\r\n").as_bytes());
+        surface.feed(format!("{path} is ready\r\n").as_bytes());
+        surface.feed(b"C:\\a\\b C:\\c\\d  \"hello world\"\r\n");
+        surface.feed(b"see C:\\Project folder\\my report.md:12:4 ok");
+
+        // 行 0: 引号包裹含空格与中文的路径 — 点在空格前、空格上、空格后均命中整段路径
+        let (t0, c0) = mica_render::frame::row_string(surface.grid(), 0);
+        for probe in [8usize, 16, 20, 35] {
+            assert_eq!(
+                super::detect_path_token(&t0, &c0, probe).as_deref(),
+                Some(path),
+                "quoted probe col={probe}"
+            );
+            let (start, width) = super::semantic_click_span(&surface, 0, probe).unwrap();
+            let start_pt = Point::new(Line(0), Column(start));
+            let end_pt = Point::new(Line(0), Column(start + width - 1));
+            surface.selection_begin(SelectionType::Simple, start_pt, Side::Left);
+            surface.selection_update(end_pt, Side::Right);
+            assert_eq!(surface.selection_text().as_deref(), Some(path));
+        }
+
+        // 行 1: 裸含空格路径后接普通英文 — 完整选中路径且不吞入 " is ready"
+        let (t1, c1) = mica_render::frame::row_string(surface.grid(), 1);
+        for probe in [0usize, 10, 15, 30] {
+            assert_eq!(
+                super::detect_path_token(&t1, &c1, probe).as_deref(),
+                Some(path),
+                "unquoted probe col={probe}"
+            );
+        }
+        let (start, width) = super::semantic_click_span(&surface, 1, 10).unwrap();
+        surface.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(1), Column(start)),
+            Side::Left,
+        );
+        surface.selection_update(Point::new(Line(1), Column(start + width - 1)), Side::Right);
+        assert_eq!(surface.selection_text().as_deref(), Some(path));
+        // 后续 "is ready" 不被当成路径
+        assert_eq!(
+            super::semantic_click_span(&surface, 1, start + width + 2),
+            None
+        );
+
+        // 行 2: 两个相邻盘符路径互不合并;普通带空格引号串不误判为路径
+        let (t2, c2) = mica_render::frame::row_string(surface.grid(), 2);
+        assert_eq!(
+            super::detect_path_token(&t2, &c2, 1).as_deref(),
+            Some(r"C:\a\b")
+        );
+        assert_eq!(
+            super::detect_path_token(&t2, &c2, 8).as_deref(),
+            Some(r"C:\c\d")
+        );
+        assert_eq!(super::semantic_click_span(&surface, 2, 18), None);
+
+        // 行 3: 末段文件名带空格与扩展名 + :line:col
+        let (t3, c3) = mica_render::frame::row_string(surface.grid(), 3);
+        assert_eq!(
+            super::detect_path_token(&t3, &c3, 10).as_deref(),
+            Some(r"C:\Project folder\my report.md")
+        );
+        assert_eq!(
+            super::detect_path_token(&t3, &c3, 28).as_deref(),
+            Some(r"C:\Project folder\my report.md")
+        );
     }
 
     /// 合帧决策表:只武装一次(续批不顺延,旧版每批重置可无限推迟

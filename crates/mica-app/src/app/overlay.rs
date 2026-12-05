@@ -30,8 +30,14 @@ pub(super) fn path_hover_rect(
     })
 }
 
+type HoverCellKey = (u64, i32, usize, usize, u64);
+
 thread_local! {
     pub(super) static SEARCH_PANE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// WM_MOUSEMOVE 悬停路径格级缓存:同 `(pane_id, line, col, display_offset, content_gen)`
+    /// 内微移直接短路,避免像素级重扫整行字符串与路径/URL 分配。
+    static HOVER_CELL_CACHE: std::cell::Cell<Option<HoverCellKey>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn search_bar_geometry(
@@ -303,23 +309,72 @@ pub(super) fn search_key(vk: u32) -> bool {
     false
 }
 
-/// #58 行内全部路径 span(静态下划线):token 遍历同构,收集所有
-/// 通过模式判定的 token 的 (col, cells)——可点击路径常显下划线
+/// #58 行内全部路径 span(静态下划线):同时支持引号内含空格路径
+/// (`"C:\Project folder\..."`)与裸盘符/目录路径中的目录空格。
 pub(super) fn all_path_spans(text: &str, cell_of: &[usize]) -> Vec<(usize, usize)> {
+    scan_path_matches(text, cell_of)
+        .into_iter()
+        .map(|(col, cells, _)| (col, cells))
+        .collect()
+}
+
+/// 统一路径扫描器:返回 `(col_start, cell_width, normalized_path)`。
+/// 1) 优先识别成对引号(`"..."` / `'...'`)内的含空格完整路径(不含引号本身);
+/// 2) 识别未加引号的路径,当盘符/目录路径后跟随单空格且后续目录段继续
+///    出现路径分隔符或文件扩展名时自动并入同一路径,避免在空格处腰斩。
+fn scan_path_matches(text: &str, cell_of: &[usize]) -> Vec<(usize, usize, String)> {
     if !text.contains(['/', '\\']) {
         return Vec::new();
     }
     let bytes: Vec<char> = text.chars().collect();
     let is_word = |i: usize| {
         let c = bytes[i];
-        c.is_alphanumeric() || matches!(c, '.' | '/' | '\\' | ':' | '_' | '-' | '+' | '@')
+        c.is_alphanumeric()
+            || matches!(c, '.' | '/' | '\\' | ':' | '_' | '-' | '+' | '@')
             // Combining characters belong to the preceding grid cell. Keep
             // their exact spelling instead of splitting a Unicode filename.
-            || (i > 0 && cell_of.get(i).zip(cell_of.get(i-1)).is_some_and(|(a,b)| a == b))
+            || (i > 0 && cell_of.get(i).zip(cell_of.get(i - 1)).is_some_and(|(a, b)| a == b))
     };
+    let span_cells = |start: usize, end: usize| -> (usize, usize) {
+        let c0 = *cell_of.get(start).unwrap_or(&start);
+        let c_end = cell_of
+            .get(end)
+            .copied()
+            .unwrap_or_else(|| cell_of.get(end.saturating_sub(1)).copied().unwrap_or(c0) + 1);
+        (c0, c_end.saturating_sub(c0))
+    };
+
     let mut out = Vec::new();
     let mut i = 0;
     while i < bytes.len() {
+        // 1) 引号包裹的路径("C:\Project folder\项目\mica\docs\previews" 或 '...')
+        if matches!(bytes[i], '"' | '\'') {
+            let quote = bytes[i];
+            if let Some(rel_end) = bytes[i + 1..].iter().position(|&c| c == quote) {
+                let q_end = i + 1 + rel_end;
+                let inner = &bytes[i + 1..q_end];
+                if !inner.is_empty()
+                    && !inner[0].is_whitespace()
+                    && !inner[inner.len() - 1].is_whitespace()
+                    && !inner
+                        .iter()
+                        .any(|&c| c.is_control() || matches!(c, '<' | '>' | '|' | '?' | '*'))
+                    && inner.iter().any(|&c| matches!(c, '/' | '\\'))
+                {
+                    let token: String = inner.iter().collect();
+                    if let Some(path) = normalize_path_token(&token) {
+                        let (c0, width) = span_cells(i + 1, q_end);
+                        if width > 0 {
+                            out.push((c0, width, path));
+                        }
+                        i = q_end + 1;
+                        continue;
+                    }
+                }
+            }
+            i += 1;
+            continue;
+        }
         if !is_word(i) {
             i += 1;
             continue;
@@ -328,21 +383,135 @@ pub(super) fn all_path_spans(text: &str, cell_of: &[usize]) -> Vec<(usize, usize
         while i < bytes.len() && is_word(i) {
             i += 1;
         }
-        let token: String = bytes[start..i].iter().collect();
-        if normalize_path_token(&token).is_some() {
-            let c0 = *cell_of.get(start).unwrap_or(&start);
-            let end = cell_of
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| cell_of.get(i.saturating_sub(1)).copied().unwrap_or(c0) + 1);
-            out.push((c0, end.saturating_sub(c0)));
+        // 2) 未加引号的含空格路径扩展(如 `C:\Project folder\项目\mica\docs\previews`):
+        //    仅当起始段已带盘符/前导斜杠/分隔符时尝试向后合并单空格连接的目录段或带扩展名末段。
+        let mut end = i;
+        if can_extend_spaced_path(&bytes[start..end]) {
+            let mut probe = end;
+            let mut pending_words = 0usize;
+            while probe + 1 < bytes.len() && bytes[probe] == ' ' && is_word(probe + 1) {
+                let seg_start = probe + 1;
+                let mut seg_end = seg_start;
+                while seg_end < bytes.len() && is_word(seg_end) {
+                    seg_end += 1;
+                }
+                let seg = &bytes[seg_start..seg_end];
+                // 遇到新盘符根路径或 URL 时绝不跨路径合并
+                if starts_drive_or_url(seg) {
+                    break;
+                }
+                if seg.iter().any(|&c| matches!(c, '/' | '\\')) {
+                    // 空格之后继续出现分隔符,说明空格位于目录名内部(如 `Project folder\...`)
+                    end = seg_end;
+                    probe = seg_end;
+                    pending_words = 0;
+                    continue;
+                }
+                if segment_has_file_ext(seg) {
+                    // 空格之后是带扩展名的文件名(如 `my report.md:12:4`)
+                    end = seg_end;
+                    break;
+                }
+                pending_words += 1;
+                if pending_words >= 4 {
+                    break;
+                }
+                probe = seg_end;
+            }
         }
+        let token: String = bytes[start..end].iter().collect();
+        if let Some(path) = normalize_path_token(&token) {
+            let (c0, width) = span_cells(start, end);
+            if width > 0 {
+                out.push((c0, width, path));
+            }
+        }
+        i = end;
     }
     out
 }
 
+fn can_extend_spaced_path(head: &[char]) -> bool {
+    if starts_drive_root(head) {
+        return true;
+    }
+    head.starts_with(&['\\', '\\'])
+        || head.starts_with(&['.', '/'])
+        || head.starts_with(&['.', '\\'])
+        || head.starts_with(&['.', '.', '/'])
+        || head.starts_with(&['.', '.', '\\'])
+        || (head.len() >= 2 && matches!(head[0], '/' | '\\'))
+}
+
+fn starts_drive_root(chars: &[char]) -> bool {
+    chars.len() >= 3
+        && chars[0].is_ascii_alphabetic()
+        && chars[1] == ':'
+        && matches!(chars[2], '/' | '\\')
+}
+
+fn starts_drive_or_url(chars: &[char]) -> bool {
+    starts_drive_root(chars)
+        || chars.windows(3).any(|w| w == [':', '/', '/'])
+        || chars.starts_with(&['\\', '\\'])
+}
+
+fn segment_has_file_ext(seg: &[char]) -> bool {
+    // 剥离尾部 :line[:col] 后判断是否存在合理文件扩展名(.ext, 1..=8 位 ASCII 字母数字)
+    let mut s = seg;
+    while let Some(pos) = s.iter().rposition(|&c| c == ':') {
+        let tail = &s[pos + 1..];
+        if !tail.is_empty() && tail.iter().all(|c| c.is_ascii_digit()) {
+            s = &s[..pos];
+        } else {
+            break;
+        }
+    }
+    let Some(dot) = s.iter().rposition(|&c| c == '.') else {
+        return false;
+    };
+    let stem = &s[..dot];
+    let ext = &s[dot + 1..];
+    !stem.is_empty()
+        && !ext.is_empty()
+        && ext.len() <= 8
+        && ext.iter().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 双击语义选区增强:当双击落在可识别 URL 或路径(含引号内/裸路径中的空格)上时
+/// 返回整条目标的 `(起始列, 占格宽)`,避免按空格把路径截成两半。
+pub(super) fn semantic_click_span(
+    surface: &Surface,
+    line: i32,
+    col: usize,
+) -> Option<(usize, usize)> {
+    let grid = surface.grid();
+    let cell = &grid[Line(line)][Column(col)];
+    if cell.flags.contains(mica_core::surface::CellFlags::HIDDEN) {
+        return None;
+    }
+    let (text, cell_of) = mica_render::frame::row_string(grid, line);
+    let (start, width) =
+        detect_url_span(&text, &cell_of, col).or_else(|| span_of_token(&text, &cell_of, col))?;
+    let row = &grid[Line(line)];
+    if (start..start + width).any(|c| {
+        row[Column(c)]
+            .flags
+            .contains(mica_core::surface::CellFlags::HIDDEN)
+    }) {
+        return None;
+    }
+    Some((start, width))
+}
+
+pub(super) fn clear_hover_path_cache() {
+    HOVER_CELL_CACHE.set(None);
+}
+
 pub(super) fn update_hover_path(px: i32, py: i32) -> bool {
-    let span = hover_path_span(px, py);
+    let Some(span) = hover_path_span_cached(px, py) else {
+        return false; // 同格且内容未变:命中格级缓存,零分配直接返回
+    };
     HOVER_PATH.with(|h| {
         let mut old = h.borrow_mut();
         if *old == span {
@@ -354,52 +523,74 @@ pub(super) fn update_hover_path(px: i32, py: i32) -> bool {
     })
 }
 
-fn hover_path_span(px: i32, py: i32) -> Option<PathHover> {
-    let (pane_id, r) = active_pane_rects().into_iter().find(|(_, r)| {
+/// 返回 `None` 表示命中同格缓存无需更新;`Some(hover)` 表示新计算出的悬停结果。
+fn hover_path_span_cached(px: i32, py: i32) -> Option<Option<PathHover>> {
+    let Some((pane_id, r)) = active_pane_rects().into_iter().find(|(_, r)| {
         (px as f32) >= r.x
             && (px as f32) < r.x + r.w
             && (py as f32) >= r.y
             && (py as f32) < r.y + r.h
-    })?;
+    }) else {
+        HOVER_CELL_CACHE.set(None);
+        return Some(None);
+    };
     TABS.with(|tabs| {
         let guard = tabs.borrow();
-        let t = &guard
-            .get(ACTIVE.get())?
-            .panes
-            .iter()
-            .find(|p| p.id == pane_id)?
-            .terminal;
+        let Some(t) = guard
+            .get(ACTIVE.get())
+            .and_then(|tab| tab.panes.iter().find(|p| p.id == pane_id))
+            .map(|p| &p.terminal)
+        else {
+            HOVER_CELL_CACHE.set(None);
+            return Some(None);
+        };
+        let display_offset = t.term.display_offset();
         // rows 传 usize::MAX = 不钳下界:悬停/链接命中依赖下方自带的
         // 越界判定拒绝 pane 外的光标,钳位反而会让底缘外误命中末行链接
         let (point, _) = px_to_buffer_point(
             px as f32 - r.x,
             py as f32 - r.y,
             &t.metrics,
-            t.term.display_offset(),
+            display_offset,
             usize::MAX,
         );
         if point.column.0 >= t.cols as usize
-            || point.line.0 + t.term.display_offset() as i32 >= t.rows as i32
+            || point.line.0 + display_offset as i32 >= t.rows as i32
         {
+            HOVER_CELL_CACHE.set(None);
+            return Some(None);
+        }
+        let cache_key = Some((
+            pane_id,
+            point.line.0,
+            point.column.0,
+            display_offset,
+            t.content_gen,
+        ));
+        if HOVER_CELL_CACHE.get() == cache_key {
             return None;
         }
+        HOVER_CELL_CACHE.set(cache_key);
         let (text, cell_of) = mica_render::frame::row_string(t.term.grid(), point.line.0);
-        let (column, cells) = detect_url_span(&text, &cell_of, point.column.0)
-            .or_else(|| span_of_token(&text, &cell_of, point.column.0))?;
+        let Some((column, cells)) = detect_url_span(&text, &cell_of, point.column.0)
+            .or_else(|| span_of_token(&text, &cell_of, point.column.0))
+        else {
+            return Some(None);
+        };
         let row = &t.term.grid()[point.line];
         if (column..column + cells).any(|c| {
             row[Column(c)]
                 .flags
                 .contains(mica_core::surface::CellFlags::HIDDEN)
         }) {
-            return None;
+            return Some(None);
         }
-        Some(PathHover {
+        Some(Some(PathHover {
             pane_id,
             line: point.line.0,
             column,
             cells,
-        })
+        }))
     })
 }
 
@@ -594,38 +785,10 @@ pub(super) fn detect_path_token(
     cell_of: &[usize],
     cursor_col: usize,
 ) -> Option<String> {
-    let bytes: Vec<char> = text.chars().collect();
-    let is_word = |i: usize| {
-        let c = bytes[i];
-        c.is_alphanumeric() || matches!(c, '.' | '/' | '\\' | ':' | '_' | '-' | '+' | '@')
-            // Combining characters belong to the preceding grid cell. Keep
-            // their exact spelling instead of splitting a Unicode filename.
-            || (i > 0 && cell_of.get(i).zip(cell_of.get(i-1)).is_some_and(|(a,b)| a == b))
-    };
-    let mut i = 0;
-    while i < bytes.len() {
-        if !is_word(i) {
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len() && is_word(i) {
-            i += 1;
-        }
-        let token: String = bytes[start..i].iter().collect();
-        if let Some(path) = normalize_path_token(&token) {
-            // 光标落在 token 覆盖区(宽字符 token 的 cell 映射收缩)
-            let first = cell_of[start];
-            let end = cell_of
-                .get(i)
-                .copied()
-                .unwrap_or_else(|| cell_of[i - 1] + 1);
-            if (first..end).contains(&cursor_col) {
-                return Some(path);
-            }
-        }
-    }
-    None
+    scan_path_matches(text, cell_of)
+        .into_iter()
+        .find(|(start, width, _)| (*start..*start + *width).contains(&cursor_col))
+        .map(|(_, _, path)| path)
 }
 
 /// token → 文件系统路径:剥离尾部 :line[:col],按模式判定是否路径。

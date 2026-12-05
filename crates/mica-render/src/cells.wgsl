@@ -101,7 +101,7 @@ fn fs(inp: VsOut) -> @location(0) vec4f {
     // Only marked terminal backdrops sample the image. UI and decorations
     // keep their solid fill even when drawn in the same batch.
     if (globals.bg_alpha_size.x > 0.0 && inp.ink_mask < 0.5 && inp.geo.z < 0.0) {
-        let bgc = textureSample(bg_image, bg_sampler, bg_uv(inp.pos.xy));
+        let bgc = textureSampleLevel(bg_image, bg_sampler, bg_uv(inp.pos.xy), 0.0);
         return pane_color(mix(inp.bg, bgc.rgb, globals.bg_alpha_size.x));
     }
     if (inp.geo.z > 0.0 || inp.geo.w > 0.0) {
@@ -116,10 +116,15 @@ fn fs(inp: VsOut) -> @location(0) vec4f {
         }
         return pane_color(mix(inp.fg, inp.bg, cov));
     }
+    // 空白/纯色背景格(ink_mask=0)直接返回,免去全部背景像素的图集纹理采样。
+    if (inp.ink_mask < 0.5) {
+        return pane_color(inp.bg);
+    }
     // Clamp only outside edge centers, preserving exact 1:1 sampling inside
     // while keeping fractional/scaled sprites from sampling atlas padding.
-    let tex = textureSample(glyphs, glyph_sampler, clamp(inp.uv, inp.uv_bounds.xy, inp.uv_bounds.zw));
-    let ink = tex.a * inp.ink_mask;
+    // Atlas has mip_level_count=1, so explicit LOD 0 matches textureSample bit-for-bit.
+    let tex = textureSampleLevel(glyphs, glyph_sampler, clamp(inp.uv, inp.uv_bounds.xy, inp.uv_bounds.zw), 0.0);
+    let ink = tex.a;
     if (ink == 0.0) {
         return pane_color(inp.bg);
     }
