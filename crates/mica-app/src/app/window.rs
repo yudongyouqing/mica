@@ -381,19 +381,19 @@ unsafe fn create_and_place_window(
         } else {
             settings.font_families.iter().map(String::as_str).collect()
         };
-        let router = match DwriteRouter::new(scaled_pt(settings.font_size_pt), &families) {
-            Ok(router) => router,
-            Err(error) => {
-                warn_box(&format!("Font/atlas resource unavailable: {error}"));
-                // WM_DESTROY decrements the count, even before registration.
-                WINDOW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
-                return None;
-            }
-        };
-        let metrics = router.metrics();
+        let (metrics, families_in_use) =
+            match DwriteRouter::measure_metrics(scaled_pt(settings.font_size_pt), &families) {
+                Ok(pair) => pair,
+                Err(error) => {
+                    warn_box(&format!("Font/atlas resource unavailable: {error}"));
+                    // WM_DESTROY decrements the count, even before registration.
+                    WINDOW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                    return None;
+                }
+            };
         if is_primary {
-            eprintln!("font families in use: {:?}", router.families_in_use());
+            eprintln!("font families in use: {families_in_use:?}");
             eprintln!(
                 "[dpi] 初始网格 cw={} lh={}(pt={} ×{})",
                 metrics.cell_width,

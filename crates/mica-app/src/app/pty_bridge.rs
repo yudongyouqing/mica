@@ -29,7 +29,7 @@
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
 
 /// 单 pane 应用缓冲预算(字节)。
 pub const PANE_BUDGET_BYTES: usize = 2 * 1024 * 1024;
@@ -189,11 +189,12 @@ impl BacklogBuf {
         self.buf.extend_from_slice(chunk);
     }
 
-    /// 取走前 `take` 字节(调用方负责 ≤ len):拷出独立 Vec。
+    /// 取走前 `take` 字节写入调用方复用缓冲 `out`(清空后拷贝,保留容量)。
     /// 恰好取尽则整体复位(UI 跟得上时的常态——每批清空零残留)。
-    fn take_front(&mut self, take: usize) -> Vec<u8> {
+    fn take_front_into(&mut self, take: usize, out: &mut Vec<u8>) {
         let take = take.min(self.len());
-        let out = self.buf[self.head..self.head + take].to_vec();
+        out.clear();
+        out.extend_from_slice(&self.buf[self.head..self.head + take]);
         self.head += take;
         if self.head == self.buf.len() {
             self.buf.clear();
@@ -202,8 +203,96 @@ impl BacklogBuf {
             self.buf.drain(..self.head);
             self.head = 0;
         }
-        out
     }
+}
+
+/// 进程共享惰性唤醒重试调度器:仅在真正出现 PostMessageW 投递失败时才启动
+/// 单条 `wake-monitor` 线程服务全部 pane,避免每建一个 pane 常驻一条 OS 线程。
+struct WakeMonitor {
+    entries: Mutex<Vec<Weak<PtyBacklog>>>,
+    cv: Condvar,
+}
+
+impl WakeMonitor {
+    fn register(&self, weak: Weak<PtyBacklog>) {
+        let ptr = weak.as_ptr();
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if !entries.iter().any(|w| std::ptr::eq(w.as_ptr(), ptr)) {
+            entries.push(weak);
+        }
+        self.cv.notify_one();
+    }
+}
+
+fn wake_monitor() -> &'static Arc<WakeMonitor> {
+    static MONITOR: OnceLock<Arc<WakeMonitor>> = OnceLock::new();
+    MONITOR.get_or_init(|| {
+        let m = Arc::new(WakeMonitor {
+            entries: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+        });
+        let worker = Arc::clone(&m);
+        std::thread::Builder::new()
+            .name("wake-monitor".into())
+            .spawn(move || {
+                let mut entries = worker.entries.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    while entries.is_empty() {
+                        entries = worker.cv.wait(entries).unwrap_or_else(|e| e.into_inner());
+                    }
+                    let mut live = Vec::with_capacity(entries.len());
+                    entries.retain(|w| match w.upgrade() {
+                        Some(b) => {
+                            live.push(b);
+                            true
+                        }
+                        None => false,
+                    });
+                    drop(entries);
+
+                    let mut still_pending = Vec::new();
+                    for b in live {
+                        if b.closed.load(Ordering::Acquire) {
+                            continue;
+                        }
+                        // 整个"读 retry→补投→清位"在 state 锁内:与 arm_wake 互斥
+                        let mut st = b.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if !st.retry_needed || st.data.is_empty() {
+                            continue;
+                        }
+                        if st.wake.wake(b.pane_id) {
+                            st.retry_needed = false;
+                        } else {
+                            still_pending.push(Arc::as_ptr(&b));
+                        }
+                    }
+
+                    entries = worker.entries.lock().unwrap_or_else(|e| e.into_inner());
+                    entries.retain(|w| {
+                        let Some(b) = w.upgrade() else {
+                            return false;
+                        };
+                        if b.closed.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        if still_pending.contains(&Arc::as_ptr(&b)) {
+                            return true;
+                        }
+                        let st = b.state.lock().unwrap_or_else(|e| e.into_inner());
+                        st.retry_needed && !st.data.is_empty()
+                    });
+                    if !entries.is_empty() {
+                        let (guard, _) = worker
+                            .cv
+                            .wait_timeout(entries, std::time::Duration::from_millis(40))
+                            .unwrap_or_else(|e| e.into_inner());
+                        entries = guard;
+                    }
+                }
+            })
+            .expect("spawn shared wake monitor");
+        m
+    })
 }
 
 /// 单 pane 输出积压:转发线程 `push`(阻塞,可取消),UI `drain_batch`。
@@ -214,12 +303,12 @@ pub struct PtyBacklog {
     cur_gen: AtomicU64,
     state: Mutex<BlState>,
     space: Condvar,
-    retry_cv: Condvar,
+    self_weak: Weak<Self>,
 }
 
 impl PtyBacklog {
     pub fn new(pane_id: u64, pane_cap: usize, wake: Arc<dyn WakeSink>) -> Arc<Self> {
-        Arc::new(Self {
+        Arc::new_cyclic(|weak| Self {
             pane_id,
             pane_cap,
             closed: AtomicBool::new(false),
@@ -231,54 +320,31 @@ impl PtyBacklog {
                 retry_needed: false,
             }),
             space: Condvar::new(),
-            retry_cv: Condvar::new(),
+            self_weak: weak.clone(),
         })
     }
 
-    /// 专职唤醒重试线程:独立于转发线程(背压堵 push / EOF 退场后仍
-    /// 自愈);空闲时在 Condvar 挂起零轮询功耗,仅在 retry_needed 时
-    /// 立即补投并按 40ms 退避重试;会话关闭(close)即时唤醒退场。
-    pub fn spawn_monitor(self: &Arc<Self>) {
-        let b = Arc::clone(self);
-        std::thread::Builder::new()
-            .name("wake-monitor".into())
-            .spawn(move || {
-                let mut st = b.state.lock().unwrap_or_else(|e| e.into_inner());
-                loop {
-                    while !b.closed.load(Ordering::Acquire)
-                        && (!st.retry_needed || st.data.is_empty())
-                    {
-                        st = b.retry_cv.wait(st).unwrap_or_else(|e| e.into_inner());
-                    }
-                    if b.closed.load(Ordering::Acquire) {
-                        return;
-                    }
-                    // 整个"读 retry→补投→清位"在 state 锁内:与
-                    // arm_wake 的"投递→置位"互斥,旧成功不清新失败(复核 6)
-                    if st.retry_needed && !st.data.is_empty() && st.wake.wake(b.pane_id) {
-                        st.retry_needed = false;
-                        continue;
-                    }
-                    let (guard, _) = b
-                        .retry_cv
-                        .wait_timeout(st, std::time::Duration::from_millis(40))
-                        .unwrap_or_else(|e| e.into_inner());
-                    st = guard;
-                }
-            })
-            .expect("spawn wake monitor");
-    }
+    /// 兼容接口:唤醒重试已收敛为全进程共享惰性 `wake-monitor` 线程,
+    /// 不再为每个 pane 额外派生常驻 OS 线程。
+    pub fn spawn_monitor(self: &Arc<Self>) {}
 
     pub(super) fn move_wake(&self, slot: super::SharedHwnd) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        st.wake = Arc::new(WindowWake {
-            slot,
-            msg: super::WM_APP_RENDER,
-        });
-        st.wake_pending = false;
-        st.retry_needed = false;
-        if !st.data.is_empty() {
-            self.arm_wake_locked(&mut st);
+        let needs_retry = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.wake = Arc::new(WindowWake {
+                slot,
+                msg: super::WM_APP_RENDER,
+            });
+            st.wake_pending = false;
+            st.retry_needed = false;
+            if !st.data.is_empty() {
+                self.arm_wake_locked(&mut st)
+            } else {
+                false
+            }
+        };
+        if needs_retry {
+            wake_monitor().register(self.self_weak.clone());
         }
     }
 
@@ -310,18 +376,22 @@ impl PtyBacklog {
             if !BUDGET.reserve_blocking(chunk.len() as u64, &|| self.cancelled(epoch)) {
                 return Err(self.err_kind());
             }
-            // 阶段三(持 state 锁):入队 + 二次复核
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            if self.cancelled(epoch) {
-                BUDGET.release(chunk.len() as u64);
-                return Err(self.err_kind());
+            let needs_retry = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if self.cancelled(epoch) {
+                    BUDGET.release(chunk.len() as u64);
+                    return Err(self.err_kind());
+                }
+                if st.data.len() + chunk.len() > self.pane_cap {
+                    BUDGET.release(chunk.len() as u64);
+                    continue;
+                }
+                st.data.push(chunk);
+                self.arm_wake_locked(&mut st)
+            };
+            if needs_retry {
+                wake_monitor().register(self.self_weak.clone());
             }
-            if st.data.len() + chunk.len() > self.pane_cap {
-                BUDGET.release(chunk.len() as u64);
-                continue;
-            }
-            st.data.push(chunk);
-            self.arm_wake_locked(&mut st);
             return Ok(());
         }
     }
@@ -335,41 +405,61 @@ impl PtyBacklog {
     }
 
     /// 装配唤醒(调用方持 state 锁;投递动作本身不持锁——Post 无锁回
-    /// 调风险为零):pending(在途或待重试)则合并;失败置 retry_needed。
-    fn arm_wake_locked(&self, st: &mut BlState) {
+    /// 调风险为零):pending(在途或待重试)则合并;失败置 retry_needed 并返回 true
+    /// 交由调用方在释放 state 锁后登记到共享 `wake_monitor`。
+    fn arm_wake_locked(&self, st: &mut BlState) -> bool {
         if st.wake_pending {
-            return;
+            return false;
         }
         st.wake_pending = true;
         let ok = st.wake.wake(self.pane_id);
         if !ok {
             st.retry_needed = true;
-            self.retry_cv.notify_one();
+            return true;
         }
+        false
     }
 
-    /// UI 取一批(≤ max)。清 pending/retry → 释放预算 → 复查补通知。
-    pub fn drain_batch(&self, max: usize) -> Option<Vec<u8>> {
-        let bytes = {
+    /// UI 取一批(≤ max)到复用缓冲 `out`。清 pending/retry → 释放预算 → 仅在仍有余量时补通知,
+    /// 常态(一次取尽)免去二次加锁与每批至多 256 KiB 堆分配。
+    pub fn drain_batch_into(&self, max: usize, out: &mut Vec<u8>) -> bool {
+        let (taken, more) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.data.is_empty() {
                 st.wake_pending = false;
                 st.retry_needed = false;
-                return None;
+                out.clear();
+                return false;
             }
             let take = st.data.len().min(max);
-            let out = st.data.take_front(take);
+            st.data.take_front_into(take, out);
             st.wake_pending = false;
             st.retry_needed = false;
-            out
+            (out.len(), !st.data.is_empty())
         };
-        BUDGET.release(bytes.len() as u64);
+        BUDGET.release(taken as u64);
         self.space.notify_all();
-        if self.has_more() {
-            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-            self.arm_wake_locked(&mut st);
+        if more {
+            let needs_retry = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.data.is_empty() {
+                    self.arm_wake_locked(&mut st)
+                } else {
+                    false
+                }
+            };
+            if needs_retry {
+                wake_monitor().register(self.self_weak.clone());
+            }
         }
-        Some(bytes)
+        true
+    }
+
+    /// UI 取一批(≤ max)。清 pending/retry → 释放预算 → 复查补通知。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn drain_batch(&self, max: usize) -> Option<Vec<u8>> {
+        let mut out = Vec::new();
+        self.drain_batch_into(max, &mut out).then_some(out)
     }
 
     /// 测试/诊断面:是否有待重试的唤醒。
@@ -381,6 +471,7 @@ impl PtyBacklog {
             .retry_needed
     }
 
+    #[cfg(test)]
     pub fn has_more(&self) -> bool {
         !self
             .state
@@ -425,7 +516,6 @@ impl PtyBacklog {
         BUDGET.release(released);
         BUDGET.notify_all();
         self.space.notify_all();
-        self.retry_cv.notify_all();
     }
 }
 

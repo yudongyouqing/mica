@@ -1,6 +1,6 @@
 //! Independent, bounded event fanout. No pipe I/O runs on a UI thread.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
@@ -105,10 +105,22 @@ struct Subscriber {
     cancelled: Arc<AtomicBool>,
 }
 
+static ACTIVE_SUBSCRIBERS: AtomicUsize = AtomicUsize::new(0);
+
 #[derive(Default)]
 struct Bus {
     subscribers: Vec<Subscriber>,
     next_id: u64,
+    is_global: bool,
+}
+
+impl Bus {
+    #[inline]
+    fn sync_global_count(&self) {
+        if self.is_global {
+            ACTIVE_SUBSCRIBERS.store(self.subscribers.len(), Ordering::Release);
+        }
+    }
 }
 
 struct Subscription {
@@ -122,10 +134,9 @@ impl Drop for Subscription {
     fn drop(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         if let Some(bus) = self.bus.upgrade() {
-            bus.lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .subscribers
-                .retain(|s| s.id != self.id);
+            let mut state = bus.lock().unwrap_or_else(|e| e.into_inner());
+            state.subscribers.retain(|s| s.id != self.id);
+            state.sync_global_count();
         }
     }
 }
@@ -145,6 +156,7 @@ impl Bus {
             sender,
             cancelled: cancelled.clone(),
         });
+        state.sync_global_count();
         Some(Subscription {
             receiver,
             cancelled,
@@ -162,15 +174,25 @@ impl Bus {
                     false
                 }
             });
+        self.sync_global_count();
     }
 }
 
 fn bus() -> &'static Arc<Mutex<Bus>> {
     static BUS: OnceLock<Arc<Mutex<Bus>>> = OnceLock::new();
-    BUS.get_or_init(|| Arc::new(Mutex::new(Bus::default())))
+    BUS.get_or_init(|| {
+        Arc::new(Mutex::new(Bus {
+            is_global: true,
+            ..Bus::default()
+        }))
+    })
 }
 
 pub(crate) fn publish(mut event: WatchEvent) {
+    // 常规交互会话无 IPC watcher 订阅时直接短路,免去 JSON 序列化与全局锁。
+    if ACTIVE_SUBSCRIBERS.load(Ordering::Acquire) == 0 {
+        return;
+    }
     event.bound_text();
     let Ok(mut line) = serde_json::to_string(&event) else {
         return;
@@ -186,6 +208,9 @@ pub(crate) fn publish(mut event: WatchEvent) {
 /// A producer lost event history before fanout. End every existing stream so
 /// subscribers cannot mistake an incomplete history for a complete one.
 pub(crate) fn disconnect_lagged() {
+    if ACTIVE_SUBSCRIBERS.load(Ordering::Acquire) == 0 {
+        return;
+    }
     let mut state = bus().lock().unwrap_or_else(|e| e.into_inner());
     state.disconnect_lagged();
 }
@@ -195,6 +220,7 @@ impl Bus {
         for subscriber in self.subscribers.drain(..) {
             subscriber.cancelled.store(true, Ordering::Release);
         }
+        self.sync_global_count();
     }
 }
 

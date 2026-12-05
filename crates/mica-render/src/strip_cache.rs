@@ -1,7 +1,7 @@
 //! One chrome entry per window. Atlas appends retain pixel UVs.
 use crate::{
     font::{metrics::FontMetrics, router::GlyphRouter},
-    frame::{CellInstance, StripExtras, StripMetrics, strip_quads},
+    frame::{CellInstance, StripExtras, StripMetrics, strip_quads_into},
 };
 use mica_core::config::palette::Palette;
 
@@ -37,6 +37,25 @@ impl StripCache {
         extras: StripExtras,
         atlas: (u64, u64),
     ) -> &[CellInstance] {
+        self.get_borrowed(
+            titles, router, hint, metrics, palette, strip, &extras, atlas,
+        )
+    }
+
+    /// 借用 `extras` 查询缓存:命中与动画路径均零 `StripExtras` 克隆、零 `Vec` 分配,
+    /// 仅在静态缓存 miss 时克隆存储键并复用已有 `quads` 容量。
+    #[allow(clippy::too_many_arguments)]
+    pub fn get_borrowed(
+        &mut self,
+        titles: &[(&str, bool)],
+        router: &mut dyn GlyphRouter,
+        hint: &mut dyn GlyphRouter,
+        metrics: &FontMetrics,
+        palette: &Palette,
+        strip: &StripMetrics,
+        extras: &StripExtras,
+        atlas: (u64, u64),
+    ) -> &[CellInstance] {
         // Continuously changing geometry cannot reuse a previous frame.
         if (0.0 < extras.focus && extras.focus < 1.0)
             || extras.capsule_dx != 0.0
@@ -45,8 +64,16 @@ impl StripCache {
             || extras.new_tab.is_some()
             || extras.close_tab.is_some()
         {
-            self.animation_quads =
-                strip_quads(titles, router, hint, metrics, palette, strip, extras);
+            strip_quads_into(
+                titles,
+                router,
+                hint,
+                metrics,
+                palette,
+                strip,
+                extras,
+                &mut self.animation_quads,
+            );
             return &self.animation_quads;
         }
         let hit = self.entry.as_ref().is_some_and(|e| {
@@ -56,21 +83,16 @@ impl StripCache {
                         .iter()
                         .zip(titles)
                         .all(|((a, ba), (b, bb))| a.as_str() == *b && ba == bb)
-            }) && e.extras == extras
+            }) && e.extras == *extras
                 && e.metrics == *metrics
                 && e.palette == *palette
                 && e.strip == *strip
                 && e.atlas == atlas
         });
         if !hit {
-            let quads = strip_quads(
-                titles,
-                router,
-                hint,
-                metrics,
-                palette,
-                strip,
-                extras.clone(),
+            let mut quads = self.entry.take().map(|e| e.quads).unwrap_or_default();
+            strip_quads_into(
+                titles, router, hint, metrics, palette, strip, extras, &mut quads,
             );
             // Keep only bounded copies of untrusted OSC titles. Oversized
             // inputs render normally and deliberately miss on the next frame.
@@ -86,7 +108,7 @@ impl StripCache {
             };
             self.entry = Some(Entry {
                 titles,
-                extras,
+                extras: extras.clone(),
                 metrics: *metrics,
                 palette: *palette,
                 strip: *strip,
@@ -102,6 +124,7 @@ impl StripCache {
 mod tests {
     use super::*;
     use crate::font::{GlyphStyle, router::GlyphInfo};
+    use crate::frame::strip_quads;
     struct Router(usize);
     impl GlyphRouter for Router {
         fn route(&mut self, _: char, _: GlyphStyle) -> GlyphInfo {

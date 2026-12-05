@@ -334,19 +334,15 @@ pub(super) fn observe_output(t: &mut Terminal) -> Option<String> {
     if t.term.take_shell_mark_overflow() {
         events::disconnect_lagged();
     }
-    let cwd = t
-        .term
-        .cwd()
-        .map(str::to_owned)
-        .or_else(|| t.initial_cwd.clone());
-    if cwd != t.observed_cwd {
-        if let Some(cwd) = &cwd {
+    let cwd_ref = t.term.cwd().or(t.initial_cwd.as_deref());
+    if cwd_ref != t.observed_cwd.as_deref() {
+        if let Some(cwd) = cwd_ref {
             events::publish(events::WatchEvent::CwdChanged {
                 pane_id: t.pane_id,
-                cwd: cwd.clone(),
+                cwd: cwd.to_owned(),
             });
         }
-        t.observed_cwd = cwd;
+        t.observed_cwd = cwd_ref.map(str::to_owned);
     }
     use mica_core::ipc::PromptState;
     use mica_core::protocol::sidecar::ShellMark;
@@ -653,13 +649,21 @@ pub(super) fn drain_pending(t: &mut Terminal) {
                 );
             }
         }
+        let old_offset = t.term.display_offset();
+        let old_hist = t.term.grid_dims().0;
         for chunk in bytes.chunks(pty_bridge::UI_BATCH_BYTES) {
             t.term.feed(chunk);
             for reply in t.term.take_pty_writes() {
                 let _ = stage_input(t, reply.as_bytes());
             }
         }
-        if t.term.display_offset() > 0 {
+        let new_offset = t.term.display_offset();
+        if new_offset > 0
+            && (new_offset < usize::from(t.rows)
+                || new_offset != old_offset
+                || old_hist >= mica_core::surface::SCROLLBACK_LIMIT
+                || t.term.grid_dims().0 != old_hist)
+        {
             t.force_full = true;
         }
     }

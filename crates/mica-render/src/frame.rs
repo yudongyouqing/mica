@@ -116,24 +116,6 @@ fn to_color(rgb: [u8; 3]) -> [f32; 4] {
     ]
 }
 
-/// 空白实例:整格背景 quad,uv 尺寸 0 → shader ink 恒 0。
-/// 不占图集、不经路由(router 无 blank 概念)。
-#[inline]
-fn blank_rgba(
-    x_px: f32,
-    y_px: f32,
-    metrics: &FontMetrics,
-    fg: [f32; 4],
-    bg: [f32; 4],
-) -> CellInstance {
-    CellInstance {
-        pos_uv: [x_px, y_px, 0.0, 0.0],
-        size_uv: [metrics.cell_width, metrics.line_height, 0.0, 0.0],
-        fg,
-        bg,
-    }
-}
-
 /// 圆角 blank quad(2026-10 UI 对标):blend:None 下没有 alpha 混合,圆角
 /// 抗锯齿的唯一途径是 per-fragment 把**已知底衬色**与面色按 SDF 覆盖率
 /// premix(见 cells.wgsl 的 rounded_coverage)。槽位语义仅对无字形 quad
@@ -624,8 +606,24 @@ pub fn row_fold(grid: &Grid<Cell>, line: i32) -> (Vec<char>, Vec<(usize, usize)>
     let cols = grid.columns();
     let mut hay = Vec::with_capacity(cols);
     let mut spans = Vec::with_capacity(cols);
+    row_fold_into(grid, line, &mut hay, &mut spans);
+    (hay, spans)
+}
+
+/// 复用调用方 `hay`/`spans` 缓冲的行级搜索折叠(10k 行全量扫描零逐行堆分配,
+/// ASCII 走直接 `to_ascii_lowercase` 快路径)。
+pub fn row_fold_into(
+    grid: &Grid<Cell>,
+    line: i32,
+    hay: &mut Vec<char>,
+    spans: &mut Vec<(usize, usize)>,
+) {
+    hay.clear();
+    spans.clear();
+    let cols = grid.columns();
+    let row = &grid[Line(line)];
     for c in 0..cols {
-        let cell = &grid[Line(line)][Column(c)];
+        let cell = &row[Column(c)];
         if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
             continue;
         }
@@ -636,12 +634,16 @@ pub fn row_fold(grid: &Grid<Cell>, line: i32) -> (Vec<char>, Vec<(usize, usize)>
         };
         // DCH/ICH can leave an orphan spacer. Derive positions from the grid,
         // rather than assuming every skipped spacer has a preceding wide cell.
-        for lc in fold_search_char(cell.c) {
-            hay.push(lc);
+        if cell.c.is_ascii() {
+            hay.push(cell.c.to_ascii_lowercase());
             spans.push((c, w));
+        } else {
+            for lc in fold_search_char(cell.c) {
+                hay.push(lc);
+                spans.push((c, w));
+            }
         }
     }
-    (hay, spans)
 }
 
 /// Shared case-insensitive search folding for grid characters and queries.
@@ -665,23 +667,39 @@ pub fn find_row_matches(
     needle: &[char],
 ) -> Vec<(usize, usize)> {
     let mut hits = Vec::new();
-    if needle.is_empty() || hay.len() < needle.len() || spans.len() != hay.len() {
-        return hits;
-    }
-    let mut i = 0;
-    'scan: while i + needle.len() <= hay.len() {
-        for (k, nc) in needle.iter().enumerate() {
-            if hay[i + k] != *nc {
-                i += 1;
-                continue 'scan;
-            }
-        }
-        let (c0, _) = spans[i];
-        let (cl, wl) = spans[i + needle.len() - 1];
-        hits.push((c0, cl + wl - c0));
-        i += needle.len();
-    }
+    find_row_matches_into(hay, spans, needle, &mut hits);
     hits
+}
+
+/// 复用调用方 `hits` 缓冲的非重叠行内匹配,首字符快速扫描跳过绝大多数不匹配列。
+pub fn find_row_matches_into(
+    hay: &[char],
+    spans: &[(usize, usize)],
+    needle: &[char],
+    hits: &mut Vec<(usize, usize)>,
+) {
+    hits.clear();
+    let nlen = needle.len();
+    if nlen == 0 || hay.len() < nlen || spans.len() != hay.len() {
+        return;
+    }
+    let first = needle[0];
+    let limit = hay.len() - nlen + 1;
+    let mut i = 0;
+    while i < limit {
+        let Some(rel) = hay[i..limit].iter().position(|&c| c == first) else {
+            break;
+        };
+        i += rel;
+        if hay[i + 1..i + nlen] == needle[1..] {
+            let (c0, _) = spans[i];
+            let (cl, wl) = spans[i + nlen - 1];
+            hits.push((c0, cl + wl - c0));
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// tab strip 的 UI 实例(T7,spec §3 同管线),**双行形制**(2026-10-12
@@ -706,12 +724,31 @@ pub fn strip_quads(
     sm: &StripMetrics,
     extras: StripExtras,
 ) -> Vec<CellInstance> {
-    let StripExtras {
+    let mut out = Vec::new();
+    strip_quads_into(
+        titles, router, hint, metrics, palette, sm, &extras, &mut out,
+    );
+    out
+}
+
+/// 复用调用方 `out` 缓冲构建顶栏/标签栏实例(避免动画与缓存重建逐帧分配 `Vec`)。
+#[allow(clippy::too_many_arguments)]
+pub fn strip_quads_into(
+    titles: &[(&str, bool)],
+    router: &mut dyn GlyphRouter,
+    hint: &mut dyn GlyphRouter,
+    metrics: &FontMetrics,
+    palette: &Palette,
+    sm: &StripMetrics,
+    extras: &StripExtras,
+    out: &mut Vec<CellInstance>,
+) {
+    let &StripExtras {
         drop_slot,
-        window_title,
-        tab_colors,
-        tab_shortcuts,
-        tab_badges,
+        ref window_title,
+        ref tab_colors,
+        ref tab_shortcuts,
+        ref tab_badges,
         exit_dot,
         caption_x,
         layout,
@@ -721,11 +758,11 @@ pub fn strip_quads(
         focus,
         capsule_dx,
         drag,
-        tab_dx,
+        ref tab_dx,
         new_tab,
         close_tab,
     } = extras;
-    let mut out = Vec::new();
+    out.clear();
     let total_w = titles.len() as f32 * sm.tab_min_w + sm.plus_w;
     let bg_of = |rgb: [u8; 3]| to_color(rgb);
     let bg3 = rgb3(palette.bg);
@@ -1021,15 +1058,20 @@ pub fn strip_quads(
             Some((i, s, x)) if i < n => (i, s.min(n - 1), x),
             _ => (usize::MAX, 0, 0.0),
         };
-        let order: Vec<usize> = if drag_idx < n {
-            let mut v: Vec<usize> = (0..n).filter(|i| *i != drag_idx).collect();
-            v.insert(drag_slot.min(v.len()), drag_idx);
-            v
-        } else {
-            (0..n).collect()
+        let tab_at_slot = |slot: usize| -> usize {
+            if drag_idx >= n {
+                return slot;
+            }
+            if slot == drag_slot {
+                drag_idx
+            } else {
+                let rank = if slot < drag_slot { slot } else { slot - 1 };
+                if rank < drag_idx { rank } else { rank + 1 }
+            }
         };
         let mut cursor = tabs_x0(sm) - shift;
-        for &i in order.iter() {
+        for slot in 0..n {
+            let i = tab_at_slot(slot);
             if let Some((closed_slot, gap_span)) = close_gap_span
                 && i == closed_slot
             {
@@ -1389,13 +1431,12 @@ pub fn strip_quads(
     }
     // Glyph images were rasterized at an integer baseline. Snap UI bitmap
     // placement in physical pixels without rounding the proportional pen.
-    for quad in &mut out {
+    for quad in out.iter_mut() {
         if quad.size_uv[2] > 0.0 {
             quad.pos_uv[0] = quad.pos_uv[0].round();
             quad.pos_uv[1] = quad.pos_uv[1].round();
         }
     }
-    out
 }
 
 /// 圆角硬边 quad(悬浮层用):底衬是任意终端内容、不可预知,premix AA
@@ -1584,6 +1625,61 @@ pub fn build_rows(
 struct RowScratch {
     run_chars: Vec<char>,
     decorations: Vec<CellInstance>,
+    col_fg: Vec<[f32; 4]>,
+    col_bg: Vec<[f32; 4]>,
+}
+
+/// 编程连字常见符号集合:仅当连续段内存在相邻符号、`0x`/`2x`、`www` 或非 CJK
+/// 非 ASCII 字符时才走 DirectWrite shaping;普通日志/词组/数字零 shaping 开销。
+#[inline]
+fn is_ligature_symbol(c: char) -> bool {
+    matches!(
+        c,
+        '!' | '#'
+            | '$'
+            | '%'
+            | '&'
+            | '*'
+            | '+'
+            | '-'
+            | '.'
+            | '/'
+            | ':'
+            | ';'
+            | '<'
+            | '='
+            | '>'
+            | '?'
+            | '@'
+            | '\\'
+            | '^'
+            | '_'
+            | '|'
+            | '~'
+            | '['
+            | ']'
+            | '('
+            | ')'
+            | '{'
+            | '}'
+    )
+}
+
+#[inline]
+fn is_complex_non_ascii(c: char) -> bool {
+    !c.is_ascii()
+        && !matches!(
+            c,
+            '\u{4E00}'..='\u{9FFF}' | '\u{3000}'..='\u{30FF}' | '\u{FF00}'..='\u{FFEF}'
+        )
+}
+
+#[inline]
+fn pair_may_ligate(prev: char, cur: char) -> bool {
+    (is_ligature_symbol(prev) && is_ligature_symbol(cur))
+        || (prev.is_ascii_digit() && matches!(cur, 'x' | 'X'))
+        || (prev == 'w' && cur == 'w')
+        || is_complex_non_ascii(cur)
 }
 
 /// 装饰属性位掩码:绝大多数纯文本格直接跳过装饰分支。
@@ -1843,8 +1939,14 @@ fn build_row_into(
     let has_ligatures = router.has_ligatures();
     row.bg.clear();
     row.glyphs.clear();
-    row.bg.reserve(cols);
+    row.bg.reserve(4);
     row.glyphs.reserve(cols);
+    if has_ligatures {
+        scratch.col_fg.clear();
+        scratch.col_bg.clear();
+        scratch.col_fg.reserve(cols);
+        scratch.col_bg.reserve(cols);
+    }
     let y = line as f32 * metrics.line_height;
     let cw = metrics.cell_width;
     let terminal_bg = rgb3(palette.bg);
@@ -1926,16 +2028,33 @@ fn build_row_into(
         } else {
             fg_rgba = bg_rgba;
         }
-        let mut background = blank_rgba(x, y, metrics, fg_rgba, bg_rgba);
+        let mut bg_inst_bg = bg_rgba;
         if bg == terminal_bg && !selected && !block_cursor && !flags.contains(Flags::INVERSE) {
-            background.bg[3] = BACKGROUND_IMAGE_FILL;
+            bg_inst_bg[3] = BACKGROUND_IMAGE_FILL;
         }
-        row.bg.push(background);
+        if has_ligatures {
+            scratch.col_fg.push(fg_rgba);
+            scratch.col_bg.push(bg_inst_bg);
+        }
+        // 同色相邻背景水平 RLE 合并:纯背景 quad 在 cells.wgsl 中仅读取 bg 与几何,
+        // 合并后右缘直接按 `(col + 1) * cw - x0` 计算,无浮点累加误差且整行背景压成 1~4 个实例。
+        if let Some(prev) = row.bg.last_mut()
+            && prev.bg == bg_inst_bg
+        {
+            prev.size_uv[0] = (col + 1) as f32 * cw - prev.pos_uv[0];
+        } else {
+            row.bg.push(CellInstance {
+                pos_uv: [x, y, 0.0, 0.0],
+                size_uv: [cw, metrics.line_height, 0.0, 0.0],
+                fg: fg_rgba,
+                bg: bg_inst_bg,
+            });
+        }
         if !has_ligatures && !hidden && cell.c != ' ' && !flags.contains(Flags::WIDE_CHAR_SPACER) {
             let style = GlyphStyle::from_flags(flags);
             let g = router.route(cell.c, style);
             row.glyphs
-                .push(glyph_instance_rgba(x, y, &g, fg_rgba, background.bg));
+                .push(glyph_instance_rgba(x, y, &g, fg_rgba, bg_inst_bg));
         }
     }
     if let Some((shape, x, y)) = bar {
@@ -1960,8 +2079,10 @@ fn build_row_into(
                 continue;
             }
             let style = GlyphStyle::from_flags(cell.flags);
-            let run_fg = row.bg[col].fg;
-            let run_bg = row.bg[col].bg;
+            let run_fg = scratch.col_fg[col];
+            let run_bg = scratch.col_bg[col];
+            let mut maybe_ligature = is_complex_non_ascii(cell.c);
+            let mut prev_c = cell.c;
             let mut end = col + 1;
             while end < cols {
                 let next = &grid_row[Column(end)];
@@ -1970,18 +2091,21 @@ fn build_row_into(
                     .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
                     || next.c == ' '
                     || GlyphStyle::from_flags(next.flags) != style
-                    || row.bg[end].fg != run_fg
-                    || row.bg[end].bg != run_bg
+                    || scratch.col_fg[end] != run_fg
+                    || scratch.col_bg[end] != run_bg
                 {
                     break;
                 }
+                if !maybe_ligature && pair_may_ligate(prev_c, next.c) {
+                    maybe_ligature = true;
+                }
+                prev_c = next.c;
                 end += 1;
             }
-            // 整段 shaping:cluster 步进——单字符 cluster 走逐字路由(缓存
-            // 路径零额外成本),连字 cluster 首格承载合成字形;返回 None 说明整段
-            // 无连字,直接线性逐字发射 col..end 避免 O(L²) 重复扫描。
+            // 连字触发门控:仅当段内含相邻符号/0x/www/复杂脚本时才送 DirectWrite shaping,
+            // 否则直接走 O(1) ASCII/字形缓存逐字发射(跳过 scratch 拷贝与 COM 调用)。
             let mut shaped = None;
-            if end - col >= 2 {
+            if maybe_ligature && end - col >= 2 {
                 scratch.run_chars.clear();
                 scratch
                     .run_chars
@@ -3694,10 +3818,10 @@ mod tests {
             0,
             Some(CursorShape::Block),
         );
-        // 4 bg quads + 2 glyph quads ('A' at col 0 under block cursor, 'B' at col 1)
-        assert_eq!(insts.len(), 6);
+        // RLE: 2 bg quads (col 0 block cursor + cols 1..4 default bg) + 2 glyph quads ('A', 'B')
+        assert_eq!(insts.len(), 4);
         let bg_a = insts[0];
-        let glyph_a = insts[4];
+        let glyph_a = insts[2];
         assert_eq!(glyph_a.fg, bg_a.fg, "块光标下字形前景色必须与背景段一致");
         assert_eq!(glyph_a.bg, bg_a.bg, "块光标下字形背景色必须与背景段一致");
         assert_eq!(glyph_a.fg, to_color([0x12, 0x34, 0x56]));
@@ -3729,7 +3853,8 @@ mod tests {
         assert_eq!((insts[0].fg, insts[0].bg), (faint, bg));
         assert_eq!((insts[1].fg, insts[1].bg), (bg, faint));
         assert_eq!(insts[2].fg[..3], insts[2].bg[..3]);
-        assert!(!insts[5..].iter().any(|q| q.pos_uv[0] == 16.0));
+        // cols 2..5 share default terminal bg and RLE-merge into insts[2]
+        assert!(!insts[3..].iter().any(|q| q.pos_uv[0] == 16.0));
         let strike = insts.last().unwrap();
         assert_eq!(strike.pos_uv, [24.0, 8.0, 0.0, 0.0]);
         assert_eq!(strike.size_uv, [8.0, 1.0, 0.0, 0.0]);
@@ -3974,7 +4099,8 @@ mod tests {
             }
         }
         let mut s = Surface::new(mica_core::surface::ScreenSize::new(120, 1));
-        s.feed(&[b'x'; 100]);
+        // 100 chars with ligature trigger pairs so the shaping path is invoked
+        s.feed(&b"->".repeat(50));
         let mut r = CountingRouter {
             run_calls: 0,
             char_calls: 0,
@@ -3993,7 +4119,97 @@ mod tests {
             "100-char run returning None must call route_run once, not 99 times"
         );
         assert_eq!(r.char_calls, 100);
-        assert_eq!(insts.len(), 120 + 100);
+        // RLE collapses all 120 uniform background cells into 1 quad
+        assert_eq!(insts.len(), 1 + 100);
+    }
+
+    #[test]
+    fn plain_alphanumeric_runs_skip_ligature_shaping() {
+        struct CountingRouter {
+            run_calls: usize,
+            char_calls: usize,
+        }
+        impl GlyphRouter for CountingRouter {
+            fn route_run(
+                &mut self,
+                _chars: &[char],
+                _style: GlyphStyle,
+            ) -> Option<Vec<crate::font::router::ClusterLayout>> {
+                self.run_calls += 1;
+                None
+            }
+            fn route(&mut self, _ch: char, _style: GlyphStyle) -> GlyphInfo {
+                self.char_calls += 1;
+                GlyphInfo {
+                    uv: [1.0, 1.0, 8.0, 12.0],
+                    size_px: [8.0, 12.0],
+                    offset_px: [0.0, 0.0],
+                    color: false,
+                }
+            }
+        }
+        let mut s = Surface::new(mica_core::surface::ScreenSize::new(120, 1));
+        s.feed(b"2026-12-06T01:23:45Z INFO request id=0042 latency=120us status=ok");
+        let mut r = CountingRouter {
+            run_calls: 0,
+            char_calls: 0,
+        };
+        let _ = build_instances(
+            &s,
+            &mut r,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            None,
+            0,
+            None,
+        );
+        assert_eq!(
+            r.run_calls, 0,
+            "plain log text with single isolated symbols must skip shaping completely"
+        );
+        assert!(r.char_calls > 50);
+    }
+
+    #[test]
+    fn rle_merges_uniform_background_and_splits_at_color_boundaries() {
+        let mut s = Surface::new(mica_core::surface::ScreenSize::new(20, 2));
+        s.feed(b"plain uniform line\r\n");
+        s.feed(b"AAA\x1b[41mBBBB\x1b[49mCCC");
+        let mut router = FakeRouter {
+            atlas_w: 256.0,
+            atlas_h: 256.0,
+            glyph_w: 8.0,
+            glyph_h: 12.0,
+            wide: |_| false,
+        };
+        let mut rows = Vec::new();
+        build_rows(
+            &s,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            None,
+            0,
+            None,
+            &Damage::Full,
+            &mut rows,
+        );
+        assert_eq!(rows[0].bg.len(), 1, "uniform row collapses to 1 bg quad");
+        assert_eq!(rows[0].bg[0].pos_uv[0], 0.0);
+        assert_eq!(rows[0].bg[0].size_uv[0], 20.0 * 8.0);
+        assert_eq!(rows[1].bg.len(), 3, "default + red + default = 3 bg runs");
+        assert_eq!(
+            (rows[1].bg[0].pos_uv[0], rows[1].bg[0].size_uv[0]),
+            (0.0, 24.0)
+        );
+        assert_eq!(
+            (rows[1].bg[1].pos_uv[0], rows[1].bg[1].size_uv[0]),
+            (24.0, 32.0)
+        );
+        assert_eq!(
+            (rows[1].bg[2].pos_uv[0], rows[1].bg[2].size_uv[0]),
+            (56.0, 104.0)
+        );
     }
 }
 
@@ -4046,6 +4262,7 @@ mod bench {
         let mut rows = Vec::new();
         let t0 = std::time::Instant::now();
         let mut total_cells = 0usize;
+        let cols = s.grid().columns();
         for round in 0..3 {
             let damage = if round == 0 {
                 Damage::Full
@@ -4063,10 +4280,7 @@ mod bench {
                 &damage,
                 &mut rows,
             );
-            total_cells += rows
-                .iter()
-                .map(|r| r.bg.len() + r.glyphs.len())
-                .sum::<usize>();
+            total_cells += rows.iter().map(|r| cols + r.glyphs.len()).sum::<usize>();
         }
         let elapsed = t0.elapsed();
         // 单帧(全量)基准
@@ -4086,5 +4300,113 @@ mod bench {
         let frame_us = t1.elapsed().as_secs_f64() * 1e6;
         let cells_per_sec = total_cells as f64 / elapsed.as_secs_f64();
         println!("BENCH cells_per_sec={cells_per_sec:.0} frame_us={frame_us:.0}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "Round 2 ligature-enabled log screen benchmark"]
+    fn bench_ligature_log_screen() {
+        let mut s = Surface::new(ScreenSize::new(120, 40));
+        for i in 0..40 {
+            let line = if i % 8 == 0 {
+                format!(
+                    "\x1b[36mfn handle_{i:02}(x: usize) -> Result<bool> {{ x != 0 && x >= 10 => Ok(true) }}\x1b[0m\r\n"
+                )
+            } else {
+                format!(
+                    "\x1b[32m2026-12-06T01:23:{i:02}Z INFO mica_core::surface processed batch {i:04} bytes 4096 latency 120us status ok\x1b[0m\r\n"
+                )
+            };
+            s.feed(line.as_bytes());
+        }
+        let mut router = crate::font::dwrite::DwriteRouter::new(
+            12.0,
+            &["JetBrains Mono", "Cascadia Code", "Consolas"],
+        )
+        .expect("dwrite router");
+        router.enable_ligatures_for_test();
+        let metrics = router.metrics();
+        let palette = Palette::DEFAULT;
+        let mut rows = Vec::new();
+        let mut packed = Vec::new();
+        // Warmup glyph cache
+        for _ in 0..5 {
+            build_rows(
+                &s,
+                &mut router,
+                &metrics,
+                &palette,
+                None,
+                0,
+                None,
+                &Damage::Full,
+                &mut rows,
+            );
+            repack_into(&rows, &mut packed);
+        }
+        // Simulate scrolling live logs (4 new unique lines per frame + full redraw)
+        let iters = 100usize;
+        let t0 = std::time::Instant::now();
+        for iter in 0..iters {
+            let line = format!(
+                "\x1b[32mINFO request id={iter:05} worker=04 latency=120us status=ok payload=4096\x1b[0m\r\n"
+            );
+            s.feed(line.as_bytes());
+            build_rows(
+                &s,
+                &mut router,
+                &metrics,
+                &palette,
+                None,
+                0,
+                None,
+                &Damage::Full,
+                &mut rows,
+            );
+            repack_into(&rows, &mut packed);
+            std::hint::black_box(&packed);
+        }
+        let us_per_frame = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "BENCH_LIGATURE_LOG frame_us={us_per_frame:.1} insts={} ligatures={}",
+            packed.len(),
+            router.has_ligatures()
+        );
+    }
+
+    #[test]
+    #[ignore = "Round 2 10k-row scrollback search benchmark"]
+    fn bench_search_10k_rows() {
+        let mut s = Surface::new(ScreenSize::new(120, 40));
+        for i in 0..10_000 {
+            let line = if i % 500 == 0 {
+                format!("2026-12-06 ERROR failed to connect upstream shard={i:05} retry=3\r\n")
+            } else {
+                format!("2026-12-06 INFO  request ok path=/api/v1/items/{i:05} ms=12\r\n")
+            };
+            s.feed(line.as_bytes());
+        }
+        let needle = fold_search("error");
+        let (hist, rows, grid) = s.grid_dims();
+        let iters = 20usize;
+        let t0 = std::time::Instant::now();
+        let mut hits = 0usize;
+        let mut hay = Vec::with_capacity(grid.columns());
+        let mut spans = Vec::with_capacity(grid.columns());
+        let mut row_hits = Vec::new();
+        for _ in 0..iters {
+            hits = 0;
+            for l in -(hist as i32)..rows as i32 {
+                row_fold_into(grid, l, &mut hay, &mut spans);
+                find_row_matches_into(&hay, &spans, &needle, &mut row_hits);
+                hits += row_hits.len();
+            }
+            std::hint::black_box(hits);
+        }
+        let ms_per_scan = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        eprintln!(
+            "BENCH_SEARCH_10K scan_ms={ms_per_scan:.2} rows={} hits={hits}",
+            hist + rows
+        );
     }
 }

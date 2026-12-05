@@ -190,11 +190,7 @@ impl SidecarParser {
             // 事件会并入下一候选的段而错位(切点矩阵实证)。先定位本块
             // 内的终止符(可能就是首字节),在它处收口第一段
             let pend = pending_terminator(input);
-            self.deep_run(input, 0, 0, pend, &mut events);
-            // 开口状态 = 旧 pending 未闭合 或 本块新开了 OSC(needle 之后
-            // 无终止符)。旧实现用 any(ESC|BEL) 启发式——旧终止符与新
-            // 开口混谈,随机块实测丢 D 事件
-            let still_open = pend.is_none() || self.has_open_osc(input);
+            let still_open = self.deep_run(input, 0, 0, true, pend, &mut events);
             if still_open {
                 self.open_seq = true;
                 self.carry.clear(); // 序列字节已被 parser 消费,不得重喂
@@ -214,17 +210,7 @@ impl SidecarParser {
         let mut deep_from = None;
         while let Some(rel) = find_esc(&input[i..]) {
             let pos = i + rel;
-            let tail = &input[pos..];
-            let matched = match tail.len() {
-                1 => true, // 块尾裸 ESC:任意候选前缀的截断
-                2 => matches!(tail[1], b'[' | b']'),
-                _ => match (tail[1], tail[2]) {
-                    (b'[', b'?') => tail.starts_with(CSI_START) || CSI_START.starts_with(tail),
-                    (b']', b'1') => tail.starts_with(OSC_START) || OSC_START.starts_with(tail),
-                    (b']', b'7') => tail.starts_with(OSC7_START) || OSC7_START.starts_with(tail),
-                    _ => false,
-                },
-            };
+            let (matched, _) = classify_candidate(&input[pos..]);
             if matched {
                 deep_from = Some(pos);
                 break;
@@ -239,18 +225,18 @@ impl SidecarParser {
             return events;
         };
 
-        // 深跑:从候选 ESC 到块尾(窗口内后续序列一并解析),按候选
-        // 序列终点定位事件偏移(T07)。carry 拼回时窗口可能从 carry 区
+        // 深跑:仅将窗口内候选序列区间喂给 vte(跳过候选间的普通 SGR/文本体),
+        // 按候选序列终点定位事件偏移(T07)。carry 拼回时窗口可能从 carry 区
         // 起始——已喂边界换算到窗口坐标(floor 不超过窗口起点则 0)
         let window = &input[esc..];
         let fed_floor = carry_len.saturating_sub(esc);
-        self.deep_run(window, esc, fed_floor, None, &mut events);
+        let still_open = self.deep_run(window, esc, fed_floor, false, None, &mut events);
         self.update_carry(window);
         // 任一候选 OSC 开了没关(needle 之后无 BEL/ST):下块整块深跑。
         // carry 必须清——序列字节已被 parser 消费,重喂会在半开 OSC 里
         // 触发二次 dispatch(重喂 CSI 前缀无害:ESC 重同步 + 字节同一,
         // 重解析幂等;OSC 无此性质)
-        if self.has_open_osc(window) {
+        if still_open {
             self.open_seq = true;
             self.carry.clear();
         }
@@ -260,91 +246,85 @@ impl SidecarParser {
         events
     }
 
-    /// 窗口内是否存在"开了没关"的候选 OSC(133 或 7)。
-    fn has_open_osc(&self, window: &[u8]) -> bool {
-        let check = |needle: &[u8]| {
-            let mut p = 0;
-            while let Some(rel) = window[p..].windows(needle.len()).position(|w| w == needle) {
-                let hit = p + rel;
-                if !window[hit + needle.len()..]
-                    .iter()
-                    .any(|&b| b == 0x1b || b == 0x07)
-                {
-                    return true;
-                }
-                p = hit + needle.len();
-            }
-            false
-        };
-        check(OSC_START) || check(OSC7_START)
-    }
-
     /// 深跑一段窗口,事件偏移 = 各候选**序列终点**(`base` 为窗口在
-    /// input 内的起点)。实现:按候选序列起点切窗逐段喂 vte——段内
-    /// 触发的事件归属该段包含的那个候选序列(其终点即事件偏移)。
+    /// input 内的起点)。返回值表示窗口尾是否仍有未闭合的候选 OSC(133/7)。
     ///
-    /// `fed_floor`:窗口内该位置之前的字节**上一块已 advance 过**
-    /// (carry 拼回的遗留前缀)——绝不能重喂:OSC 半态下重喂的 ESC 是
-    /// 终止符,会把正在收集的序列毁掉(F06 深层形态,旧实现同样存在,
-    /// 分块矩阵测试首次暴露);CSI 半态重喂因 ESC 重同步而无害,但统一
-    /// 跳过使两类语义一致。
+    /// 仅向 vte 喂入候选序列自身(或未决 OSC 延续段),候选之间的大段普通
+    /// SGR/文本用 SWAR `find_esc` 直接跳过(每段候选均以 ESC 重同步状态机,
+    /// 或承接 `fed_floor` 已喂前缀)。
     fn deep_run(
         &mut self,
         window: &[u8],
         base: usize,
         fed_floor: usize,
+        open_pending: bool,
         pend: Option<usize>,
         events: &mut SidecarEvents,
-    ) {
-        let starts = candidate_starts(window);
-        let pend_end = pend;
-        // floor 只限制**喂入起点**,不筛除候选:起点落在已喂区(carry
-        // 拼回的半序列)的候选,其序列终点在 floor 之后,段 = [floor..end]
-        // ——若按起点筛除,该序列的事件会误归属到下一段(偏移错乱)
+    ) -> bool {
         let mut cursor = fed_floor;
+        let mut record = SidecarRecord { events: Vec::new() };
         // 待决 OSC 先收口(它不是候选起点,不吃 seq_end 的 skip(1) 语义)
-        if let Some(end) = pend_end
-            && end > cursor
-        {
-            let seg = &window[cursor..end];
-            let mut record = SidecarRecord { events: Vec::new() };
-            self.parser.advance(&mut record, seg);
-            for event in record.events {
-                events.events.push(LocatedEvent {
-                    offset: base + end,
-                    event,
-                });
-            }
-            cursor = end;
-        }
-        for &s in starts.iter() {
-            let end = seq_end(window, s);
-            if end <= cursor {
-                continue; // 序列完全在已喂区内(理论上不出现,防御)
-            }
-            let seg = &window[cursor..end];
-            let mut record = SidecarRecord { events: Vec::new() };
-            self.parser.advance(&mut record, seg);
-            for event in record.events {
-                events.events.push(LocatedEvent {
-                    offset: base + end,
-                    event,
-                });
-            }
-            cursor = end;
-        }
-        // 余段(无新候选起点):不应产生候选事件;防御性收尾(偏移=块尾)
-        if cursor < window.len() {
-            let end = window.len();
-            let mut record = SidecarRecord { events: Vec::new() };
-            self.parser.advance(&mut record, &window[cursor..]);
-            for event in record.events {
-                events.events.push(LocatedEvent {
-                    offset: base + end,
-                    event,
-                });
+        if open_pending {
+            let Some(end) = pend else {
+                // 整块都不含 BEL/ESC:待决 OSC 延续整块,必须整块喂入
+                if cursor < window.len() {
+                    self.parser.advance(&mut record, &window[cursor..]);
+                    for event in record.events.drain(..) {
+                        events.events.push(LocatedEvent {
+                            offset: base + window.len(),
+                            event,
+                        });
+                    }
+                }
+                return true;
+            };
+            if end > cursor {
+                self.parser.advance(&mut record, &window[cursor..end]);
+                for event in record.events.drain(..) {
+                    events.events.push(LocatedEvent {
+                        offset: base + end,
+                        event,
+                    });
+                }
+                cursor = end;
             }
         }
+
+        let mut still_open = false;
+        // 扫描起点从 0(含 carry 区)或待决 OSC 收口处开始:carry 拼回的半序列
+        // 起点落在 fed_floor 之前,但终点在其后,仍须匹配并以 [fed_floor..end] 喂入。
+        let mut scan = if open_pending { cursor } else { 0 };
+        while let Some(rel) = find_esc(&window[scan..]) {
+            let s = scan + rel;
+            let tail = &window[s..];
+            let (matched, truncated) = classify_candidate(tail);
+            if !matched {
+                scan = s + 1;
+                continue;
+            }
+            let (end, unclosed_osc) = seq_end_info(window, s);
+            if unclosed_osc {
+                still_open = true;
+            }
+            if end > cursor {
+                let seg_start = s.max(cursor);
+                if end > seg_start {
+                    self.parser.advance(&mut record, &window[seg_start..end]);
+                    for event in record.events.drain(..) {
+                        events.events.push(LocatedEvent {
+                            offset: base + end,
+                            event,
+                        });
+                    }
+                }
+                cursor = end;
+            }
+            if truncated {
+                break; // 块尾截断形:后面不会再有完整起点
+            }
+            scan = end.max(s + 1);
+        }
+        still_open
     }
 
     /// 块尾若是任一 needle 的严格前缀,截下存 carry。
@@ -404,52 +384,69 @@ fn pending_terminator(input: &[u8]) -> Option<usize> {
     })
 }
 
-/// 窗口内全部候选序列的起点(升序):任一 needle 的完整匹配处,或
-/// "块尾截断形"的 ESC 处(序列终点=块尾,由 seq_end 自然处理)。
-fn candidate_starts(window: &[u8]) -> Vec<usize> {
-    let mut out = Vec::new();
-    let mut i = 0;
-    while let Some(rel) = window[i..].iter().position(|&b| b == 0x1b) {
-        let at = i + rel;
-        let tail = &window[at..];
-        if tail.starts_with(CSI_START)
-            || tail.starts_with(OSC_START)
-            || tail.starts_with(OSC7_START)
-            || CSI_START.starts_with(tail)
-            || OSC_START.starts_with(tail)
-            || OSC7_START.starts_with(tail)
-        {
-            out.push(at);
-            if CSI_START.starts_with(tail)
-                || OSC_START.starts_with(tail)
-                || OSC7_START.starts_with(tail)
-            {
-                break; // 块尾截断形:后面不会再有完整起点
-            }
+/// 判定以 `ESC(0x1b)` 开头的切片是否为候选前缀或其块尾截断形。
+/// 返回 `(matched, is_truncated_tail)`。
+#[inline]
+fn classify_candidate(tail: &[u8]) -> (bool, bool) {
+    match tail.len() {
+        0 => (false, false),
+        1 => (true, true), // 块尾裸 ESC:任意候选前缀的截断
+        2 => {
+            let ok = matches!(tail[1], b'[' | b']');
+            (ok, ok)
         }
-        i = at + 1;
+        _ => match (tail[1], tail[2]) {
+            (b'[', b'?') => {
+                if tail.starts_with(CSI_START) {
+                    (true, false)
+                } else if CSI_START.starts_with(tail) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            (b']', b'1') => {
+                if tail.starts_with(OSC_START) {
+                    (true, false)
+                } else if OSC_START.starts_with(tail) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            (b']', b'7') => {
+                if tail.starts_with(OSC7_START) {
+                    (true, false)
+                } else if OSC7_START.starts_with(tail) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            _ => (false, false),
+        },
     }
-    out
 }
 
-/// 序列终点(排他下标):CSI 2026 固定 8B(h/l 紧随 needle);OSC 找
-/// BEL(0x07,+1)或 ST 前导 ESC(+2);未闭合 = 窗口尾(open_seq 路径
-/// 由调用方续命)。
-fn seq_end(window: &[u8], start: usize) -> usize {
-    if window[start..].starts_with(CSI_START) {
-        return (start + CSI_START.len() + 1).min(window.len());
-    }
+/// 序列终点(排他下标)与"是否未闭合的完整候选 OSC":
+/// CSI 2026 固定 8B(h/l 紧随 needle);OSC 找 BEL(0x07,+1) 或 ST 前导 ESC(+2);
+/// 未闭合返回 `(window.len(), is_full_osc)`(截断前缀交给 `carry`,不置 `open_seq`)。
+fn seq_end_info(window: &[u8], start: usize) -> (usize, bool) {
     let tail = &window[start..];
+    if tail.starts_with(CSI_START) {
+        return ((start + CSI_START.len() + 1).min(window.len()), false);
+    }
+    let is_full_osc = tail.starts_with(OSC_START) || tail.starts_with(OSC7_START);
     for (k, &b) in tail.iter().enumerate().skip(1) {
         if b == 0x07 {
-            return (start + k + 1).min(window.len());
+            return ((start + k + 1).min(window.len()), false);
         }
         if b == 0x1b {
             // ESC \(ST)——含转义符本体;ESC 恰为块尾时钳到块尾
-            return (start + k + 2).min(window.len());
+            return ((start + k + 2).min(window.len()), false);
         }
     }
-    window.len()
+    (window.len(), is_full_osc)
 }
 
 #[cfg(test)]
@@ -698,5 +695,39 @@ mod tests {
             &input[..e.events[1].offset],
             b"ab\x1b[?2026hmiddle\x1b[?2026l"
         );
+    }
+
+    #[test]
+    #[ignore = "Round 2 DECSET-2026 TUI sidecar throughput benchmark"]
+    fn bench_sidecar_decset2026_tui() {
+        // Build a realistic 4 KiB DECSET-2026 wrapped TUI frame (SGR + status + text)
+        let mut frame = Vec::with_capacity(4200);
+        frame.extend_from_slice(b"\x1b[?2026h");
+        for row in 0..40 {
+            frame.extend_from_slice(
+                format!("\x1b[{};1H\x1b[38;2;180;200;220m[INFO] 2026-12-06 01:23:{row:02} worker::pool handled request id={row:04} latency=1.2ms\x1b[0m", row + 1).as_bytes(),
+            );
+        }
+        frame.extend_from_slice(b"\x1b[?2026l");
+        let mut parser = SidecarParser::new();
+        // Warmup
+        for _ in 0..100 {
+            std::hint::black_box(parser.scan(&frame));
+        }
+        let iters = 20_000usize;
+        let t0 = std::time::Instant::now();
+        let mut total_events = 0usize;
+        for _ in 0..iters {
+            let ev = parser.scan(&frame);
+            total_events += ev.events.len();
+            std::hint::black_box(ev);
+        }
+        let elapsed = t0.elapsed();
+        let mb_per_sec = (frame.len() * iters) as f64 / (1024.0 * 1024.0) / elapsed.as_secs_f64();
+        eprintln!(
+            "BENCH_SIDECAR_2026 mb_per_sec={mb_per_sec:.1} total_ms={:.2} events={total_events}",
+            elapsed.as_secs_f64() * 1e3
+        );
+        assert_eq!(total_events, iters * 2);
     }
 }
