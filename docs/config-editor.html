@@ -1,0 +1,1726 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mica 可视化配置器 — Visual Config Studio</title>
+<style>
+  :root {
+    --ui-bg: #0f1116;
+    --ui-panel: #161920;
+    --ui-card: #1c2028;
+    --ui-border: #2a2f3a;
+    --ui-ink: #e6eaf2;
+    --ui-dim: #8c96a8;
+    --ui-accent: #7aa2f7;
+    --ui-ok: #3fb950;
+    --ui-warn: #f0883e;
+    --ui-err: #e5534b;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    background: var(--ui-bg);
+    color: var(--ui-ink);
+    font-family: "Segoe UI", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-size: 12.5px;
+    height: 100vh;
+    overflow: hidden;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 410px;
+    grid-template-rows: 50px minmax(0, 1fr);
+  }
+
+  /* ===== Top Header ===== */
+  .topbar {
+    grid-column: 1 / -1;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 0 16px;
+    background: var(--ui-panel);
+    border-bottom: 1px solid var(--ui-border);
+    overflow-x: auto;
+    white-space: nowrap;
+  }
+  .brand { font-weight: 700; font-size: 13.5px; letter-spacing: 0.2px; }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    font-size: 11px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--ui-card);
+    border: 1px solid var(--ui-border);
+    color: var(--ui-dim);
+  }
+  .status-pill.live { border-color: rgba(63,185,80,.45); color: #8ce99a; background: rgba(63,185,80,.1); }
+  .status-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ui-dim); }
+  .status-pill.live .status-dot { background: var(--ui-ok); }
+  .spacer { flex: 1; }
+
+  .btn {
+    background: var(--ui-card);
+    color: var(--ui-ink);
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    padding: 5px 10px;
+    font-size: 12px;
+    font-family: inherit;
+    cursor: pointer;
+    transition: background .12s, border-color .12s;
+  }
+  .btn:hover { background: #262b36; border-color: #3d4556; }
+  .btn.active { background: #25334d; border-color: var(--ui-accent); color: #fff; }
+  .btn.primary { background: #2f5fb8; border-color: #4d80e0; color: #fff; font-weight: 600; }
+  .btn.primary:hover { background: #3b6ecd; }
+  .btn.danger { border-color: rgba(229,83,75,.45); color: #ff9c96; }
+  .btn.danger:hover { background: rgba(229,83,75,.16); }
+
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--ui-card);
+  }
+  .seg button {
+    background: transparent;
+    border: 0;
+    color: var(--ui-dim);
+    padding: 4px 9px;
+    font-size: 11.5px;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .seg button + button { border-left: 1px solid var(--ui-border); }
+  .seg button.on { background: #2a3447; color: #fff; font-weight: 600; }
+
+  /* ===== Left Stage ===== */
+  .stage-wrap {
+    display: flex;
+    flex-direction: column;
+    overflow: auto;
+    padding: 16px 22px 24px;
+    gap: 12px;
+    background:
+      radial-gradient(circle at 18% 0%, rgba(122,162,247,.07), transparent 48%),
+      var(--ui-bg);
+  }
+
+  .action-bar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 7px;
+    background: var(--ui-panel);
+    border: 1px solid var(--ui-border);
+    border-radius: 10px;
+    padding: 9px 12px;
+  }
+  .action-sep { width: 1px; height: 18px; background: var(--ui-border); margin: 0 2px; }
+  .action-label { font-size: 11.5px; color: var(--ui-dim); }
+
+  /* Simulated Windows Desktop Surface (to preview background-opacity!) */
+  .desktop-backdrop {
+    position: relative;
+    width: 100%;
+    flex: 1;
+    min-height: 410px;
+    border-radius: 14px;
+    border: 1px solid var(--ui-border);
+    background:
+      radial-gradient(circle at 15% 22%, rgba(74, 158, 255, 0.28), transparent 42%),
+      radial-gradient(circle at 82% 76%, rgba(178, 148, 187, 0.25), transparent 44%),
+      linear-gradient(135deg, #1b2230 0%, #141821 55%, #1d1929 100%);
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    padding: 26px 20px;
+    overflow: auto;
+    gap: 14px;
+  }
+
+  .viewport-shell { position: relative; transform-origin: top center; }
+
+  /* ===== 1:1 Mica Window DOM ===== */
+  .mica-window {
+    position: relative;
+    overflow: hidden;
+    border-radius: 8px;
+    box-shadow: 0 24px 64px rgba(0, 0, 0, 0.6), 0 0 0 1px rgba(255, 255, 255, 0.1);
+    user-select: none;
+    transition: border-radius .12s;
+  }
+  .mica-window.maximized { border-radius: 0; }
+
+  .mica-strip { position: relative; width: 100%; overflow: hidden; z-index: 3; }
+
+  .title-row { position: absolute; left: 0; top: 0; width: 100%; overflow: hidden; }
+  .folder-icon, .folder-tab, .folder-body, .title-highlight-pill { position: absolute; pointer-events: none; }
+  .window-title-text {
+    position: absolute;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    line-height: 1;
+  }
+  .caption-group { position: absolute; top: 0; display: flex; }
+  .caption-btn {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: 0;
+    background: transparent;
+    padding: 0;
+    cursor: default;
+  }
+
+  .tab-row { position: absolute; left: 0; width: 100%; overflow: hidden; }
+  .tab-rail { position: absolute; pointer-events: none; }
+  .tab-viewport { position: absolute; top: 0; bottom: 0; overflow: hidden; }
+  .tab-item { position: absolute; cursor: default; }
+  .tab-border { position: absolute; inset: 0; pointer-events: none; }
+  .tab-face { position: absolute; pointer-events: none; }
+  .tab-close-zone {
+    position: absolute; top: 0; bottom: 0; left: 0;
+    display: flex; align-items: center; justify-content: center;
+    cursor: pointer; z-index: 3;
+  }
+  .tab-center-group {
+    position: absolute; top: 0; bottom: 0;
+    display: flex; align-items: center;
+    pointer-events: none; overflow: hidden; white-space: nowrap;
+  }
+  .tab-label { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; line-height: 1; }
+  .tab-shortcut {
+    position: absolute; top: 0; bottom: 0;
+    display: flex; align-items: center;
+    pointer-events: none; white-space: nowrap; line-height: 1;
+  }
+  .plus-hit {
+    position: absolute; top: 0;
+    display: flex; align-items: center; justify-content: center;
+    border: 0; background: transparent; padding: 0; cursor: pointer; z-index: 4;
+  }
+  .plus-hover-bg { position: absolute; pointer-events: none; }
+
+  .terminal-wrap {
+    position: relative;
+    width: 100%;
+    overflow: hidden;
+  }
+  .wallpaper-layer {
+    position: absolute;
+    inset: 0;
+    background-size: cover;
+    background-position: center;
+    pointer-events: none;
+    z-index: 0;
+  }
+  .terminal-area {
+    position: relative;
+    z-index: 1;
+    width: 100%;
+    height: 100%;
+    line-height: 1.55;
+    overflow: hidden;
+  }
+  .term-line { white-space: pre; }
+  .term-cursor { display: inline-block; vertical-align: -2px; }
+  .term-cursor.blink { animation: cur-blink 1s step-end infinite; }
+  @keyframes cur-blink { 50% { opacity: 0; } }
+
+  .debug-layer { position: absolute; inset: 0; pointer-events: none; z-index: 20; }
+  .dbg-box { position: absolute; border: 1px dashed rgba(122,162,247,.75); background: rgba(122,162,247,.08); }
+  .dbg-tag {
+    position: absolute; font-family: "Cascadia Mono", Consolas, monospace; font-size: 9.5px;
+    padding: 1px 4px; border-radius: 3px; background: rgba(15,17,22,.9); color: #9ec5ff; white-space: nowrap;
+  }
+
+  .width-resizer {
+    position: absolute; top: 0; right: -10px; width: 10px; height: 100%;
+    cursor: ew-resize; display: flex; align-items: center; justify-content: center;
+  }
+  .width-resizer::after {
+    content: ""; width: 3px; height: 48px; border-radius: 2px; background: rgba(255,255,255,.22);
+  }
+  .width-resizer:hover::after { background: var(--ui-accent); }
+
+  .readout-bar {
+    width: 100%;
+    background: var(--ui-panel);
+    border: 1px solid var(--ui-border);
+    border-radius: 10px;
+    padding: 9px 14px;
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 8px 14px;
+    font-size: 11.5px;
+  }
+  .readout-item .k { color: var(--ui-dim); display: block; font-size: 10.5px; }
+  .readout-item .v { font-family: "Cascadia Mono", Consolas, monospace; }
+  .swatch {
+    display: inline-block; width: 10px; height: 10px; border-radius: 2px;
+    border: 1px solid rgba(255,255,255,.22); vertical-align: -1px; margin-right: 4px;
+  }
+
+  /* ===== Right Inspector Sidebar ===== */
+  .inspector {
+    background: var(--ui-panel);
+    border-left: 1px solid var(--ui-border);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .tabs-nav {
+    display: grid;
+    grid-template-columns: repeat(4, 1fr);
+    border-bottom: 1px solid var(--ui-border);
+    background: #13161c;
+  }
+  .tabs-nav button {
+    background: transparent;
+    border: 0;
+    border-bottom: 2px solid transparent;
+    color: var(--ui-dim);
+    padding: 9px 4px;
+    font-size: 11.5px;
+    font-family: inherit;
+    cursor: pointer;
+  }
+  .tabs-nav button.on {
+    color: #fff;
+    font-weight: 600;
+    border-bottom-color: var(--ui-accent);
+    background: rgba(122,162,247,.06);
+  }
+
+  .inspector-scroll { flex: 1; overflow-y: auto; padding: 10px 12px 18px; }
+  .tab-pane { display: none; }
+  .tab-pane.on { display: block; }
+
+  .card {
+    border: 1px solid var(--ui-border);
+    border-radius: 8px;
+    background: var(--ui-card);
+    margin-bottom: 10px;
+    overflow: hidden;
+  }
+  .card-hd {
+    padding: 8px 10px;
+    font-weight: 600;
+    font-size: 12px;
+    background: rgba(255,255,255,.02);
+    border-bottom: 1px solid var(--ui-border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+  }
+  .card-bd { padding: 9px 10px; display: flex; flex-direction: column; gap: 9px; }
+
+  .field { display: grid; grid-template-columns: 1fr auto; gap: 4px 8px; align-items: center; }
+  .field label { color: var(--ui-dim); font-size: 11.5px; }
+  .field .val { font-family: "Cascadia Mono", Consolas, monospace; font-size: 11px; }
+  .field .val.changed { color: #8ab4f8; font-weight: 600; }
+  .field input[type="range"] { grid-column: 1 / -1; width: 100%; height: 14px; accent-color: var(--ui-accent); }
+
+  .field-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .field-row label { color: var(--ui-dim); font-size: 11.5px; flex-shrink: 0; }
+  .field-stack { display: flex; flex-direction: column; gap: 4px; }
+  .field-stack label { color: var(--ui-dim); font-size: 11.5px; }
+
+  input[type="text"], input[type="number"], select, textarea {
+    background: var(--ui-panel);
+    color: var(--ui-ink);
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-family: "Cascadia Mono", Consolas, monospace;
+    font-size: 11.5px;
+    width: 100%;
+  }
+  input[type="color"] {
+    width: 34px; height: 24px; padding: 1px;
+    background: var(--ui-panel); border: 1px solid var(--ui-border); border-radius: 5px; cursor: pointer;
+  }
+  .color-combo { display: inline-flex; align-items: center; gap: 6px; }
+  .color-combo .mini-btn {
+    font-size: 10.5px; padding: 2px 6px; border-radius: 4px;
+    background: var(--ui-panel); color: var(--ui-dim); border: 1px solid var(--ui-border); cursor: pointer;
+  }
+  .color-combo .mini-btn.on { color: #8ab4f8; border-color: var(--ui-accent); }
+
+  .check-row {
+    display: flex; align-items: center; gap: 7px; color: var(--ui-dim); font-size: 11.5px; cursor: pointer;
+  }
+
+  /* Theme Browser */
+  .theme-search-row { display: flex; gap: 6px; }
+  .theme-list {
+    max-height: 210px;
+    overflow-y: auto;
+    border: 1px solid var(--ui-border);
+    border-radius: 6px;
+    background: var(--ui-panel);
+  }
+  .theme-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 5px 8px;
+    cursor: pointer;
+    border-bottom: 1px solid rgba(255,255,255,.04);
+    font-size: 11.5px;
+  }
+  .theme-item:hover { background: rgba(122,162,247,.1); }
+  .theme-item.on { background: rgba(122,162,247,.2); color: #fff; font-weight: 600; }
+  .theme-swatches { display: inline-flex; gap: 2px; flex-shrink: 0; }
+  .theme-swatches i { width: 10px; height: 10px; border-radius: 2px; border: 1px solid rgba(255,255,255,.15); }
+
+  /* Raw Config Editor */
+  #rawEditor {
+    width: 100%;
+    min-height: 360px;
+    resize: vertical;
+    line-height: 1.5;
+    font-size: 11.5px;
+  }
+
+  /* Footer */
+  .inspector-footer {
+    border-top: 1px solid var(--ui-border);
+    padding: 10px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    background: var(--ui-panel);
+  }
+  .toast {
+    font-size: 11.5px;
+    padding: 6px 9px;
+    border-radius: 6px;
+    display: none;
+    white-space: pre-wrap;
+    line-height: 1.4;
+  }
+  .toast.ok { display: block; background: rgba(63,185,80,.14); border: 1px solid rgba(63,185,80,.4); color: #8ce99a; }
+  .toast.err { display: block; background: rgba(229,83,75,.14); border: 1px solid rgba(229,83,75,.45); color: #ffb3ae; }
+  .footer-btns { display: flex; gap: 6px; flex-wrap: wrap; }
+  .footer-btns .btn { flex: 1; text-align: center; min-width: 82px; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <span class="brand">Mica Config Studio</span>
+  <span class="status-pill" id="modePill"><span class="status-dot"></span><span id="modeText">静态模式</span></span>
+  <div class="spacer"></div>
+  <span class="action-label">DPI:</span>
+  <div class="seg" id="dpiSeg">
+    <button data-dpi="1" class="on">100%</button>
+    <button data-dpi="1.25">125%</button>
+    <button data-dpi="1.5">150%</button>
+    <button data-dpi="2">200%</button>
+  </div>
+  <button class="btn" id="btnBlueprint">几何标注</button>
+  <button class="btn" id="btnImportFile">导入 config</button>
+  <input type="file" id="importFileInput" hidden>
+  <button class="btn danger" id="btnShutdown" style="display:none">关闭服务</button>
+</header>
+
+<main class="stage-wrap">
+  <div class="action-bar">
+    <span class="action-label">预览场景:</span>
+    <button class="btn" id="act1to2">重播 1 → 2</button>
+    <button class="btn" id="act3to4">重播 3 → 4</button>
+    <button class="btn" id="actSingle">单会话</button>
+    <div class="action-sep"></div>
+    <button class="btn" id="btnMaximized">最大化</button>
+    <button class="btn active" id="btnFocused">窗口聚焦</button>
+    <button class="btn" id="btnSplitPreview">分屏预览</button>
+    <div class="action-sep"></div>
+    <span class="action-label">倍速:</span>
+    <div class="seg" id="speedSeg">
+      <button data-speed="1" class="on">1×</button>
+      <button data-speed="0.25">0.25×</button>
+    </div>
+  </div>
+
+  <div class="desktop-backdrop" id="desktopBackdrop">
+    <div class="viewport-shell" id="viewportShell">
+      <div class="mica-window" id="micaWindow">
+        <div class="mica-strip" id="micaStrip">
+          <div class="title-row" id="titleRow"></div>
+          <div class="tab-row" id="tabRow"></div>
+        </div>
+        <div class="terminal-wrap" id="termWrap">
+          <div class="wallpaper-layer" id="wallpaperLayer"></div>
+          <div class="terminal-area" id="termArea"></div>
+        </div>
+        <div class="debug-layer" id="debugLayer"></div>
+      </div>
+      <div class="width-resizer" id="widthResizer" title="拖动调整预览宽度"></div>
+    </div>
+  </div>
+
+  <div class="readout-bar" id="readoutBar"></div>
+</main>
+
+<aside class="inspector">
+  <nav class="tabs-nav" id="tabsNav">
+    <button data-pane="paneTheme" class="on">主题与背景</button>
+    <button data-pane="paneStrip">标题/标签栏</button>
+    <button data-pane="paneTerm">终端与行为</button>
+    <button data-pane="paneRaw">生成配置</button>
+  </nav>
+
+  <div class="inspector-scroll">
+    <div class="tab-pane on" id="paneTheme"></div>
+    <div class="tab-pane" id="paneStrip"></div>
+    <div class="tab-pane" id="paneTerm"></div>
+    <div class="tab-pane" id="paneRaw">
+      <div class="card">
+        <div class="card-hd">
+          <span>%APPDATA%\mica\config 预览</span>
+          <button class="btn" id="btnApplyRaw" style="padding:2px 7px;font-size:11px">从文本同步到界面</button>
+        </div>
+        <div class="card-bd">
+          <textarea id="rawEditor" spellcheck="false"></textarea>
+          <span style="color:var(--ui-dim);font-size:11px">仅导出偏离默认值的覆盖项，自动保留原文件中的注释、`keybind` 与 `palette` 规则。</span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="inspector-footer">
+    <div class="toast" id="toast"></div>
+    <div class="footer-btns">
+      <button class="btn primary" id="btnSaveLive" style="display:none">保存到 Mica（热重载）</button>
+      <button class="btn primary" id="btnCopyCfg">复制配置</button>
+      <button class="btn" id="btnDownloadCfg">下载 config</button>
+      <button class="btn" id="btnResetAll">重置默认</button>
+    </div>
+  </div>
+</aside>
+
+<script>
+// ============================================================================
+// 1. AUTHORITATIVE DEFAULTS (1:1 with crates/mica-core/config/defaults)
+// ============================================================================
+const STATIC_THEMES = [
+  { name: "Dracula", bg: "#282a36", fg: "#f8f8f2", p1: "#ff5555", p2: "#50fa7b", p3: "#f1fa8c", p4: "#bd93f9", p8: "#6272a4", is_light: false },
+  { name: "TokyoNight", bg: "#1a1b26", fg: "#c0caf5", p1: "#f7768e", p2: "#9ece6a", p3: "#e0af68", p4: "#7aa2f7", p8: "#414868", is_light: false },
+  { name: "TokyoNight Storm", bg: "#24283b", fg: "#c0caf5", p1: "#f7768e", p2: "#9ece6a", p3: "#e0af68", p4: "#7aa2f7", p8: "#414868", is_light: false },
+  { name: "Catppuccin Mocha", bg: "#1e1e2e", fg: "#cdd6f4", p1: "#f38ba8", p2: "#a6e3a1", p3: "#f9e2af", p4: "#89b4fa", p8: "#585b70", is_light: false },
+  { name: "Catppuccin Latte", bg: "#eff1f5", fg: "#4c4f69", p1: "#d20f39", p2: "#40a02b", p3: "#df8e1d", p4: "#1e66f5", p8: "#6c6f85", is_light: true },
+  { name: "Kanagawa Wave", bg: "#1f1f28", fg: "#dcd7ba", p1: "#c34043", p2: "#76946a", p3: "#c0a36e", p4: "#7e9cd8", p8: "#727169", is_light: false },
+  { name: "One Half Dark", bg: "#282c34", fg: "#dcdfe4", p1: "#e06c75", p2: "#98c379", p3: "#e5c07b", p4: "#61afef", p8: "#5a6374", is_light: false },
+  { name: "Nord", bg: "#2e3440", fg: "#d8dee9", p1: "#bf616a", p2: "#a3be8c", p3: "#ebcb8b", p4: "#81a1c1", p8: "#4c566a", is_light: false },
+  { name: "Gruvbox Dark", bg: "#282828", fg: "#ebdbb2", p1: "#cc241d", p2: "#98971a", p3: "#d79921", p4: "#458588", p8: "#928374", is_light: false },
+  { name: "Rose Pine", bg: "#191724", fg: "#e0def4", p1: "#eb6f92", p2: "#31748f", p3: "#f6c177", p4: "#9ccfd8", p8: "#6e6a86", is_light: false },
+  { name: "GitHub Dark", bg: "#0d1117", fg: "#c9d1d9", p1: "#ff7b72", p2: "#3fb950", p3: "#d29922", p4: "#58a6ff", p8: "#6e7681", is_light: false },
+  { name: "GitHub Light Default", bg: "#ffffff", fg: "#24292f", p1: "#cf222e", p2: "#116329", p3: "#4d2d00", p4: "#0969da", p8: "#57606a", is_light: true },
+  { name: "Solarized Dark Higher Contrast", bg: "#001e27", fg: "#9cc2c3", p1: "#d11c24", p2: "#738a05", p3: "#a57706", p4: "#2176c7", p8: "#006488", is_light: false },
+  { name: "3024 Day", bg: "#f7f7f7", fg: "#4a4543", p1: "#db2d20", p2: "#01a252", p3: "#fded02", p4: "#01a0e4", p8: "#5c5855", is_light: true },
+];
+
+const DEFAULTS = {
+  // Theme & Colors
+  "theme": "",
+  "background": "",              // "" means inherit default/theme (#282c34 when no theme)
+  "foreground": "",              // "" means inherit default/theme (#ffffff when no theme)
+  "cursor-color": "auto",
+  "cursor-text": "auto",
+  "selection-foreground": "auto",
+  "selection-background": "auto",
+  "minimum-contrast": 0,
+  "faint-opacity": 0.5,
+  "background-image": "",
+  "background-opacity": 1,
+  "unfocused-split-opacity": 0.94,
+
+  // Terminal & Window
+  "command": "",
+  "font-family": "",             // "" = built-in chain (JetBrains Mono -> Sarasa Mono SC -> ...)
+  "font-size": 12,
+  "window-width": 100,
+  "window-height": 30,
+  "window-size-pixels": "",
+  "window-padding-x": 8,
+  "window-padding-y": 6,
+  "title": "",
+  "cursor-blink": false,
+  "mouse-hide-while-typing": true,
+  "mouse-right-click": "none",
+  "copy-on-select": true,
+  "quick-terminal-key": "win+oem_3",
+  "quick-terminal-height": 40,
+
+  // Titlebar & Tab Strip (ALL public keys!)
+  "window-title-font-family": "Segoe UI",
+  "strip-font-size": 9.5,
+  "strip-font-weight": 400,
+  "strip-title-highlight": false,
+  "strip-title-highlight-color": "auto",
+  "strip-title-highlight-opacity": 0.06,
+  "strip-title-highlight-radius": 4,
+  "strip-title-height": 32,
+  "strip-title-maximized-extra-height": 6,
+  "strip-folder-icon-x": 13,
+  "strip-title-left": 37,
+  "strip-tab-height": 34,
+  "strip-rail-top": 3,
+  "strip-rail-vertical-trim": 6,
+  "strip-pill-inset": 2,
+  "strip-tabs-left": 6,
+  "strip-tab-gap": 2,
+  "strip-tab-padding": 10,
+  "strip-tab-min-width": 128,
+  "strip-tab-corner-radius": 12,
+  "strip-plus-width": 36,
+  "strip-plus-button-size": 28,
+  "strip-plus-button-radius": 5,
+  "strip-plus-icon-size": 12,
+  "strip-shortcut-font-scale": 0.875,
+  "strip-caption-width-ratio": 1.125,
+  "strip-caption-icon-padding": 0.34,
+  "strip-tab-close-width-ratio": 0.75,
+  "strip-tab-close-icon-padding": 0.33,
+  "strip-wide-tabs": true,
+  "strip-hide-single-tab": true,
+  "strip-bar-color": "auto",
+  "strip-active-tab-color": "auto",
+  "strip-text-color": "auto",
+  "strip-dim-color": "auto",
+  "strip-bar-wash": 0.15,
+  "strip-bar-wash-unfocused": 0,
+  "strip-active-tab-mix": 0.22,
+  "strip-rail-mix": 0.07,
+  "strip-hover-tab-mix": 0.05,
+  "strip-tab-border-mix": 0.21,
+  "strip-shortcut-hint-mix": 0.33,
+  "strip-button-hover-mix": 0.08,
+  "strip-animation-duration": 120,
+  "strip-new-tab-animation-duration": 200,
+  "strip-focus-animation-duration": 150,
+};
+
+const BASE_PALETTE = {
+  bg: "#282c34", fg: "#ffffff",
+  p1: "#cc6666", p2: "#b5bd68", p3: "#f0c674", p4: "#81a2be", p8: "#666666",
+};
+
+const MANAGED_KEYS = new Set(Object.keys(DEFAULTS));
+const ALIAS_MAP = {
+  "strip-font-family": "window-title-font-family",
+  "gtk-wide-tabs": "strip-wide-tabs",
+};
+
+// ============================================================================
+// 2. RUNTIME STATE
+// ============================================================================
+let cfg = { ...DEFAULTS };
+let preservedLines = [];      // comments, keybinds, palette, unknown keys from original config
+let themes = [...STATIC_THEMES];
+let themeFilter = "";
+let themeModeFilter = "all";  // all | dark | light
+let localBgDataUrl = null;    // static mode FileReader preview
+let liveToken = null;
+let livePath = "";
+let isLive = false;
+
+const preview = {
+  windowW: 860,
+  dpi: 1.0,
+  zoomed: false,
+  focused: true,
+  split: false,
+  blueprint: false,
+  speed: 1.0,
+  tabs: [
+    { title: "PowerShell 7", cwd: "C:\\Project\\mica" },
+    { title: "构建日志", cwd: "C:\\Project\\mica\\target" },
+    { title: "~/code/mica", cwd: "~/code/mica" },
+  ],
+  active: 2,
+  hover: { tab: null, plus: false, caption: null },
+  focusPhase: 1.0,
+  focusTarget: 1.0,
+  newTab: null,
+  capsuleStartDx: 0,
+  capsuleStartTime: -1,
+};
+
+// ============================================================================
+// 3. COLOR & GEOMETRY MATH (1:1 Rust port)
+// ============================================================================
+function hexToRgb(hex) {
+  if (!hex || !/^#[0-9a-fA-F]{6}$/.test(hex)) return [40, 44, 52];
+  const n = parseInt(hex.slice(1), 16);
+  return [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+}
+function rgbToHex([r, g, b]) {
+  return "#" + [r, g, b].map(v => Math.max(0, Math.min(255, Math.round(v))).toString(16).padStart(2, "0")).join("");
+}
+function mix(a, b, t) {
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * t),
+    Math.round(a[1] + (b[1] - a[1]) * t),
+    Math.round(a[2] + (b[2] - a[2]) * t),
+  ];
+}
+function relativeLuminance([r, g, b]) {
+  const c = (v) => { const s = v / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+  return 0.2126 * c(r) + 0.7152 * c(g) + 0.0722 * c(b);
+}
+function easeCss(t) {
+  const X1 = 0.25, Y1 = 0.1, X2 = 0.25, Y2 = 1.0;
+  const bz = (a, b, u) => 3*(1-u)*(1-u)*u*a + 3*(1-u)*u*u*b + u*u*u;
+  t = Math.max(0, Math.min(1, t));
+  if (t <= 0) return 0; if (t >= 1) return 1;
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 24; i++) { const m = (lo + hi) * 0.5; if (bz(X1, X2, m) < t) lo = m; else hi = m; }
+  return bz(Y1, Y2, (lo + hi) * 0.5);
+}
+
+function activePalette() {
+  let themeName = (cfg["theme"] || "").trim();
+  if (themeName.includes(",")) {
+    const parts = themeName.split(",").map(s => s.trim());
+    const darkPart = parts.find(p => p.toLowerCase().startsWith("dark:"));
+    themeName = darkPart ? darkPart.slice(5).trim() : parts[0].replace(/^(dark|light):/i, "").trim();
+  }
+  const found = themeName
+    ? themes.find(t => t.name.toLowerCase() === themeName.toLowerCase()
+        || t.name.toLowerCase().replace(/[ _]/g, "-") === themeName.toLowerCase().replace(/[ _]/g, "-"))
+    : null;
+  const base = found || BASE_PALETTE;
+  return {
+    bg: /^#[0-9a-fA-F]{6}$/.test(cfg["background"]) ? cfg["background"] : base.bg,
+    fg: /^#[0-9a-fA-F]{6}$/.test(cfg["foreground"]) ? cfg["foreground"] : base.fg,
+    p1: base.p1, p2: base.p2, p3: base.p3, p4: base.p4, p8: base.p8,
+  };
+}
+
+function computeMetrics() {
+  const k = Math.max(1, preview.dpi);
+  const extra = preview.zoomed ? cfg["strip-title-maximized-extra-height"] * k : 0;
+  const title_h = cfg["strip-title-height"] * k + extra;
+  const tab_h = cfg["strip-tab-height"] * k;
+  return {
+    k,
+    title_h,
+    tab_h,
+    h: title_h + tab_h,
+    folder_x: cfg["strip-folder-icon-x"] * k,
+    title_left: cfg["strip-title-left"] * k,
+    rail_top: cfg["strip-rail-top"] * k,
+    rail_v_trim: cfg["strip-rail-vertical-trim"] * k,
+    pill_inset: cfg["strip-pill-inset"] * k,
+    tabs_left: cfg["strip-tabs-left"] * k,
+    tab_gap: cfg["strip-tab-gap"] * k,
+    tab_pad: cfg["strip-tab-padding"] * k,
+    tab_min_w: cfg["strip-tab-min-width"] * k,
+    tab_top_r: cfg["strip-tab-corner-radius"] * k,
+    plus_w: cfg["strip-plus-width"] * k,
+    plus_btn_size: cfg["strip-plus-button-size"] * k,
+    plus_btn_r: cfg["strip-plus-button-radius"] * k,
+    plus_icon_size: cfg["strip-plus-icon-size"] * k,
+    tab_close_w: Math.max(1, (cfg["strip-tab-height"] - 10) * k) * cfg["strip-tab-close-width-ratio"],
+    tab_close_pad: cfg["strip-tab-close-icon-padding"],
+    caption_w: cfg["strip-title-height"] * k * cfg["strip-caption-width-ratio"],
+    caption_pad: cfg["strip-caption-icon-padding"],
+    wide: cfg["strip-wide-tabs"],
+    hide_single: cfg["strip-hide-single-tab"],
+    strip_w: preview.windowW * k,
+  };
+}
+
+function tabsX0(sm) { return sm.tabs_left; }
+function plusX(totalW, sm) { return totalW - sm.plus_w - 6 * sm.k; }
+function tabsRight(totalW, sm) { return plusX(totalW, sm) - 2 * sm.k; }
+function tabWNow(n, availW, sm) {
+  if (!sm.wide) return sm.tab_min_w;
+  if (n === 0) return sm.tab_min_w;
+  const body = Math.max(0, tabsRight(availW, sm) - tabsX0(sm) - sm.tab_gap * n);
+  return Math.max(body / n, sm.tab_min_w);
+}
+function animTabGeometry(n, availW, sm, entering, p) {
+  const fw = tabWNow(n, availW, sm);
+  const pw = tabWNow(Math.max(0, n - 1), availW, sm);
+  p = Math.max(0, Math.min(1, p));
+  if (entering >= n) return [fw, fw, sm.tab_gap];
+  return [fw * p, pw + (fw - pw) * p, sm.tab_gap * p];
+}
+
+const measureCtx = document.createElement("canvas").getContext("2d");
+function measureTextPx(text, pt, weight, k, fam) {
+  const px = pt * (96 / 72) * k;
+  measureCtx.font = `${weight} ${px}px "${fam || "Segoe UI"}", "Segoe UI", "Microsoft YaHei UI", sans-serif`;
+  return measureCtx.measureText(text).width;
+}
+
+function iconSvg(name, size, color) {
+  const s = Math.max(6, size);
+  const sw = Math.max(1, s * 0.095);
+  switch (name) {
+    case "min": return `<svg width="${s}" height="${s}" viewBox="0 0 12 12" fill="none"><line x1="1" y1="6" x2="11" y2="6" stroke="${color}" stroke-width="${sw*1.1}"/></svg>`;
+    case "max": return `<svg width="${s}" height="${s}" viewBox="0 0 12 12" fill="none"><rect x="1.5" y="1.5" width="9" height="9" stroke="${color}" stroke-width="${sw*1.1}"/></svg>`;
+    case "restore": return `<svg width="${s}" height="${s}" viewBox="0 0 12 12" fill="none"><path d="M3.5 3.5V1.5H10.5V8.5H8.5" stroke="${color}" stroke-width="${sw*1.05}"/><rect x="1.5" y="3.5" width="7" height="7" stroke="${color}" stroke-width="${sw*1.05}"/></svg>`;
+    case "close": return `<svg width="${s}" height="${s}" viewBox="0 0 12 12" fill="none"><path d="M1.8 1.8L10.2 10.2M10.2 1.8L1.8 10.2" stroke="${color}" stroke-width="${sw*1.15}" stroke-linecap="square"/></svg>`;
+    case "plus": return `<svg width="${s}" height="${s}" viewBox="0 0 12 12" fill="none"><path d="M6 1.2V10.8M1.2 6H10.8" stroke="${color}" stroke-width="${sw*1.05}"/></svg>`;
+    default: return "";
+  }
+}
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+}
+
+// ============================================================================
+// 4. CONFIG PARSER & SERIALIZER (Preserves comments / keybind / palette)
+// ============================================================================
+function parseConfigSource(src) {
+  cfg = { ...DEFAULTS };
+  preservedLines = [];
+  const fonts = [];
+  const lines = String(src || "").replace(/^\uFEFF/, "").split(/\r?\n/);
+  for (const raw of lines) {
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed.startsWith("#")) {
+      preservedLines.push(raw);
+      continue;
+    }
+    const eq = raw.indexOf("=");
+    if (eq < 0) {
+      preservedLines.push(raw);
+      continue;
+    }
+    const rawKey = raw.slice(0, eq).trim();
+    const key = ALIAS_MAP[rawKey] || rawKey;
+    const val = raw.slice(eq + 1).trim();
+    if (key === "font-family") {
+      if (val) fonts.push(val);
+      continue;
+    }
+    if (!MANAGED_KEYS.has(key)) {
+      preservedLines.push(raw);
+      continue;
+    }
+    const def = DEFAULTS[key];
+    if (typeof def === "boolean") {
+      cfg[key] = ["true", "1", "yes"].includes(val.toLowerCase());
+    } else if (typeof def === "number") {
+      const n = Number(val);
+      if (Number.isFinite(n)) cfg[key] = n;
+    } else {
+      cfg[key] = val;
+    }
+  }
+  if (fonts.length) cfg["font-family"] = fonts.join(", ");
+}
+
+function serializeConfig() {
+  const out = [];
+  const cleanPreserved = [...preservedLines];
+  while (cleanPreserved.length && cleanPreserved[cleanPreserved.length - 1].trim() === "") {
+    cleanPreserved.pop();
+  }
+  if (cleanPreserved.length) {
+    out.push(...cleanPreserved, "");
+  }
+  // Emit only overridden keys (theme first so explicit color overrides stay below theme!)
+  const orderedKeys = Object.keys(DEFAULTS);
+  const overrideLines = [];
+  for (const key of orderedKeys) {
+    const val = cfg[key];
+    const def = DEFAULTS[key];
+    if (key === "font-family") {
+      const fams = String(val || "").split(/[\n,]+/).map(s => s.trim()).filter(Boolean);
+      for (const f of fams) overrideLines.push(`font-family = ${f}`);
+      continue;
+    }
+    if (val === def) continue;
+    if (typeof def === "string" && String(val).trim() === def) continue;
+    overrideLines.push(`${key} = ${val}`);
+  }
+  if (overrideLines.length) {
+    out.push(...overrideLines);
+  }
+  return out.join("\n") + (out.length ? "\n" : "");
+}
+
+// ============================================================================
+// 5. ANIMATION & RENDERER
+// ============================================================================
+let rafId = null;
+function getNewTabProgress(now) {
+  if (!preview.newTab) return null;
+  const dur = Math.max(1, cfg["strip-new-tab-animation-duration"]) / preview.speed;
+  const t = (now - preview.newTab.start) / dur;
+  if (t >= 1) { preview.newTab = null; return null; }
+  return { index: preview.newTab.index, p: easeCss(t) };
+}
+function getCapsuleDx(now) {
+  if (preview.capsuleStartTime < 0) return 0;
+  const dur = Math.max(1, cfg["strip-animation-duration"]) / preview.speed;
+  const k = Math.max(0, Math.min(1, (now - preview.capsuleStartTime) / dur));
+  const dx = preview.capsuleStartDx * (1 - (1 - Math.pow(1 - k, 3)));
+  if (k >= 1 || Math.abs(dx) <= 0.5) { preview.capsuleStartTime = -1; return 0; }
+  return dx;
+}
+function ensureAnimLoop() {
+  if (rafId !== null) return;
+  const tick = (now) => {
+    rafId = null;
+    let busy = false;
+    if (Math.abs(preview.focusPhase - preview.focusTarget) > 0.004 && cfg["strip-focus-animation-duration"] > 0) {
+      const step = 16 / (cfg["strip-focus-animation-duration"] / preview.speed);
+      preview.focusPhase = preview.focusPhase < preview.focusTarget
+        ? Math.min(preview.focusTarget, preview.focusPhase + step)
+        : Math.max(preview.focusTarget, preview.focusPhase - step);
+      busy = true;
+    } else preview.focusPhase = preview.focusTarget;
+    if (preview.newTab && getNewTabProgress(now) !== null) busy = true;
+    if (preview.capsuleStartTime >= 0 && Math.abs(getCapsuleDx(now)) > 0.5) busy = true;
+    render(now);
+    if (busy) rafId = requestAnimationFrame(tick);
+  };
+  rafId = requestAnimationFrame(tick);
+}
+
+function insertTab(title) {
+  const old = preview.active;
+  const idx = Math.min(old + 1, preview.tabs.length);
+  preview.tabs.splice(idx, 0, { title: title || `tab-${preview.tabs.length + 1}`, cwd: "~/code/mica" });
+  preview.active = idx;
+  if (cfg["strip-new-tab-animation-duration"] > 0) {
+    preview.capsuleStartTime = -1;
+    preview.newTab = { index: idx, start: performance.now() };
+  }
+  ensureAnimLoop();
+  render(performance.now());
+}
+
+function switchTab(idx) {
+  if (idx < 0 || idx >= preview.tabs.length || idx === preview.active) return;
+  const old = preview.active;
+  preview.active = idx;
+  if (cfg["strip-animation-duration"] > 0) {
+    const sm = computeMetrics();
+    const w = tabWNow(preview.tabs.length, sm.strip_w, sm);
+    preview.capsuleStartDx = (old - idx) * (w + sm.tab_gap);
+    preview.capsuleStartTime = performance.now();
+  }
+  ensureAnimLoop();
+  render(performance.now());
+}
+
+const dom = {
+  shell: document.getElementById("viewportShell"),
+  win: document.getElementById("micaWindow"),
+  strip: document.getElementById("micaStrip"),
+  titleRow: document.getElementById("titleRow"),
+  tabRow: document.getElementById("tabRow"),
+  termWrap: document.getElementById("termWrap"),
+  wallpaper: document.getElementById("wallpaperLayer"),
+  termArea: document.getElementById("termArea"),
+  debugLayer: document.getElementById("debugLayer"),
+  readout: document.getElementById("readoutBar"),
+  rawEditor: document.getElementById("rawEditor"),
+};
+
+function optColor(val, fallbackRgb) {
+  return /^#[0-9a-fA-F]{6}$/.test(val) ? hexToRgb(val) : fallbackRgb;
+}
+
+function render(now = performance.now()) {
+  const sm = computeMetrics();
+  const k = sm.k;
+  const pal = activePalette();
+  const n = preview.tabs.length;
+  const focus = preview.focusPhase;
+
+  const bg3 = hexToRgb(pal.bg);
+  const fg3 = hexToRgb(pal.fg);
+  const wash = cfg["strip-bar-wash"] + (cfg["strip-bar-wash-unfocused"] - cfg["strip-bar-wash"]) * (1 - focus);
+  const bar = optColor(cfg["strip-bar-color"], mix(bg3, [0, 0, 0], wash));
+  const white = optColor(cfg["strip-text-color"], fg3);
+  const activeFace = optColor(cfg["strip-active-tab-color"], mix(bar, fg3, cfg["strip-active-tab-mix"]));
+  const dimMix = relativeLuminance(bg3) > 0.5 ? 0.10 : 0.35;
+  const ink2 = optColor(cfg["strip-dim-color"], mix(white, bar, dimMix));
+  const inactiveFace = mix(bar, white, cfg["strip-rail-mix"]);
+  const hoverFace = mix(inactiveFace, white, cfg["strip-hover-tab-mix"]);
+  const btnHoverFace = mix(bar, white, cfg["strip-button-hover-mix"]);
+  const folderColor = hexToRgb(pal.p4);
+  const redColor = hexToRgb(pal.p1);
+
+  const anim = getNewTabProgress(now);
+  const single = sm.hide_single && n <= 1;
+  const finalH = single ? sm.title_h : sm.h;
+  const visualH = (anim && n === 2 && sm.hide_single) ? sm.title_h + (finalH - sm.title_h) * anim.p : finalH;
+
+  const physW = sm.strip_w;
+  const termH = 240 * k;
+  const winH = visualH + termH;
+
+  dom.win.classList.toggle("maximized", preview.zoomed);
+  dom.win.style.width = `${physW}px`;
+  dom.win.style.height = `${winH}px`;
+  dom.win.style.background = rgbToHex(bg3);
+  dom.win.style.opacity = String(cfg["background-opacity"]);
+  dom.shell.style.width = `${physW / k}px`;
+  dom.shell.style.height = `${winH / k}px`;
+  dom.win.style.transform = `scale(${1 / k})`;
+  dom.win.style.transformOrigin = "top left";
+
+  dom.strip.style.height = `${visualH}px`;
+  dom.strip.style.background = rgbToHex(bar);
+
+  // Row 1: Titlebar
+  const uiFam = cfg["window-title-font-family"] || "Segoe UI";
+  const uiFontPx = cfg["strip-font-size"] * (96 / 72) * k;
+  const captionX = physW - 3 * sm.caption_w;
+  const right = Math.max(sm.title_left, captionX - 8 * k);
+  const padX = cfg["strip-title-highlight"] ? 8 * k : 0;
+  const titleAvail = Math.max(0, right - sm.title_left - 2 * padX);
+  const activeTab = preview.tabs[preview.active] || preview.tabs[0];
+  const winTitle = (cfg["title"] || "").length ? cfg["title"] : (activeTab.cwd || activeTab.title);
+  const titleInk = mix(ink2, white, 0.3 * focus);
+  const titleHighlightAccent = optColor(cfg["strip-title-highlight-color"], white);
+  const titleFace = mix(bar, titleHighlightAccent, cfg["strip-title-highlight-opacity"] * (0.4 + 0.6 * focus));
+  const titleW = Math.min(titleAvail, measureTextPx(winTitle, cfg["strip-font-size"], cfg["strip-font-weight"], k, uiFam));
+  const folderTop = (sm.title_h - 11 * k) * 0.5;
+  const capEdge = sm.title_h * (1 - 2 * sm.caption_pad);
+
+  let titleHtml = `
+    <div class="folder-icon" style="left:${sm.folder_x}px;top:${folderTop}px;width:${12*k}px;height:${11*k}px;">
+      <div class="folder-tab" style="left:0;top:0;width:${5*k}px;height:${3*k}px;background:${rgbToHex(folderColor)};border-radius:${1*k}px ${1*k}px 0 0;"></div>
+      <div class="folder-body" style="left:0;top:${2*k}px;width:${12*k}px;height:${9*k}px;background:${rgbToHex(folderColor)};border-radius:${1.5*k}px;"></div>
+    </div>`;
+  if (cfg["strip-title-highlight"] && titleW > 0) {
+    const hlH = Math.min(uiFontPx * 1.25 + 6 * k, Math.max(0, sm.title_h - 6 * k));
+    const hlR = Math.min(cfg["strip-title-highlight-radius"] * k, hlH * 0.5);
+    titleHtml += `<div class="title-highlight-pill" style="left:${sm.title_left}px;top:${(sm.title_h - hlH)*0.5}px;width:${titleW + 2*padX}px;height:${hlH}px;background:${rgbToHex(titleFace)};border-radius:${hlR}px;"></div>`;
+  }
+  titleHtml += `
+    <div class="window-title-text" style="left:${sm.title_left + padX}px;top:50%;transform:translateY(-50%);max-width:${titleAvail}px;font-family:'${escapeHtml(uiFam)}','Segoe UI',sans-serif;font-size:${uiFontPx}px;font-weight:${cfg["strip-font-weight"]};color:${rgbToHex(titleInk)};">${escapeHtml(winTitle)}</div>
+    <div class="caption-group" style="left:${captionX}px;height:${sm.title_h}px;">
+      ${[["min","min"],["max",preview.zoomed?"restore":"max"],["close","close"]].map(([id, ic]) => {
+        const h = preview.hover.caption === id;
+        const fc = h ? (id === "close" ? redColor : btnHoverFace) : bar;
+        const ik = h ? white : ink2;
+        return `<button class="caption-btn" data-cap="${id}" style="width:${sm.caption_w}px;height:${sm.title_h}px;background:${h ? rgbToHex(fc) : "transparent"};">${iconSvg(ic, Math.min(capEdge, sm.caption_w), rgbToHex(ik))}</button>`;
+      }).join("")}
+    </div>`;
+  dom.titleRow.style.height = `${sm.title_h}px`;
+  dom.titleRow.innerHTML = titleHtml;
+
+  // Row 2: Tab Strip
+  const dbg = [];
+  if (preview.blueprint) dbg.push({ x: 0, y: 0, w: physW, h: sm.title_h, label: `title_h=${(sm.title_h/k).toFixed(0)}dp` });
+
+  if (single) {
+    dom.tabRow.style.display = "none";
+  } else {
+    dom.tabRow.style.display = "block";
+    const tabY = sm.title_h;
+    const tabD = sm.h - sm.title_h;
+    const railY = sm.rail_top;
+    const railH = Math.max(1, tabD - sm.rail_v_trim);
+    const pillY = railY + sm.pill_inset;
+    const pillH = Math.max(1, railH - 2 * sm.pill_inset);
+    const x0Base = tabsX0(sm);
+    const pX = plusX(physW, sm);
+    const rightTab = tabsRight(physW, sm);
+    const wFinal = tabWNow(n, physW, sm);
+    const [wEnter, wRest, enterGap] = anim ? animTabGeometry(n, physW, sm, anim.index, anim.p) : [wFinal, wFinal, sm.tab_gap];
+    const capsuleDx = getCapsuleDx(now);
+    const hintPt = cfg["strip-font-size"] * cfg["strip-shortcut-font-scale"];
+    const hintPx = hintPt * (96 / 72) * k;
+    const closeEdge = pillH * (1 - 2 * sm.tab_close_pad);
+
+    dom.tabRow.style.top = `${tabY}px`;
+    dom.tabRow.style.height = `${tabD}px`;
+
+    let tabsHtml = "";
+    let cursor = x0Base;
+    for (let i = 0; i < n; i++) {
+      const tab = preview.tabs[i];
+      const active = i === preview.active;
+      const isEnter = anim && i === anim.index;
+      const w = isEnter ? wEnter : wRest;
+      const gap = isEnter ? enterGap : sm.tab_gap;
+      const slotX = cursor;
+      cursor += w + gap;
+      if (w <= 0.1) continue;
+
+      const x0 = active ? slotX + capsuleDx : slotX;
+      const hovered = preview.hover.tab === i;
+      const backdrop = active ? activeFace : (hovered ? hoverFace : inactiveFace);
+      const ink = (active || hovered) ? white : ink2;
+      const border = mix(backdrop, white, cfg["strip-tab-border-mix"]);
+      const radius = Math.min(sm.tab_top_r, pillH * 0.5);
+      const inset = Math.min(k, pillH * 0.25);
+
+      const labelLeft = x0 + sm.tab_close_w;
+      const labelRight = Math.min(x0 + w, rightTab) - sm.tab_pad;
+      const scStr = i < 9 ? `⌃⇧${i + 1}` : "";
+      const scInkW = scStr ? measureTextPx(scStr, hintPt, cfg["strip-font-weight"], k, uiFam) : 0;
+      const scW = scInkW + 8 * k;
+      const showSc = scInkW > 0 && (labelRight - labelLeft) > (scW + 50 * k);
+      const textRight = labelRight - (showSc ? scW + 10 * k : 0);
+      const fullAvail = Math.max(0, labelRight - labelLeft);
+      const avail = Math.max(0, textRight - labelLeft);
+      const lWeight = active ? 700 : cfg["strip-font-weight"];
+      const lW = Math.min(measureTextPx(tab.title, cfg["strip-font-size"], lWeight, k, uiFam), avail);
+      const contentX = Math.min(labelLeft + Math.max(0, fullAvail - lW) * 0.5, Math.max(labelLeft, textRight - lW));
+      const hintInk = mix(backdrop, ink, cfg["strip-shortcut-hint-mix"]);
+
+      tabsHtml += `
+        <div class="tab-item" data-tab="${i}" style="left:${x0 - x0Base}px;top:${pillY}px;width:${w}px;height:${pillH}px;z-index:${active?2:1};">
+          ${(active || hovered) ? `
+            <div class="tab-border" style="background:${rgbToHex(border)};border-radius:${radius}px;"></div>
+            <div class="tab-face" style="left:${inset}px;top:${inset}px;width:${Math.max(0,w-2*inset)}px;height:${Math.max(0,pillH-2*inset)}px;background:${rgbToHex(backdrop)};border-radius:${Math.max(0,radius-inset)}px;"></div>
+          ` : ""}
+          <div class="tab-close-zone" data-close="${i}" style="width:${sm.tab_close_w}px;">${hovered ? iconSvg("close", Math.min(closeEdge, sm.tab_close_w), rgbToHex(ink)) : ""}</div>
+          <div class="tab-center-group" style="left:${contentX - x0}px;max-width:${avail}px;">
+            <span class="tab-label" style="font-family:'${escapeHtml(uiFam)}','Segoe UI',sans-serif;font-size:${uiFontPx}px;font-weight:${lWeight};color:${rgbToHex(ink)};">${escapeHtml(tab.title)}</span>
+          </div>
+          ${showSc ? `<div class="tab-shortcut" style="right:${(x0 + w) - labelRight}px;font-family:'${escapeHtml(uiFam)}','Segoe UI Symbol',sans-serif;font-size:${hintPx}px;color:${rgbToHex(hintInk)};">${scStr}</div>` : ""}
+        </div>`;
+    }
+
+    const btnSize = Math.min(sm.plus_btn_size, sm.plus_w, tabD);
+    const plusIcon = Math.min(sm.plus_icon_size, btnSize);
+    dom.tabRow.innerHTML = `
+      <div class="tab-rail" style="left:${x0Base - 2*k}px;top:${railY}px;width:${Math.max(0, rightTab - x0Base + 4*k)}px;height:${railH}px;background:${rgbToHex(inactiveFace)};border-radius:${railH*0.5}px;"></div>
+      <div class="tab-viewport" style="left:${x0Base}px;width:${Math.max(0, rightTab - x0Base)}px;">${tabsHtml}</div>
+      <button class="plus-hit" id="plusBtn" style="left:${pX}px;width:${sm.plus_w}px;height:${tabD}px;">
+        ${preview.hover.plus ? `<span class="plus-hover-bg" style="width:${btnSize}px;height:${btnSize}px;background:${rgbToHex(btnHoverFace)};border-radius:${sm.plus_btn_r}px;"></span>` : ""}
+        ${iconSvg("plus", plusIcon, rgbToHex(white))}
+      </button>`;
+
+    if (preview.blueprint) {
+      dbg.push({ x: x0Base - 2*k, y: tabY + railY, w: rightTab - x0Base + 4*k, h: railH, label: `rail y=${(railY/k).toFixed(0)} h=${(railH/k).toFixed(0)}` });
+      dbg.push({ x: pX, y: tabY, w: sm.plus_w, h: tabD, label: `plus=${(sm.plus_w/k).toFixed(0)}` });
+    }
+  }
+
+  // Wallpaper & Terminal Area
+  dom.termWrap.style.height = `${termH}px`;
+  const bgImgPath = (cfg["background-image"] || "").trim();
+  let wpUrl = "";
+  if (bgImgPath) {
+    if (isLive) wpUrl = `/api/bg-preview?path=${encodeURIComponent(bgImgPath)}&token=${encodeURIComponent(liveToken)}`;
+    else if (localBgDataUrl) wpUrl = localBgDataUrl;
+  }
+  dom.wallpaper.style.backgroundImage = wpUrl ? `url("${wpUrl}")` : "none";
+  dom.wallpaper.style.opacity = wpUrl ? "0.42" : "0";
+
+  const termFam = (cfg["font-family"] || "JetBrains Mono, Cascadia Mono, Consolas, monospace").split(/[\n,]+/).map(s => s.trim()).filter(Boolean).map(s => `"${s}"`).join(", ") + ", monospace";
+  const termFontPx = cfg["font-size"] * (96 / 72) * k;
+  const pxPad = cfg["window-padding-x"] * k;
+  const pyPad = cfg["window-padding-y"] * k;
+  const cursorCol = /^#[0-9a-fA-F]{6}$/.test(cfg["cursor-color"]) ? cfg["cursor-color"] : pal.fg;
+  const selBg = /^#[0-9a-fA-F]{6}$/.test(cfg["selection-background"]) ? cfg["selection-background"] : pal.p4;
+  const selFg = /^#[0-9a-fA-F]{6}$/.test(cfg["selection-foreground"]) ? cfg["selection-foreground"] : pal.bg;
+  const faintHex = rgbToHex(mix(bg3, fg3, cfg["faint-opacity"]));
+
+  const paneHtml = (dimmed) => `
+    <div style="flex:1;padding:${pyPad}px ${pxPad}px;opacity:${dimmed ? cfg["unfocused-split-opacity"] : 1};${dimmed ? `border-left:${Math.max(1,k)}px solid ${rgbToHex(mix(bg3,fg3,0.14))};` : ""}">
+      <div class="term-line"><span style="color:${pal.p2}">➜</span> <span style="color:${pal.p4}">~/code/mica</span> <span style="color:${faintHex}">(dev)</span> cargo test --workspace</div>
+      <div class="term-line" style="color:${faintHex}">   Compiling mica v1.5.0</div>
+      <div class="term-line"><span style="color:${pal.p2}">test result: ok.</span> <span style="background:${selBg};color:${selFg};padding:0 2px;">425 passed; 0 failed</span></div>
+      <div class="term-line"><span style="color:${pal.p3}">info:</span> <span style="text-decoration:underline;color:${pal.p4}">https://github.com/yudongyouqing/mica</span></div>
+      <div class="term-line"><span style="color:${pal.p2}">➜</span> <span style="color:${pal.p4}">~/code/mica</span> <span class="term-cursor ${cfg["cursor-blink"] ? "blink" : ""}" style="width:${termFontPx*0.52}px;height:${termFontPx*1.05}px;background:${cursorCol};"></span></div>
+    </div>`;
+
+  dom.termArea.style.fontFamily = termFam;
+  dom.termArea.style.fontSize = `${termFontPx}px`;
+  dom.termArea.style.color = pal.fg;
+  dom.termArea.style.display = "flex";
+  dom.termArea.innerHTML = preview.split ? (paneHtml(false) + paneHtml(true)) : paneHtml(false);
+
+  dom.debugLayer.innerHTML = dbg.map(d => `<div class="dbg-box" style="left:${d.x}px;top:${d.y}px;width:${d.w}px;height:${d.h}px;"><span class="dbg-tag" style="left:2px;top:2px;">${d.label}</span></div>`).join("");
+
+  dom.readout.innerHTML = `
+    <div class="readout-item"><span class="k">当前主题</span><span class="v">${escapeHtml(cfg["theme"] || "Mica Default")}</span></div>
+    <div class="readout-item"><span class="k">背景 / 前景</span><span class="v"><i class="swatch" style="background:${pal.bg}"></i>${pal.bg} · <i class="swatch" style="background:${pal.fg}"></i>${pal.fg}</span></div>
+    <div class="readout-item"><span class="k">条底 / 轨道 / 活跃面</span><span class="v"><i class="swatch" style="background:${rgbToHex(bar)}"></i>${rgbToHex(bar)} · <i class="swatch" style="background:${rgbToHex(inactiveFace)}"></i>${rgbToHex(inactiveFace)} · <i class="swatch" style="background:${rgbToHex(activeFace)}"></i>${rgbToHex(activeFace)}</span></div>
+    <div class="readout-item"><span class="k">背景图 / 透明度</span><span class="v">${bgImgPath ? "已设置" : "无"} · ${Math.round(cfg["background-opacity"]*100)}%</span></div>`;
+
+  if (document.activeElement !== dom.rawEditor) {
+    dom.rawEditor.value = serializeConfig();
+  }
+}
+
+// ============================================================================
+// 6. STRUCTURED INSPECTOR BUILDER
+// ============================================================================
+function renderRange(key, label, min, max, step) {
+  return `<div class="field">
+    <label for="f_${key}">${label}</label>
+    <span class="val" id="v_${key}"></span>
+    <input type="range" id="f_${key}" data-key="${key}" min="${min}" max="${max}" step="${step}">
+  </div>`;
+}
+function renderAutoColor(key, label, fallbackHex) {
+  return `<div class="field-row">
+    <label>${label}</label>
+    <div class="color-combo">
+      <button type="button" class="mini-btn" data-auto="${key}">auto</button>
+      <input type="color" id="f_${key}" data-color="${key}" value="${fallbackHex}">
+    </div>
+  </div>`;
+}
+function renderCheck(key, label) {
+  return `<label class="check-row"><input type="checkbox" id="f_${key}" data-key="${key}"><span>${label}</span></label>`;
+}
+function renderText(key, label, placeholder = "") {
+  return `<div class="field-stack"><label for="f_${key}">${label}</label><input type="text" id="f_${key}" data-key="${key}" placeholder="${escapeHtml(placeholder)}"></div>`;
+}
+
+function buildPanels() {
+  // Pane 1: Theme, Colors & Wallpaper
+  document.getElementById("paneTheme").innerHTML = `
+    <div class="card">
+      <div class="card-hd"><span>主题库 (<span id="themeCount"></span>)</span>
+        <div class="seg" id="themeFilterSeg">
+          <button data-tf="all" class="on">全部</button>
+          <button data-tf="dark">深色</button>
+          <button data-tf="light">浅色</button>
+        </div>
+      </div>
+      <div class="card-bd">
+        <div class="theme-search-row">
+          <input type="text" id="themeSearch" placeholder="搜索主题名（如 Dracula / TokyoNight / Kanagawa）">
+          <button class="btn" id="btnClearTheme" style="flex-shrink:0">默认</button>
+        </div>
+        <div class="theme-list" id="themeList"></div>
+        ${renderText("theme", "theme 配置值（支持 dark:NAME,light:NAME）", "留空使用内置默认")}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><span>背景图与透明度</span></div>
+      <div class="card-bd">
+        ${renderText("background-image", "background-image（图片绝对路径）", "例如 C:\\Users\\me\\Pictures\\wallpaper.png")}
+        <div style="display:flex;gap:6px;">
+          <button class="btn" id="btnPreviewLocalImg" style="flex:1">选择本地图片预览</button>
+          <input type="file" id="bgFileInput" accept="image/*" hidden>
+          <button class="btn" id="btnClearBgImg">清除背景图</button>
+        </div>
+        ${renderRange("background-opacity", "background-opacity（窗口不透明度）", 0.05, 1, 0.01)}
+        ${renderRange("unfocused-split-opacity", "unfocused-split-opacity（非焦点分屏）", 0.2, 1, 0.01)}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><span>基础颜色与对比度</span></div>
+      <div class="card-bd">
+        ${renderAutoColor("background", "background（终端背景色）", "#282c34")}
+        ${renderAutoColor("foreground", "foreground（终端前景色）", "#ffffff")}
+        ${renderAutoColor("cursor-color", "cursor-color（光标色）", "#ffffff")}
+        ${renderAutoColor("cursor-text", "cursor-text（光标内字色）", "#282c34")}
+        ${renderAutoColor("selection-background", "selection-background（选区背景）", "#81a2be")}
+        ${renderAutoColor("selection-foreground", "selection-foreground（选区前景）", "#282c34")}
+        ${renderRange("minimum-contrast", "minimum-contrast（最小对比度）", 0, 1, 0.05)}
+        ${renderRange("faint-opacity", "faint-opacity（SGR 2 淡色）", 0, 1, 0.05)}
+      </div>
+    </div>`;
+
+  // Pane 2: Titlebar & Tab Strip (ALL public keys!)
+  document.getElementById("paneStrip").innerHTML = `
+    <div class="card">
+      <div class="card-hd"><span>条底与表面配色 / 混合系数</span></div>
+      <div class="card-bd">
+        ${renderAutoColor("strip-bar-color", "strip-bar-color", "#22252c")}
+        ${renderAutoColor("strip-active-tab-color", "strip-active-tab-color", "#484d59")}
+        ${renderAutoColor("strip-text-color", "strip-text-color", "#ffffff")}
+        ${renderAutoColor("strip-dim-color", "strip-dim-color", "#9aa2ae")}
+        ${renderRange("strip-bar-wash", "strip-bar-wash（聚焦加深）", 0, 0.5, 0.01)}
+        ${renderRange("strip-bar-wash-unfocused", "strip-bar-wash-unfocused（失焦加深）", 0, 0.5, 0.01)}
+        ${renderRange("strip-active-tab-mix", "strip-active-tab-mix（活跃胶囊）", 0, 0.6, 0.01)}
+        ${renderRange("strip-rail-mix", "strip-rail-mix（药丸轨道）", 0, 0.35, 0.01)}
+        ${renderRange("strip-hover-tab-mix", "strip-hover-tab-mix（悬停标签）", 0, 0.35, 0.01)}
+        ${renderRange("strip-tab-border-mix", "strip-tab-border-mix（胶囊描边）", 0, 0.6, 0.01)}
+        ${renderRange("strip-shortcut-hint-mix", "strip-shortcut-hint-mix（角标淡色）", 0.05, 0.9, 0.01)}
+        ${renderRange("strip-button-hover-mix", "strip-button-hover-mix（按钮悬停）", 0, 0.35, 0.01)}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><span>第一行：标题栏与字体</span></div>
+      <div class="card-bd">
+        ${renderText("window-title-font-family", "window-title-font-family", "Segoe UI")}
+        ${renderRange("strip-font-size", "strip-font-size (pt)", 7, 16, 0.5)}
+        <div class="field-row">
+          <label for="f_strip-font-weight">strip-font-weight</label>
+          <select id="f_strip-font-weight" data-key="strip-font-weight" style="width:140px">
+            <option value="400">400 Regular</option>
+            <option value="500">500 Medium</option>
+            <option value="600">600 Semibold</option>
+            <option value="700">700 Bold</option>
+          </select>
+        </div>
+        ${renderRange("strip-title-height", "strip-title-height (dp)", 24, 52, 1)}
+        ${renderRange("strip-title-maximized-extra-height", "strip-title-maximized-extra-height", 0, 16, 1)}
+        ${renderRange("strip-folder-icon-x", "strip-folder-icon-x", 4, 30, 1)}
+        ${renderRange("strip-title-left", "strip-title-left", 16, 56, 1)}
+        ${renderRange("strip-caption-width-ratio", "strip-caption-width-ratio", 0.8, 1.8, 0.025)}
+        ${renderRange("strip-caption-icon-padding", "strip-caption-icon-padding", 0.2, 0.44, 0.01)}
+        ${renderCheck("strip-title-highlight", "strip-title-highlight（标题圆角底）")}
+        ${renderAutoColor("strip-title-highlight-color", "strip-title-highlight-color", "#ffffff")}
+        ${renderRange("strip-title-highlight-opacity", "strip-title-highlight-opacity", 0.01, 0.3, 0.01)}
+        ${renderRange("strip-title-highlight-radius", "strip-title-highlight-radius", 0, 14, 1)}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><span>第二行：轨道、胶囊、关闭与加号</span></div>
+      <div class="card-bd">
+        ${renderCheck("strip-hide-single-tab", "strip-hide-single-tab（单会话隐藏第二行）")}
+        ${renderCheck("strip-wide-tabs", "strip-wide-tabs（标签均分占满）")}
+        ${renderRange("strip-tab-height", "strip-tab-height (dp)", 24, 50, 1)}
+        ${renderRange("strip-rail-top", "strip-rail-top", 0, 8, 0.5)}
+        ${renderRange("strip-rail-vertical-trim", "strip-rail-vertical-trim", 0, 12, 1)}
+        ${renderRange("strip-pill-inset", "strip-pill-inset", 0, 6, 0.5)}
+        ${renderRange("strip-tabs-left", "strip-tabs-left", 2, 24, 1)}
+        ${renderRange("strip-tab-gap", "strip-tab-gap", 0, 10, 0.5)}
+        ${renderRange("strip-tab-padding", "strip-tab-padding", 4, 20, 1)}
+        ${renderRange("strip-tab-min-width", "strip-tab-min-width", 64, 220, 4)}
+        ${renderRange("strip-tab-corner-radius", "strip-tab-corner-radius", 0, 18, 1)}
+        ${renderRange("strip-shortcut-font-scale", "strip-shortcut-font-scale", 0.65, 1.05, 0.025)}
+        ${renderRange("strip-tab-close-width-ratio", "strip-tab-close-width-ratio", 0.4, 1.2, 0.05)}
+        ${renderRange("strip-tab-close-icon-padding", "strip-tab-close-icon-padding", 0.2, 0.44, 0.01)}
+        ${renderRange("strip-plus-width", "strip-plus-width", 24, 52, 1)}
+        ${renderRange("strip-plus-button-size", "strip-plus-button-size", 18, 36, 1)}
+        ${renderRange("strip-plus-button-radius", "strip-plus-button-radius", 0, 18, 1)}
+        ${renderRange("strip-plus-icon-size", "strip-plus-icon-size", 8, 18, 1)}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><span>动画时长 (ms)</span></div>
+      <div class="card-bd">
+        ${renderRange("strip-animation-duration", "strip-animation-duration（切换滑移）", 0, 400, 10)}
+        ${renderRange("strip-new-tab-animation-duration", "strip-new-tab-animation-duration（新增入场）", 0, 500, 10)}
+        ${renderRange("strip-focus-animation-duration", "strip-focus-animation-duration（失焦渐变）", 0, 400, 10)}
+      </div>
+    </div>`;
+
+  // Pane 3: Terminal & Behavior
+  document.getElementById("paneTerm").innerHTML = `
+    <div class="card">
+      <div class="card-hd"><span>字体与窗口布局</span></div>
+      <div class="card-bd">
+        ${renderText("font-family", "font-family（逗号分隔字体回退链）", "留空用默认 JetBrains Mono / Sarasa Mono SC")}
+        ${renderRange("font-size", "font-size (pt)", 8, 28, 0.5)}
+        ${renderRange("window-padding-x", "window-padding-x (dp)", 0, 48, 1)}
+        ${renderRange("window-padding-y", "window-padding-y (dp)", 0, 48, 1)}
+        ${renderRange("window-width", "window-width（初始列数）", 40, 240, 2)}
+        ${renderRange("window-height", "window-height（初始行数）", 12, 80, 1)}
+        ${renderText("window-size-pixels", "window-size-pixels（精确物理像素 宽,高）", "留空按行列，例如 1920,1040")}
+        ${renderText("title", "title（锁定窗口标题）", "留空跟随 shell / 目录")}
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-hd"><span>Shell、输入与 Quick Terminal</span></div>
+      <div class="card-bd">
+        ${renderText("command", "command（默认 shell 命令）", '留空用 PowerShell，例如 pwsh.exe -NoLogo')}
+        ${renderCheck("cursor-blink", "cursor-blink（光标闪烁）")}
+        ${renderCheck("copy-on-select", "copy-on-select（选中即复制）")}
+        ${renderCheck("mouse-hide-while-typing", "mouse-hide-while-typing（打字时隐藏鼠标）")}
+        <div class="field-row">
+          <label for="f_mouse-right-click">mouse-right-click</label>
+          <select id="f_mouse-right-click" data-key="mouse-right-click" style="width:140px">
+            <option value="none">none（无操作）</option>
+            <option value="paste">paste（右键粘贴）</option>
+          </select>
+        </div>
+        ${renderText("quick-terminal-key", "quick-terminal-key", "win+oem_3 或 none")}
+        ${renderRange("quick-terminal-height", "quick-terminal-height (%)", 15, 90, 5)}
+      </div>
+    </div>`;
+
+  wireInspectorInputs();
+  renderThemeList();
+  syncControlsFromCfg();
+}
+
+function renderThemeList() {
+  const q = themeFilter.trim().toLowerCase();
+  const list = themes.filter(t => {
+    if (themeModeFilter === "dark" && t.is_light) return false;
+    if (themeModeFilter === "light" && !t.is_light) return false;
+    return !q || t.name.toLowerCase().includes(q);
+  });
+  document.getElementById("themeCount").textContent = `${list.length} / ${themes.length}`;
+  const host = document.getElementById("themeList");
+  host.innerHTML = list.slice(0, 180).map(t => {
+    const on = (cfg["theme"] || "").trim().toLowerCase() === t.name.toLowerCase();
+    return `<div class="theme-item ${on ? "on" : ""}" data-pick-theme="${escapeHtml(t.name)}">
+      <span>${escapeHtml(t.name)}</span>
+      <span class="theme-swatches">
+        <i style="background:${t.bg}"></i><i style="background:${t.fg}"></i>
+        <i style="background:${t.p1}"></i><i style="background:${t.p2}"></i><i style="background:${t.p4}"></i>
+      </span>
+    </div>`;
+  }).join("") + (list.length > 180 ? `<div style="padding:6px 8px;color:var(--ui-dim);font-size:11px">还有 ${list.length - 180} 个主题，输入关键词过滤…</div>` : "");
+}
+
+function syncControlsFromCfg() {
+  document.querySelectorAll("[data-key]").forEach(el => {
+    const k = el.dataset.key;
+    if (el.type === "checkbox") el.checked = Boolean(cfg[k]);
+    else el.value = cfg[k];
+    const vEl = document.getElementById(`v_${k}`);
+    if (vEl) {
+      vEl.textContent = String(cfg[k]);
+      vEl.classList.toggle("changed", cfg[k] !== DEFAULTS[k]);
+    }
+  });
+  const pal = activePalette();
+  document.querySelectorAll("[data-color]").forEach(el => {
+    const k = el.dataset.color;
+    const raw = cfg[k];
+    const isAuto = !raw || raw === "auto";
+    const autoBtn = document.querySelector(`[data-auto="${k}"]`);
+    if (autoBtn) autoBtn.classList.toggle("on", isAuto);
+    if (/^#[0-9a-fA-F]{6}$/.test(raw)) el.value = raw;
+    else if (k === "background") el.value = pal.bg;
+    else if (k === "foreground") el.value = pal.fg;
+  });
+}
+
+function wireInspectorInputs() {
+  document.querySelectorAll("[data-key]").forEach(el => {
+    const k = el.dataset.key;
+    const evt = (el.type === "text" || el.tagName === "SELECT") ? "input" : "input";
+    el.addEventListener(evt, () => {
+      if (el.type === "checkbox") cfg[k] = el.checked;
+      else if (typeof DEFAULTS[k] === "number") cfg[k] = Number(el.value);
+      else cfg[k] = el.value;
+      syncControlsFromCfg();
+      if (k === "theme") renderThemeList();
+      render(performance.now());
+    });
+  });
+
+  document.querySelectorAll("[data-color]").forEach(el => {
+    const k = el.dataset.color;
+    el.addEventListener("input", () => {
+      cfg[k] = el.value.toLowerCase();
+      syncControlsFromCfg();
+      render(performance.now());
+    });
+  });
+
+  document.querySelectorAll("[data-auto]").forEach(btn => {
+    const k = btn.dataset.auto;
+    btn.addEventListener("click", () => {
+      cfg[k] = (k === "background" || k === "foreground") ? "" : "auto";
+      syncControlsFromCfg();
+      render(performance.now());
+    });
+  });
+
+  document.getElementById("themeSearch").addEventListener("input", (e) => {
+    themeFilter = e.target.value;
+    renderThemeList();
+  });
+  document.getElementById("btnClearTheme").addEventListener("click", () => {
+    cfg["theme"] = "";
+    syncControlsFromCfg();
+    renderThemeList();
+    render(performance.now());
+  });
+  document.querySelectorAll("#themeFilterSeg button").forEach(b => b.addEventListener("click", () => {
+    document.querySelectorAll("#themeFilterSeg button").forEach(x => x.classList.toggle("on", x === b));
+    themeModeFilter = b.dataset.tf;
+    renderThemeList();
+  }));
+  document.getElementById("themeList").addEventListener("click", (e) => {
+    const item = e.target.closest("[data-pick-theme]");
+    if (!item) return;
+    cfg["theme"] = item.dataset.pickTheme;
+    // Clear explicit bg/fg override when picking a theme so the theme's colors shine immediately
+    cfg["background"] = "";
+    cfg["foreground"] = "";
+    syncControlsFromCfg();
+    renderThemeList();
+    render(performance.now());
+  });
+
+  document.getElementById("btnPreviewLocalImg").addEventListener("click", () => {
+    document.getElementById("bgFileInput").click();
+  });
+  document.getElementById("bgFileInput").addEventListener("change", (e) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      localBgDataUrl = reader.result;
+      if (!cfg["background-image"]) cfg["background-image"] = file.name;
+      syncControlsFromCfg();
+      render(performance.now());
+      showToast("已载入本地图片预览（浏览器受安全限制无法读取绝对路径，保存前请在上方填完整路径）", "ok");
+    };
+    reader.readAsDataURL(file);
+  });
+  document.getElementById("btnClearBgImg").addEventListener("click", () => {
+    cfg["background-image"] = "";
+    localBgDataUrl = null;
+    syncControlsFromCfg();
+    render(performance.now());
+  });
+}
+
+// ============================================================================
+// 7. LIVE API + SAVE / COPY / IMPORT / EXPORT
+// ============================================================================
+function showToast(msg, kind = "ok") {
+  const el = document.getElementById("toast");
+  el.textContent = msg;
+  el.className = `toast ${kind}`;
+}
+
+async function copyText(txt) {
+  if (navigator.clipboard && window.isSecureContext) {
+    try { await navigator.clipboard.writeText(txt); return true; } catch {}
+  }
+  const ta = document.createElement("textarea");
+  ta.value = txt; ta.setAttribute("readonly", "");
+  ta.style.position = "fixed"; ta.style.left = "-9999px";
+  document.body.appendChild(ta); ta.focus(); ta.select();
+  let ok = false; try { ok = document.execCommand("copy"); } catch {}
+  ta.remove();
+  return ok;
+}
+
+async function initLiveMode() {
+  const params = new URLSearchParams(location.search);
+  liveToken = params.get("token");
+  if (!liveToken) return;
+  try {
+    const headers = { "X-Mica-Token": liveToken };
+    const stRes = await fetch("/api/state", { headers });
+    if (!stRes.ok) return;
+    const st = await stRes.json();
+    isLive = true;
+    livePath = st.path || "";
+    document.getElementById("modePill").classList.add("live");
+    document.getElementById("modeText").textContent = `已连接本机 Mica · ${livePath}`;
+    document.getElementById("btnSaveLive").style.display = "inline-block";
+    document.getElementById("btnShutdown").style.display = "inline-block";
+    if (st.raw) parseConfigSource(st.raw);
+
+    const thRes = await fetch("/api/themes", { headers });
+    if (thRes.ok) {
+      const list = await thRes.json();
+      if (Array.isArray(list) && list.length) themes = list;
+    }
+    syncControlsFromCfg();
+    renderThemeList();
+    render(performance.now());
+  } catch {}
+}
+
+document.getElementById("btnSaveLive").addEventListener("click", async () => {
+  if (!isLive) return;
+  const body = dom.rawEditor.value;
+  try {
+    const res = await fetch("/api/save", {
+      method: "POST",
+      headers: { "Content-Type": "text/plain; charset=utf-8", "X-Mica-Token": liveToken },
+      body,
+    });
+    const data = await res.json();
+    if (res.ok && data.ok) {
+      showToast(`已保存至 ${data.path}\n打开中的 Mica 窗口将自动热重载。`, "ok");
+    } else {
+      showToast(`配置校验未通过，未写入文件：\n${(data.errors || [data.error || "未知错误"]).join("\n")}`, "err");
+    }
+  } catch (err) {
+    showToast(`保存失败：${err}`, "err");
+  }
+});
+
+document.getElementById("btnShutdown").addEventListener("click", async () => {
+  if (!isLive) return;
+  try { await fetch("/api/shutdown", { method: "POST", headers: { "X-Mica-Token": liveToken } }); } catch {}
+  showToast("本地配置服务已关闭，可关闭此标签页。", "ok");
+});
+
+document.getElementById("btnCopyCfg").addEventListener("click", async () => {
+  const ok = await copyText(dom.rawEditor.value);
+  showToast(ok ? "已复制配置内容到剪贴板。" : "请切换到「生成配置」页手动全选复制。", ok ? "ok" : "err");
+});
+
+document.getElementById("btnDownloadCfg").addEventListener("click", () => {
+  const blob = new Blob([dom.rawEditor.value], { type: "text/plain;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = "config";
+  a.click();
+  URL.revokeObjectURL(a.href);
+  showToast("已下载 config 文件，放至 %APPDATA%\\mica\\config 即可生效。", "ok");
+});
+
+document.getElementById("btnImportFile").addEventListener("click", () => {
+  document.getElementById("importFileInput").click();
+});
+document.getElementById("importFileInput").addEventListener("change", (e) => {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  const r = new FileReader();
+  r.onload = () => {
+    parseConfigSource(String(r.result || ""));
+    syncControlsFromCfg();
+    renderThemeList();
+    render(performance.now());
+    showToast(`已导入 ${file.name}`, "ok");
+  };
+  r.readAsText(file);
+});
+
+document.getElementById("btnApplyRaw").addEventListener("click", () => {
+  parseConfigSource(dom.rawEditor.value);
+  syncControlsFromCfg();
+  renderThemeList();
+  render(performance.now());
+  showToast("已从配置文本同步到可视化控件。", "ok");
+});
+
+document.getElementById("btnResetAll").addEventListener("click", () => {
+  cfg = { ...DEFAULTS };
+  localBgDataUrl = null;
+  syncControlsFromCfg();
+  renderThemeList();
+  render(performance.now());
+  showToast("已重置全部参数为 Mica 内置默认值。", "ok");
+});
+
+// ============================================================================
+// 8. STAGE & INTERACTION WIRING
+// ============================================================================
+document.querySelectorAll("#tabsNav button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#tabsNav button").forEach(x => x.classList.toggle("on", x === b));
+  document.querySelectorAll(".tab-pane").forEach(p => p.classList.toggle("on", p.id === b.dataset.pane));
+}));
+
+document.querySelectorAll("#dpiSeg button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#dpiSeg button").forEach(x => x.classList.toggle("on", x === b));
+  preview.dpi = Number(b.dataset.dpi);
+  render(performance.now());
+}));
+
+document.querySelectorAll("#speedSeg button").forEach(b => b.addEventListener("click", () => {
+  document.querySelectorAll("#speedSeg button").forEach(x => x.classList.toggle("on", x === b));
+  preview.speed = Number(b.dataset.speed);
+}));
+
+document.getElementById("btnBlueprint").addEventListener("click", (e) => {
+  preview.blueprint = !preview.blueprint;
+  e.currentTarget.classList.toggle("active", preview.blueprint);
+  render(performance.now());
+});
+document.getElementById("btnMaximized").addEventListener("click", (e) => {
+  preview.zoomed = !preview.zoomed;
+  e.currentTarget.classList.toggle("active", preview.zoomed);
+  render(performance.now());
+});
+document.getElementById("btnFocused").addEventListener("click", (e) => {
+  preview.focused = !preview.focused;
+  preview.focusTarget = preview.focused ? 1 : 0;
+  e.currentTarget.classList.toggle("active", preview.focused);
+  ensureAnimLoop();
+});
+document.getElementById("btnSplitPreview").addEventListener("click", (e) => {
+  preview.split = !preview.split;
+  e.currentTarget.classList.toggle("active", preview.split);
+  render(performance.now());
+});
+
+document.getElementById("act1to2").addEventListener("click", () => {
+  preview.tabs = [{ title: "PowerShell 7", cwd: "C:\\Project\\mica" }];
+  preview.active = 0;
+  insertTab("构建日志");
+});
+document.getElementById("act3to4").addEventListener("click", () => {
+  preview.tabs = [
+    { title: "PowerShell 7", cwd: "C:\\Project\\mica" },
+    { title: "构建日志", cwd: "C:\\Project\\mica\\target" },
+    { title: "~/code/mica", cwd: "~/code/mica" },
+  ];
+  preview.active = 1;
+  insertTab("ssh · dev");
+});
+document.getElementById("actSingle").addEventListener("click", () => {
+  preview.tabs = [{ title: "PowerShell 7", cwd: "C:\\Project\\mica" }];
+  preview.active = 0;
+  preview.newTab = null;
+  render(performance.now());
+});
+
+dom.strip.addEventListener("mousemove", (e) => {
+  const prev = JSON.stringify(preview.hover);
+  preview.hover = { tab: null, plus: false, caption: null };
+  const cap = e.target.closest("[data-cap]");
+  if (cap) preview.hover.caption = cap.dataset.cap;
+  else if (e.target.closest("#plusBtn")) preview.hover.plus = true;
+  else {
+    const t = e.target.closest("[data-tab]");
+    if (t) preview.hover.tab = Number(t.dataset.tab);
+  }
+  if (JSON.stringify(preview.hover) !== prev) render(performance.now());
+});
+dom.strip.addEventListener("mouseleave", () => {
+  preview.hover = { tab: null, plus: false, caption: null };
+  render(performance.now());
+});
+dom.strip.addEventListener("mousedown", (e) => {
+  if (e.button !== 0) return;
+  if (e.target.closest("#plusBtn")) { insertTab(); return; }
+  const cl = e.target.closest("[data-close]");
+  if (cl) {
+    const i = Number(cl.dataset.close);
+    if (preview.tabs.length > 1) {
+      preview.tabs.splice(i, 1);
+      preview.active = Math.min(preview.active, preview.tabs.length - 1);
+      render(performance.now());
+    }
+    return;
+  }
+  const t = e.target.closest("[data-tab]");
+  if (t) switchTab(Number(t.dataset.tab));
+});
+
+(() => {
+  let dragging = false, sx = 0, sw = 0;
+  document.getElementById("widthResizer").addEventListener("mousedown", (e) => {
+    dragging = true; sx = e.clientX; sw = preview.windowW; e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    preview.windowW = Math.round(Math.max(420, Math.min(1280, sw + (e.clientX - sx) * 2)));
+    render(performance.now());
+  });
+  window.addEventListener("mouseup", () => { dragging = false; });
+})();
+
+// Init
+buildPanels();
+render(performance.now());
+initLiveMode();
+</script>
+</body>
+</html>

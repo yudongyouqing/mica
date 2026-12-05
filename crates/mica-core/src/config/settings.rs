@@ -31,9 +31,23 @@ pub struct StripCfg {
     pub font_family: Option<String>,
     pub font_size_pt: f32,
     pub title_h: f32,
+    pub title_maximized_extra_h: f32,
+    pub folder_icon_x: f32,
+    pub title_left: f32,
     pub tab_h: f32,
+    pub rail_top: f32,
+    pub rail_vertical_trim: f32,
+    pub pill_inset: f32,
+    pub tabs_left: f32,
+    pub tab_gap: f32,
+    pub tab_pad: f32,
     pub tab_min_w: f32,
     pub tab_corner_r: f32,
+    pub plus_w: f32,
+    pub plus_btn_size: f32,
+    pub plus_btn_r: f32,
+    pub plus_icon_size: f32,
+    pub shortcut_font_scale: f32,
     pub caption_width_ratio: f32,
     pub caption_icon_padding: f32,
     pub tab_close_width_ratio: f32,
@@ -43,13 +57,21 @@ pub struct StripCfg {
     pub bar: Option<Rgb>,
     pub bar_wash: f32,
     pub bar_wash_unfocused: f32,
+    pub active_tab_mix: f32,
+    pub rail_mix: f32,
+    pub hover_tab_mix: f32,
+    pub tab_border_mix: f32,
+    pub shortcut_hint_mix: f32,
+    pub button_hover_mix: f32,
     pub active_tab: Option<Rgb>,
     pub text: Option<Rgb>,
     pub dim: Option<Rgb>,
     pub anim_ms: f32,
-    /// `strip-animation-duration` 是否被显式写过:新增标签入场的默认
-    /// 时长(200ms)只被显式值覆盖;切换/关闭的胶囊滑动默认 120 不变。
+    /// `strip-animation-duration` 是否被显式写过:未显式配置
+    /// `strip-new-tab-animation-duration` 时回退覆盖新增入场时长。
     pub anim_explicit: bool,
+    pub new_tab_anim_ms: f32,
+    pub new_tab_anim_explicit: bool,
     pub focus_ms: f32,
 }
 
@@ -174,9 +196,23 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
                 font_family: None,
                 font_size_pt: 0.0,
                 title_h: 0.0,
+                title_maximized_extra_h: 0.0,
+                folder_icon_x: 0.0,
+                title_left: 0.0,
                 tab_h: 0.0,
+                rail_top: 0.0,
+                rail_vertical_trim: 0.0,
+                pill_inset: 0.0,
+                tabs_left: 0.0,
+                tab_gap: 0.0,
+                tab_pad: 0.0,
                 tab_min_w: 0.0,
                 tab_corner_r: 0.0,
+                plus_w: 0.0,
+                plus_btn_size: 0.0,
+                plus_btn_r: 0.0,
+                plus_icon_size: 0.0,
+                shortcut_font_scale: 0.0,
                 caption_width_ratio: 0.0,
                 caption_icon_padding: 0.0,
                 tab_close_width_ratio: 0.0,
@@ -186,11 +222,19 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
                 bar: None,
                 bar_wash: 0.0,
                 bar_wash_unfocused: 0.0,
+                active_tab_mix: 0.0,
+                rail_mix: 0.0,
+                hover_tab_mix: 0.0,
+                tab_border_mix: 0.0,
+                shortcut_hint_mix: 0.0,
+                button_hover_mix: 0.0,
                 active_tab: None,
                 text: None,
                 dim: None,
                 anim_ms: 0.0,
                 anim_explicit: false,
+                new_tab_anim_ms: 0.0,
+                new_tab_anim_explicit: false,
                 focus_ms: 0.0,
             },
         };
@@ -204,6 +248,7 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
         assert!(errors.is_empty(), "invalid built-in defaults: {errors:?}");
         // 新增入场的 200ms 默认只被用户显式配置的动画时长覆盖。
         settings.strip.anim_explicit = false;
+        settings.strip.new_tab_anim_explicit = false;
         finish_palette(&mut settings, &explicit);
         (settings, explicit)
     })
@@ -634,18 +679,54 @@ fn apply_pairs(
                 }
             }
             "strip-title-height"
+            | "strip-title-maximized-extra-height"
+            | "strip-folder-icon-x"
+            | "strip-title-left"
             | "strip-tab-height"
+            | "strip-rail-top"
+            | "strip-rail-vertical-trim"
+            | "strip-pill-inset"
+            | "strip-tabs-left"
+            | "strip-tab-gap"
+            | "strip-tab-padding"
             | "strip-tab-min-width"
-            | "strip-tab-corner-radius" => match value.parse::<f32>() {
+            | "strip-tab-corner-radius"
+            | "strip-plus-width"
+            | "strip-plus-button-size"
+            | "strip-plus-button-radius"
+            | "strip-plus-icon-size" => match value.parse::<f32>() {
                 Ok(n) if n.is_finite() && (0.0..=400.0).contains(&n) => match key.as_str() {
                     "strip-title-height" => settings.strip.title_h = n,
+                    "strip-title-maximized-extra-height" => {
+                        settings.strip.title_maximized_extra_h = n
+                    }
+                    "strip-folder-icon-x" => settings.strip.folder_icon_x = n,
+                    "strip-title-left" => settings.strip.title_left = n,
                     "strip-tab-height" => settings.strip.tab_h = n,
+                    "strip-rail-top" => settings.strip.rail_top = n,
+                    "strip-rail-vertical-trim" => settings.strip.rail_vertical_trim = n,
+                    "strip-pill-inset" => settings.strip.pill_inset = n,
+                    "strip-tabs-left" => settings.strip.tabs_left = n,
+                    "strip-tab-gap" => settings.strip.tab_gap = n,
+                    "strip-tab-padding" => settings.strip.tab_pad = n,
                     "strip-tab-min-width" => settings.strip.tab_min_w = n,
-                    _ => settings.strip.tab_corner_r = n,
+                    "strip-tab-corner-radius" => settings.strip.tab_corner_r = n,
+                    "strip-plus-width" => settings.strip.plus_w = n,
+                    "strip-plus-button-size" => settings.strip.plus_btn_size = n,
+                    "strip-plus-button-radius" => settings.strip.plus_btn_r = n,
+                    _ => settings.strip.plus_icon_size = n,
                 },
                 _ => err
                     .values
                     .push(format!("{key} 应为 0-400 的数字,得 `{value}`")),
+            },
+            "strip-shortcut-font-scale" => match value.parse::<f32>() {
+                Ok(n) if n.is_finite() && (0.5..=1.2).contains(&n) => {
+                    settings.strip.shortcut_font_scale = n
+                }
+                _ => err.values.push(format!(
+                    "strip-shortcut-font-scale 应为 0.5-1.2,得 `{value}`"
+                )),
             },
             "strip-bar-color"
             | "strip-active-tab-color"
@@ -674,33 +755,46 @@ fn apply_pairs(
                     }
                 }
             }
-            "strip-bar-wash" | "strip-bar-wash-unfocused" => match value.parse::<f32>() {
-                Ok(n) if n.is_finite() && (0.0..=1.0).contains(&n) => {
-                    if key == "strip-bar-wash" {
-                        settings.strip.bar_wash = n;
-                    } else {
-                        settings.strip.bar_wash_unfocused = n;
-                    }
-                }
+            "strip-bar-wash"
+            | "strip-bar-wash-unfocused"
+            | "strip-active-tab-mix"
+            | "strip-rail-mix"
+            | "strip-hover-tab-mix"
+            | "strip-tab-border-mix"
+            | "strip-shortcut-hint-mix"
+            | "strip-button-hover-mix" => match value.parse::<f32>() {
+                Ok(n) if n.is_finite() && (0.0..=1.0).contains(&n) => match key.as_str() {
+                    "strip-bar-wash" => settings.strip.bar_wash = n,
+                    "strip-bar-wash-unfocused" => settings.strip.bar_wash_unfocused = n,
+                    "strip-active-tab-mix" => settings.strip.active_tab_mix = n,
+                    "strip-rail-mix" => settings.strip.rail_mix = n,
+                    "strip-hover-tab-mix" => settings.strip.hover_tab_mix = n,
+                    "strip-tab-border-mix" => settings.strip.tab_border_mix = n,
+                    "strip-shortcut-hint-mix" => settings.strip.shortcut_hint_mix = n,
+                    _ => settings.strip.button_hover_mix = n,
+                },
                 _ => err
                     .values
                     .push(format!("{key} 应为 0-1 的比例,得 `{value}`")),
             },
-            "strip-animation-duration" | "strip-focus-animation-duration" => {
-                match value.parse::<f32>() {
-                    Ok(n) if n.is_finite() && (0.0..=2000.0).contains(&n) => {
-                        if key == "strip-animation-duration" {
-                            settings.strip.anim_ms = n;
-                            settings.strip.anim_explicit = true;
-                        } else {
-                            settings.strip.focus_ms = n;
-                        }
+            "strip-animation-duration"
+            | "strip-new-tab-animation-duration"
+            | "strip-focus-animation-duration" => match value.parse::<f32>() {
+                Ok(n) if n.is_finite() && (0.0..=2000.0).contains(&n) => match key.as_str() {
+                    "strip-animation-duration" => {
+                        settings.strip.anim_ms = n;
+                        settings.strip.anim_explicit = true;
                     }
-                    _ => err
-                        .values
-                        .push(format!("{key} 应为 0-2000 的毫秒数,得 `{value}`")),
-                }
-            }
+                    "strip-new-tab-animation-duration" => {
+                        settings.strip.new_tab_anim_ms = n;
+                        settings.strip.new_tab_anim_explicit = true;
+                    }
+                    _ => settings.strip.focus_ms = n,
+                },
+                _ => err
+                    .values
+                    .push(format!("{key} 应为 0-2000 的毫秒数,得 `{value}`")),
+            },
             _ => {}
         }
     }
@@ -781,6 +875,7 @@ mod tests {
         let source = std::fs::read_to_string(path).unwrap();
         let mut as_user = resolve(&source).unwrap();
         as_user.strip.anim_explicit = false;
+        as_user.strip.new_tab_anim_explicit = false;
         assert_eq!(as_user, Settings::default());
         assert_eq!(Settings::default().font_size_pt, 12.0);
         assert_eq!(Settings::default().palette, Palette::DEFAULT);
@@ -814,9 +909,23 @@ mod tests {
                 font_family: Some("Segoe UI".into()),
                 font_size_pt: 9.5,
                 title_h: 32.0,
+                title_maximized_extra_h: 6.0,
+                folder_icon_x: 13.0,
+                title_left: 37.0,
                 tab_h: 34.0,
+                rail_top: 3.0,
+                rail_vertical_trim: 6.0,
+                pill_inset: 2.0,
+                tabs_left: 6.0,
+                tab_gap: 2.0,
+                tab_pad: 10.0,
                 tab_min_w: 128.0,
                 tab_corner_r: 12.0,
+                plus_w: 36.0,
+                plus_btn_size: 28.0,
+                plus_btn_r: 5.0,
+                plus_icon_size: 12.0,
+                shortcut_font_scale: 0.875,
                 caption_width_ratio: 1.125,
                 caption_icon_padding: 0.34,
                 tab_close_width_ratio: 0.75,
@@ -826,11 +935,19 @@ mod tests {
                 bar: None,
                 bar_wash: 0.15,
                 bar_wash_unfocused: 0.0,
+                active_tab_mix: 0.22,
+                rail_mix: 0.07,
+                hover_tab_mix: 0.05,
+                tab_border_mix: 0.21,
+                shortcut_hint_mix: 0.33,
+                button_hover_mix: 0.08,
                 active_tab: None,
                 text: None,
                 dim: None,
                 anim_ms: 120.0,
                 anim_explicit: false,
+                new_tab_anim_ms: 200.0,
+                new_tab_anim_explicit: false,
                 focus_ms: 150.0,
             }
         );
@@ -1125,5 +1242,63 @@ mod tests {
         let s = resolve("theme = Dracula\ntheme = 3024 Day\n").unwrap();
         // 3024 Day 的 palette 0 = #090300 ≠ Dracula #21222c
         assert_eq!(s.palette.colors[0].b, 0x00, "后出现的 theme 生效");
+    }
+
+    #[test]
+    fn extended_strip_visual_keys_parse_and_validate() {
+        let src = "\
+strip-title-maximized-extra-height = 8
+strip-folder-icon-x = 14
+strip-title-left = 40
+strip-rail-top = 4
+strip-rail-vertical-trim = 8
+strip-pill-inset = 3
+strip-tabs-left = 8
+strip-tab-gap = 4
+strip-tab-padding = 12
+strip-plus-width = 40
+strip-plus-button-size = 30
+strip-plus-button-radius = 6
+strip-plus-icon-size = 14
+strip-shortcut-font-scale = 0.8
+strip-active-tab-mix = 0.25
+strip-rail-mix = 0.1
+strip-hover-tab-mix = 0.08
+strip-tab-border-mix = 0.3
+strip-shortcut-hint-mix = 0.5
+strip-button-hover-mix = 0.12
+strip-new-tab-animation-duration = 250
+";
+        let s = resolve(src).unwrap();
+        assert_eq!(s.strip.title_maximized_extra_h, 8.0);
+        assert_eq!(s.strip.folder_icon_x, 14.0);
+        assert_eq!(s.strip.title_left, 40.0);
+        assert_eq!(s.strip.rail_top, 4.0);
+        assert_eq!(s.strip.rail_vertical_trim, 8.0);
+        assert_eq!(s.strip.pill_inset, 3.0);
+        assert_eq!(s.strip.tabs_left, 8.0);
+        assert_eq!(s.strip.tab_gap, 4.0);
+        assert_eq!(s.strip.tab_pad, 12.0);
+        assert_eq!(s.strip.plus_w, 40.0);
+        assert_eq!(s.strip.plus_btn_size, 30.0);
+        assert_eq!(s.strip.plus_btn_r, 6.0);
+        assert_eq!(s.strip.plus_icon_size, 14.0);
+        assert_eq!(s.strip.shortcut_font_scale, 0.8);
+        assert_eq!(s.strip.active_tab_mix, 0.25);
+        assert_eq!(s.strip.rail_mix, 0.1);
+        assert_eq!(s.strip.hover_tab_mix, 0.08);
+        assert_eq!(s.strip.tab_border_mix, 0.3);
+        assert_eq!(s.strip.shortcut_hint_mix, 0.5);
+        assert_eq!(s.strip.button_hover_mix, 0.12);
+        assert_eq!(s.strip.new_tab_anim_ms, 250.0);
+        assert!(s.strip.new_tab_anim_explicit);
+        for bad in [
+            "strip-active-tab-mix = 1.5",
+            "strip-shortcut-font-scale = 2.0",
+            "strip-title-left = -1",
+            "strip-new-tab-animation-duration = 5000",
+        ] {
+            assert!(resolve(bad).is_err(), "{bad} should fail validation");
+        }
     }
 }
