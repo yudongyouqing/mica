@@ -233,8 +233,9 @@ pub(super) unsafe fn reload_config(hwnd: HWND) {
                 // strip 字体/几何随配置(STRIP_CFG 已在下方更新):惰性建
                 // 置空强制下一帧按新配置重建
                 t.strip_router = None;
-                // 条几何/时长可能变化:进行中的入场直接落终态
+                // 条几何/时长可能变化:进行中的入场/关闭直接落终态
                 super::strip::cancel_new_tab();
+                super::strip::cancel_close_tab();
                 t.metrics = metrics;
                 // 应答值取整与布局换算 f32 的分工同 init(I3)
                 t.term.set_cell_metrics(

@@ -860,6 +860,7 @@ unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title:
         TAB_COUNT.with(|c| c.set(guard.len()));
     });
     ACTIVE.set(index);
+    cancel_close_tab();
     // 新增标签入场(2026-12-02):从零宽展开 + 邻位让位,不叠加胶囊
     // 滑动;时长 0(显式关)回落旧节奏
     if new_tab_anim_ms() > 0.0 {
@@ -977,8 +978,13 @@ pub(super) fn close_tab(idx: usize) {
     }
     window_ipc::clear_active_attention();
     if let Some(na) = new_active {
-        prime_capsule_slide(old_active, na);
+        if new_tab_anim_ms() > 0.0 {
+            arm_close_tab(idx);
+        } else {
+            prime_capsule_slide(old_active, na);
+        }
         ensure_anim_timer();
+        tab_follow_active();
     }
     draw_frame();
 }
