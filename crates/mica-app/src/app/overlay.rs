@@ -30,8 +30,14 @@ pub(super) fn path_hover_rect(
     })
 }
 
+type HoverCellKey = (u64, i32, usize, usize, u64);
+
 thread_local! {
     pub(super) static SEARCH_PANE: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+    /// WM_MOUSEMOVE 悬停路径格级缓存:同 `(pane_id, line, col, display_offset, content_gen)`
+    /// 内微移直接短路,避免像素级重扫整行字符串与路径/URL 分配。
+    static HOVER_CELL_CACHE: std::cell::Cell<Option<HoverCellKey>> =
+        const { std::cell::Cell::new(None) };
 }
 
 pub(super) fn search_bar_geometry(
@@ -498,8 +504,14 @@ pub(super) fn semantic_click_span(
     Some((start, width))
 }
 
+pub(super) fn clear_hover_path_cache() {
+    HOVER_CELL_CACHE.set(None);
+}
+
 pub(super) fn update_hover_path(px: i32, py: i32) -> bool {
-    let span = hover_path_span(px, py);
+    let Some(span) = hover_path_span_cached(px, py) else {
+        return false; // 同格且内容未变:命中格级缓存,零分配直接返回
+    };
     HOVER_PATH.with(|h| {
         let mut old = h.borrow_mut();
         if *old == span {
@@ -511,52 +523,74 @@ pub(super) fn update_hover_path(px: i32, py: i32) -> bool {
     })
 }
 
-fn hover_path_span(px: i32, py: i32) -> Option<PathHover> {
-    let (pane_id, r) = active_pane_rects().into_iter().find(|(_, r)| {
+/// 返回 `None` 表示命中同格缓存无需更新;`Some(hover)` 表示新计算出的悬停结果。
+fn hover_path_span_cached(px: i32, py: i32) -> Option<Option<PathHover>> {
+    let Some((pane_id, r)) = active_pane_rects().into_iter().find(|(_, r)| {
         (px as f32) >= r.x
             && (px as f32) < r.x + r.w
             && (py as f32) >= r.y
             && (py as f32) < r.y + r.h
-    })?;
+    }) else {
+        HOVER_CELL_CACHE.set(None);
+        return Some(None);
+    };
     TABS.with(|tabs| {
         let guard = tabs.borrow();
-        let t = &guard
-            .get(ACTIVE.get())?
-            .panes
-            .iter()
-            .find(|p| p.id == pane_id)?
-            .terminal;
+        let Some(t) = guard
+            .get(ACTIVE.get())
+            .and_then(|tab| tab.panes.iter().find(|p| p.id == pane_id))
+            .map(|p| &p.terminal)
+        else {
+            HOVER_CELL_CACHE.set(None);
+            return Some(None);
+        };
+        let display_offset = t.term.display_offset();
         // rows 传 usize::MAX = 不钳下界:悬停/链接命中依赖下方自带的
         // 越界判定拒绝 pane 外的光标,钳位反而会让底缘外误命中末行链接
         let (point, _) = px_to_buffer_point(
             px as f32 - r.x,
             py as f32 - r.y,
             &t.metrics,
-            t.term.display_offset(),
+            display_offset,
             usize::MAX,
         );
         if point.column.0 >= t.cols as usize
-            || point.line.0 + t.term.display_offset() as i32 >= t.rows as i32
+            || point.line.0 + display_offset as i32 >= t.rows as i32
         {
+            HOVER_CELL_CACHE.set(None);
+            return Some(None);
+        }
+        let cache_key = Some((
+            pane_id,
+            point.line.0,
+            point.column.0,
+            display_offset,
+            t.content_gen,
+        ));
+        if HOVER_CELL_CACHE.get() == cache_key {
             return None;
         }
+        HOVER_CELL_CACHE.set(cache_key);
         let (text, cell_of) = mica_render::frame::row_string(t.term.grid(), point.line.0);
-        let (column, cells) = detect_url_span(&text, &cell_of, point.column.0)
-            .or_else(|| span_of_token(&text, &cell_of, point.column.0))?;
+        let Some((column, cells)) = detect_url_span(&text, &cell_of, point.column.0)
+            .or_else(|| span_of_token(&text, &cell_of, point.column.0))
+        else {
+            return Some(None);
+        };
         let row = &t.term.grid()[point.line];
         if (column..column + cells).any(|c| {
             row[Column(c)]
                 .flags
                 .contains(mica_core::surface::CellFlags::HIDDEN)
         }) {
-            return None;
+            return Some(None);
         }
-        Some(PathHover {
+        Some(Some(PathHover {
             pane_id,
             line: point.line.0,
             column,
             cells,
-        })
+        }))
     })
 }
 

@@ -94,24 +94,43 @@ pub fn enforce_contrast(fg: [u8; 3], bg: [u8; 3], min: f32) -> [u8; 3] {
     out
 }
 
+/// 预计算 `0..=255 → f32 / 255.0` 查表,消除每格 6 次浮点除法。
+const U8_NORM: [f32; 256] = {
+    let mut t = [0.0; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = i as f32 / 255.0;
+        i += 1;
+    }
+    t
+};
+
 /// `[u8;3]` 终端色 → shader 的 `[f32;4]`(沿用 M0 的 u8/255 换算,alpha 恒 0)。
+#[inline]
 fn to_color(rgb: [u8; 3]) -> [f32; 4] {
     [
-        rgb[0] as f32 / 255.0,
-        rgb[1] as f32 / 255.0,
-        rgb[2] as f32 / 255.0,
+        U8_NORM[rgb[0] as usize],
+        U8_NORM[rgb[1] as usize],
+        U8_NORM[rgb[2] as usize],
         0.0,
     ]
 }
 
 /// 空白实例:整格背景 quad,uv 尺寸 0 → shader ink 恒 0。
 /// 不占图集、不经路由(router 无 blank 概念)。
-fn blank(x_px: f32, y_px: f32, metrics: &FontMetrics, fg: [u8; 3], bg: [u8; 3]) -> CellInstance {
+#[inline]
+fn blank_rgba(
+    x_px: f32,
+    y_px: f32,
+    metrics: &FontMetrics,
+    fg: [f32; 4],
+    bg: [f32; 4],
+) -> CellInstance {
     CellInstance {
         pos_uv: [x_px, y_px, 0.0, 0.0],
         size_uv: [metrics.cell_width, metrics.line_height, 0.0, 0.0],
-        fg: to_color(fg),
-        bg: to_color(bg),
+        fg,
+        bg,
     }
 }
 
@@ -1537,24 +1556,43 @@ pub fn build_rows(
             rows,
         ),
         Damage::Lines(lines) => {
-            for &line in lines {
-                if line < screen_lines {
-                    build_row_into(
-                        grid,
-                        line,
-                        router,
-                        metrics,
-                        palette,
-                        selection,
-                        display_offset,
-                        cursor,
-                        &mut rows[line],
-                    );
+            if !lines.is_empty() {
+                let mut scratch = RowScratch::default();
+                for &line in lines {
+                    if line < screen_lines {
+                        build_row_into(
+                            grid,
+                            line,
+                            router,
+                            metrics,
+                            palette,
+                            selection,
+                            display_offset,
+                            cursor,
+                            &mut rows[line],
+                            &mut scratch,
+                        );
+                    }
                 }
             }
         }
     }
 }
+
+/// 跨行复用的临时缓冲,避免 build_row_into 每行重复堆分配。
+#[derive(Default)]
+struct RowScratch {
+    run_chars: Vec<char>,
+    decorations: Vec<CellInstance>,
+}
+
+/// 装饰属性位掩码:绝大多数纯文本格直接跳过装饰分支。
+const DECORATION_FLAGS: Flags = Flags::STRIKEOUT
+    .union(Flags::UNDERLINE)
+    .union(Flags::DOUBLE_UNDERLINE)
+    .union(Flags::UNDERCURL)
+    .union(Flags::DOTTED_UNDERLINE)
+    .union(Flags::DASHED_UNDERLINE);
 
 /// 全量重建 `rows` 为恰好视口行数(复用已有 RowInst 容量,适配 resize 缩行)。
 #[allow(clippy::too_many_arguments)] // 同 build_rows:渲染参数组
@@ -1570,6 +1608,7 @@ fn rebuild_all(
 ) {
     let screen_lines = grid.screen_lines();
     rows.resize_with(screen_lines, RowInst::default);
+    let mut scratch = RowScratch::default();
     for (line, row) in rows.iter_mut().enumerate() {
         build_row_into(
             grid,
@@ -1581,12 +1620,19 @@ fn rebuild_all(
             display_offset,
             cursor,
             row,
+            &mut scratch,
         );
     }
 }
 
-/// 行内格子的前景/背景对(选中 > 反色,光标由调用处按形状另行处理)。
-fn cell_colors(cell: &Cell, selected: bool, palette: &Palette) -> ([u8; 3], [u8; 3]) {
+/// 行内格子的前景/背景对(选中 > 反色,光标由调用处按形状另行处理);
+/// 传入行内相邻颜色缓存,在开启 `minimum-contrast` 时消除逐格重复对比度迭代。
+fn cell_colors_cached(
+    cell: &Cell,
+    selected: bool,
+    palette: &Palette,
+    contrast_cache: &mut Option<([u8; 3], [u8; 3], [u8; 3])>,
+) -> ([u8; 3], [u8; 3]) {
     let (mut fg, mut bg) = if selected {
         (rgb3(palette.selection_fg), rgb3(palette.selection_bg))
     } else {
@@ -1600,9 +1646,24 @@ fn cell_colors(cell: &Cell, selected: bool, palette: &Palette) -> ([u8; 3], [u8;
     }
     // An explicit SGR 2 takes precedence over the minimum contrast floor.
     if palette.minimum_contrast > 0.0 && !cell.flags.contains(Flags::DIM) {
-        fg = enforce_contrast(fg, bg, palette.minimum_contrast);
+        if let Some((last_fg, last_bg, adjusted)) = *contrast_cache
+            && last_fg == fg
+            && last_bg == bg
+        {
+            fg = adjusted;
+        } else {
+            let adjusted = enforce_contrast(fg, bg, palette.minimum_contrast);
+            *contrast_cache = Some((fg, bg, adjusted));
+            fg = adjusted;
+        }
     }
     (fg, bg)
+}
+
+#[cfg(test)]
+fn cell_colors(cell: &Cell, selected: bool, palette: &Palette) -> ([u8; 3], [u8; 3]) {
+    let mut cache = None;
+    cell_colors_cached(cell, selected, palette, &mut cache)
 }
 
 /// OSC 8 链接下划线(D28):底部 1px,色 = fg(fg 即 cell fg,随选区反色自然反)
@@ -1617,22 +1678,23 @@ fn link_underline(x: f32, y: f32, metrics: &FontMetrics, fg: [u8; 3]) -> CellIns
 
 /// SGR 删除线与下划线族:UNDERLINE 直线、DOUBLE 双线、UNDERCURL 波浪、
 /// DOTTED/DASHED 点/虚线(近似形态)。1px 高,底部对齐;波浪 = 2px 段在
-/// bottom-1/bottom-3 交替。色 = fg(SGR 58 专属下划线色未接,边界记录)。
-fn decoration_quads(
+/// bottom-1/bottom-3 交替。直接写入调用方复用缓冲,避免每格构造 Vec。
+fn push_decoration_quads(
     flags: Flags,
     x: f32,
     y: f32,
     metrics: &FontMetrics,
     fg: [u8; 3],
-) -> Vec<CellInstance> {
-    let mut out = Vec::new();
+    out: &mut Vec<CellInstance>,
+) {
     let w = metrics.cell_width;
     let bottom = y + metrics.line_height;
+    let color = to_color(fg);
     let q = |qx: f32, qy: f32, qw: f32| CellInstance {
         pos_uv: [qx, qy, 0.0, 0.0],
         size_uv: [qw, 1.0, 0.0, 0.0],
-        fg: to_color(fg),
-        bg: to_color(fg),
+        fg: color,
+        bg: color,
     };
     if flags.contains(Flags::STRIKEOUT) && !flags.contains(Flags::WIDE_CHAR_SPACER) {
         let width = if flags.contains(Flags::WIDE_CHAR) {
@@ -1668,7 +1730,6 @@ fn decoration_quads(
     } else if flags.contains(Flags::UNDERLINE) {
         out.push(q(x, bottom - 1.0, w));
     }
-    out
 }
 
 /// Place a font icon by its ink bounds, with padding proportional to its containing row height.
@@ -1757,7 +1818,7 @@ fn cell_selected(
 }
 
 /// 单行两段发射:bg 段(每格一整格 quad)先行,字形段随后。
-/// 复用传入的 `row` 容量避免逐帧堆分配;第二遍直接复用第一遍解析好的
+/// 复用传入的 `row` 与 `scratch` 容量避免逐帧堆分配;第二遍直接复用第一遍解析好的
 /// `row.bg[col]` 颜色(包含选区/反色/块光标交换与对比度校正)。
 #[allow(clippy::too_many_arguments)] // 同 build_rows:渲染参数组
 fn build_row_into(
@@ -1770,121 +1831,196 @@ fn build_row_into(
     display_offset: usize,
     cursor: Option<CursorShape>,
     row: &mut RowInst,
+    scratch: &mut RowScratch,
 ) {
     let cols = grid.columns();
     let cursor_pos = grid.cursor.point;
     let cursor_line = usize::try_from(cursor_pos.line.0).unwrap_or(usize::MAX);
     let cursor_col = cursor_pos.column.0;
     let buffer_line = line as i32 - display_offset as i32;
+    let grid_row = &grid[Line(buffer_line)];
+    let cursor_on_row = display_offset == 0 && line == cursor_line;
+    let has_ligatures = router.has_ligatures();
     row.bg.clear();
     row.glyphs.clear();
     row.bg.reserve(cols);
+    row.glyphs.reserve(cols);
     let y = line as f32 * metrics.line_height;
+    let cw = metrics.cell_width;
     let terminal_bg = rgb3(palette.bg);
     let mut bar = None;
-    let mut decorations = Vec::new();
+    let mut contrast_cache = None;
+    let color_flags_mask = Flags::DIM | Flags::INVERSE;
+    #[derive(Clone, Copy)]
+    struct RowColorCache {
+        fg_key: alacritty_terminal::vte::ansi::Color,
+        bg_key: alacritty_terminal::vte::ansi::Color,
+        flags: Flags,
+        selected: bool,
+        fg_rgb: [u8; 3],
+        bg_rgb: [u8; 3],
+        fg_rgba: [f32; 4],
+        bg_rgba: [f32; 4],
+    }
+    let mut color_cache: Option<RowColorCache> = None;
+    scratch.decorations.clear();
     for col in 0..cols {
-        let cell = &grid[Line(buffer_line)][Column(col)];
-        let cursor_here = display_offset == 0 && line == cursor_line && col == cursor_col;
-        let selected = cell_selected(selection, cell, buffer_line, col);
-        let (mut fg, mut bg) = cell_colors(cell, selected, palette);
+        let cell = &grid_row[Column(col)];
+        let flags = cell.flags;
+        let cursor_here = cursor_on_row && col == cursor_col;
+        let selected = selection.is_some() && cell_selected(selection, cell, buffer_line, col);
+        let cflags = flags & color_flags_mask;
+        let (mut fg, mut bg, mut fg_rgba, mut bg_rgba) = if let Some(c) = color_cache
+            && c.fg_key == cell.fg
+            && c.bg_key == cell.bg
+            && c.flags == cflags
+            && c.selected == selected
+        {
+            (c.fg_rgb, c.bg_rgb, c.fg_rgba, c.bg_rgba)
+        } else {
+            let (rfg, rbg) = cell_colors_cached(cell, selected, palette, &mut contrast_cache);
+            let ffg = to_color(rfg);
+            let fbg = to_color(rbg);
+            color_cache = Some(RowColorCache {
+                fg_key: cell.fg,
+                bg_key: cell.bg,
+                flags: cflags,
+                selected,
+                fg_rgb: rfg,
+                bg_rgb: rbg,
+                fg_rgba: ffg,
+                bg_rgba: fbg,
+            });
+            (rfg, rbg, ffg, fbg)
+        };
         let block_cursor = cursor_here && cursor == Some(CursorShape::Block);
+        let x = col as f32 * cw;
         if cursor_here {
             match cursor {
                 Some(CursorShape::Block) => {
                     let cursor_bg = rgb3(palette.cursor);
-                    if bg == cursor_bg && (cell.flags.contains(Flags::INVERSE) || selected) {
+                    if bg == cursor_bg && (flags.contains(Flags::INVERSE) || selected) {
                         std::mem::swap(&mut fg, &mut bg);
+                        std::mem::swap(&mut fg_rgba, &mut bg_rgba);
                     } else {
-                        (fg, bg) = (rgb3(palette.cursor_text), cursor_bg);
+                        fg = rgb3(palette.cursor_text);
+                        bg = cursor_bg;
+                        fg_rgba = to_color(fg);
+                        bg_rgba = to_color(bg);
                     }
                 }
                 Some(shape) => {
-                    bar = Some((shape, col as f32 * metrics.cell_width, y));
+                    bar = Some((shape, x, y));
                 }
                 None => {}
             }
         }
-        let x = col as f32 * metrics.cell_width;
-        if !cell.flags.contains(Flags::HIDDEN) {
+        let hidden = flags.contains(Flags::HIDDEN);
+        if !hidden {
             if cell.hyperlink().is_some() {
-                decorations.push(link_underline(x, y, metrics, fg));
+                scratch.decorations.push(link_underline(x, y, metrics, fg));
             }
-            decorations.extend(decoration_quads(cell.flags, x, y, metrics, fg));
+            if flags.intersects(DECORATION_FLAGS) {
+                push_decoration_quads(flags, x, y, metrics, fg, &mut scratch.decorations);
+            }
         } else {
-            fg = bg;
+            fg_rgba = bg_rgba;
         }
-        let mut background = blank(x, y, metrics, fg, bg);
-        if bg == terminal_bg && !selected && !block_cursor && !cell.flags.contains(Flags::INVERSE) {
+        let mut background = blank_rgba(x, y, metrics, fg_rgba, bg_rgba);
+        if bg == terminal_bg && !selected && !block_cursor && !flags.contains(Flags::INVERSE) {
             background.bg[3] = BACKGROUND_IMAGE_FILL;
         }
         row.bg.push(background);
+        if !has_ligatures && !hidden && cell.c != ' ' && !flags.contains(Flags::WIDE_CHAR_SPACER) {
+            let style = GlyphStyle::from_flags(flags);
+            let g = router.route(cell.c, style);
+            row.glyphs
+                .push(glyph_instance_rgba(x, y, &g, fg_rgba, background.bg));
+        }
     }
     if let Some((shape, x, y)) = bar {
-        row.glyphs.push(cursor_bar(shape, x, y, metrics, palette));
-    }
-    // 字形段:同 style 连续段先试整段 shaping(连字),不成回退逐字
-    let mut run_chars: Vec<char> = Vec::new();
-    let mut col = 0usize;
-    while col < cols {
-        let cell = &grid[Line(buffer_line)][Column(col)];
-        if cell
-            .flags
-            .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
-            || cell.c == ' '
-        {
-            col += 1;
-            continue;
+        if has_ligatures {
+            row.glyphs.push(cursor_bar(shape, x, y, metrics, palette));
+        } else {
+            row.glyphs
+                .insert(0, cursor_bar(shape, x, y, metrics, palette));
         }
-        let style = GlyphStyle::from_flags(cell.flags);
-        let mut end = col + 1;
-        while end < cols {
-            let next = &grid[Line(buffer_line)][Column(end)];
-            if next
+    }
+    if has_ligatures {
+        // 字形段:同 style 连续段先试整段 shaping(连字),不成则线性回退整段逐字(O(L))
+        let mut col = 0usize;
+        while col < cols {
+            let cell = &grid_row[Column(col)];
+            if cell
                 .flags
                 .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
-                || next.c == ' '
-                || GlyphStyle::from_flags(next.flags) != style
-                || row.bg[end].fg != row.bg[col].fg
-                || row.bg[end].bg != row.bg[col].bg
+                || cell.c == ' '
             {
-                break;
+                col += 1;
+                continue;
             }
-            end += 1;
-        }
-        // 整段 shaping:cluster 步进——单字符 cluster 走逐字路由(缓存
-        // 路径零额外成本),连字 cluster 首格承载合成字形
-        let mut shaped = None;
-        if end - col >= 2 {
-            run_chars.clear();
-            run_chars.extend((col..end).map(|c| grid[Line(buffer_line)][Column(c)].c));
-            shaped = router.route_run(&run_chars, style);
-        }
-        let Some(clusters) = shaped else {
-            let (fg, bg) = (row.bg[col].fg, row.bg[col].bg);
-            let x = col as f32 * metrics.cell_width;
-            let g = router.route(cell.c, style);
-            row.glyphs.push(glyph_instance_rgba(x, y, &g, fg, bg));
-            col += 1;
-            continue;
-        };
-        let mut pos = col;
-        for cluster in clusters {
-            let cell_c = &grid[Line(buffer_line)][Column(pos)];
-            let (fg, bg) = (row.bg[pos].fg, row.bg[pos].bg);
-            let x = pos as f32 * metrics.cell_width;
-            match cluster.glyph {
-                Some(g) => row.glyphs.push(glyph_instance_rgba(x, y, &g, fg, bg)),
-                None => {
-                    let g = router.route(cell_c.c, style);
-                    row.glyphs.push(glyph_instance_rgba(x, y, &g, fg, bg));
+            let style = GlyphStyle::from_flags(cell.flags);
+            let run_fg = row.bg[col].fg;
+            let run_bg = row.bg[col].bg;
+            let mut end = col + 1;
+            while end < cols {
+                let next = &grid_row[Column(end)];
+                if next
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
+                    || next.c == ' '
+                    || GlyphStyle::from_flags(next.flags) != style
+                    || row.bg[end].fg != run_fg
+                    || row.bg[end].bg != run_bg
+                {
+                    break;
                 }
+                end += 1;
             }
-            pos += cluster.len.max(1);
+            // 整段 shaping:cluster 步进——单字符 cluster 走逐字路由(缓存
+            // 路径零额外成本),连字 cluster 首格承载合成字形;返回 None 说明整段
+            // 无连字,直接线性逐字发射 col..end 避免 O(L²) 重复扫描。
+            let mut shaped = None;
+            if end - col >= 2 {
+                scratch.run_chars.clear();
+                scratch
+                    .run_chars
+                    .extend((col..end).map(|c| grid_row[Column(c)].c));
+                shaped = router.route_run_ligatures(&scratch.run_chars, style);
+            }
+            let Some(clusters) = shaped else {
+                for pos in col..end {
+                    let c = grid_row[Column(pos)].c;
+                    let x = pos as f32 * cw;
+                    let g = router.route(c, style);
+                    row.glyphs
+                        .push(glyph_instance_rgba(x, y, &g, run_fg, run_bg));
+                }
+                col = end;
+                continue;
+            };
+            let mut pos = col;
+            for cluster in clusters {
+                let cell_c = &grid_row[Column(pos)];
+                let x = pos as f32 * cw;
+                match cluster.glyph {
+                    Some(g) => row
+                        .glyphs
+                        .push(glyph_instance_rgba(x, y, &g, run_fg, run_bg)),
+                    None => {
+                        let g = router.route(cell_c.c, style);
+                        row.glyphs
+                            .push(glyph_instance_rgba(x, y, &g, run_fg, run_bg));
+                    }
+                }
+                pos += cluster.len.max(1);
+            }
+            col = pos;
         }
-        col = pos;
     }
-    row.glyphs.extend(decorations);
+    if !scratch.decorations.is_empty() {
+        row.glyphs.extend_from_slice(&scratch.decorations);
+    }
 }
 
 /// 平铺行结构为单实例缓冲,恢复全局两遍发射序:先所有行的 bg 段(行主序
@@ -3811,6 +3947,54 @@ mod tests {
             "p=1.0 时第二行完全收起"
         );
     }
+
+    #[test]
+    fn non_ligature_run_calls_route_run_once_instead_of_quadratically() {
+        struct CountingRouter {
+            run_calls: usize,
+            char_calls: usize,
+        }
+        impl GlyphRouter for CountingRouter {
+            fn route_run(
+                &mut self,
+                _chars: &[char],
+                _style: GlyphStyle,
+            ) -> Option<Vec<crate::font::router::ClusterLayout>> {
+                self.run_calls += 1;
+                None
+            }
+            fn route(&mut self, _ch: char, _style: GlyphStyle) -> GlyphInfo {
+                self.char_calls += 1;
+                GlyphInfo {
+                    uv: [1.0, 1.0, 8.0, 12.0],
+                    size_px: [8.0, 12.0],
+                    offset_px: [0.0, 0.0],
+                    color: false,
+                }
+            }
+        }
+        let mut s = Surface::new(mica_core::surface::ScreenSize::new(120, 1));
+        s.feed(&[b'x'; 100]);
+        let mut r = CountingRouter {
+            run_calls: 0,
+            char_calls: 0,
+        };
+        let insts = build_instances(
+            &s,
+            &mut r,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            None,
+            0,
+            None,
+        );
+        assert_eq!(
+            r.run_calls, 1,
+            "100-char run returning None must call route_run once, not 99 times"
+        );
+        assert_eq!(r.char_calls, 100);
+        assert_eq!(insts.len(), 120 + 100);
+    }
 }
 
 /// M5c/T3(D34):渲染吞吐基准——build_rows 全管线路径(feed→damage→
@@ -3827,6 +4011,9 @@ mod bench {
 
     struct BenchRouter;
     impl GlyphRouter for BenchRouter {
+        fn has_ligatures(&self) -> bool {
+            false
+        }
         fn route(&mut self, ch: char, _style: crate::font::GlyphStyle) -> GlyphInfo {
             GlyphInfo {
                 // 4×8 定形:uv/尺寸稳定,图集无关(不测上传,测 CPU 组装)

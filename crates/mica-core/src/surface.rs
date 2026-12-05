@@ -295,23 +295,32 @@ impl Surface {
         if slice.is_empty() {
             return;
         }
-        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+        // 无 OSC 133 mark 时无需追踪淘汰行 epoch,直接零开销推进;
+        // 备用屏同样无 scrollback 淘汰。
+        if self.marks.is_empty() || self.term.mode().contains(TermMode::ALT_SCREEN) {
             self.parser.advance(&mut self.term, slice);
             return;
         }
         let hist = self.term.grid().history_size();
-        // 远未触顶的快路径:零额外开销
-        if hist + slice.len() + self.size.screen_lines < SCROLLBACK_LIMIT {
+        // 用行数上界(换行数 + 无换行折行上限)而非字节数判断快路径,
+        // 避免 ≥10KB 大块在历史未满时误退化到 4KB 慢路径。
+        let cols = self.size.columns.max(1);
+        let newlines = slice.iter().filter(|&&b| b == b'\n').count();
+        let max_new_lines = newlines + slice.len() / cols + 1;
+        if hist + max_new_lines + self.size.screen_lines < SCROLLBACK_LIMIT {
             self.parser.advance(&mut self.term, slice);
             return;
         }
-        // 临近或已达 SCROLLBACK_LIMIT:分小块放宽上限 → 喂入 → 统计超额淘汰数 → 恢复上限
+        // 临近或已达 SCROLLBACK_LIMIT:分小块放宽上限 → 喂入 → 统计超额淘汰数 → 恢复上限。
+        // 用本块实际行数上界收紧 headroom,避免每次 chunk 都越过 Storage 缓存阈值反复整表旋转。
         for chunk in slice.chunks(4096) {
             if self.term.mode().contains(TermMode::ALT_SCREEN) {
                 self.parser.advance(&mut self.term, chunk);
                 continue;
             }
-            let headroom = chunk.len() + self.size.screen_lines.max(1) * 4;
+            let chunk_nl = chunk.iter().filter(|&&b| b == b'\n').count();
+            let headroom = (chunk_nl + chunk.len() / cols + self.size.screen_lines.max(1) + 4)
+                .min(chunk.len() + self.size.screen_lines.max(1) * 4);
             self.term
                 .grid_mut()
                 .update_history(SCROLLBACK_LIMIT + headroom);

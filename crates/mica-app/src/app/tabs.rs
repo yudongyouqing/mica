@@ -62,6 +62,7 @@ pub(super) fn resize_terminal(terminal: &mut Terminal, area: mica_core::layout::
     );
     let _ = terminal.session.resize(cols, rows);
     terminal.force_full = true;
+    terminal.content_gen = terminal.content_gen.wrapping_add(1);
     true
 }
 
@@ -94,16 +95,10 @@ pub(super) fn spawn_render_forwarder(
     std::thread::Builder::new()
         .name("pty-forwarder".into())
         .spawn(move || {
-            use mica_core::pty::RecvEvent;
-            // T08:push 满则阻塞(背压链),close/换代 Err 退场
-            loop {
-                match reader.recv_event(Duration::from_millis(200)) {
-                    RecvEvent::Data(chunk) => match backlog.push(epoch, &chunk) {
-                        Ok(()) => {}
-                        Err(_) => return, // 关闭或换代:本线程退场
-                    },
-                    RecvEvent::Timeout => {} /* 唤醒重试由 monitor 专职 */
-                    RecvEvent::Closed => return, // pty 读线程挂断
+            // 阻塞等下一块 PTY 输出,空闲标签零 200ms 空轮询;通道断开或换代立即退场
+            while let Some(chunk) = reader.recv_block() {
+                if backlog.push(epoch, &chunk).is_err() {
+                    return; // 关闭或换代:本线程退场
                 }
             }
         })
@@ -688,6 +683,8 @@ pub(super) unsafe fn create_pane_with_options(
         rows,
         row_insts: Vec::new(),
         force_full: true,
+        blink_dirty: false,
+        content_gen: 0,
         shell: shell_command.to_string(),
         exited: None,
         strip_router: None,

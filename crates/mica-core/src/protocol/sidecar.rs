@@ -208,22 +208,28 @@ impl SidecarParser {
             return events;
         }
 
-        // 快筛:找首个候选 ESC(needle 前缀,含块尾截断形)
+        // 快筛:8 字节 SWAR 定位 ESC + 单字节分支快拒常见 SGR(`ESC[32m` 等),
+        // 仅在真正命中候选前缀(`ESC[?2026` / `ESC]133;` / `ESC]7;` 或块尾截断)时深跑。
         let mut i = 0;
         let mut deep_from = None;
-        while let Some(rel) = input[i..].iter().position(|&b| b == 0x1b) {
-            let tail = &input[i + rel..];
-            if tail.starts_with(CSI_START)
-                || tail.starts_with(OSC_START)
-                || tail.starts_with(OSC7_START)
-                || CSI_START.starts_with(tail)
-                || OSC_START.starts_with(tail)
-                || OSC7_START.starts_with(tail)
-            {
-                deep_from = Some(i + rel);
+        while let Some(rel) = find_esc(&input[i..]) {
+            let pos = i + rel;
+            let tail = &input[pos..];
+            let matched = match tail.len() {
+                1 => true, // 块尾裸 ESC:任意候选前缀的截断
+                2 => matches!(tail[1], b'[' | b']'),
+                _ => match (tail[1], tail[2]) {
+                    (b'[', b'?') => tail.starts_with(CSI_START) || CSI_START.starts_with(tail),
+                    (b']', b'1') => tail.starts_with(OSC_START) || OSC_START.starts_with(tail),
+                    (b']', b'7') => tail.starts_with(OSC7_START) || OSC7_START.starts_with(tail),
+                    _ => false,
+                },
+            };
+            if matched {
+                deep_from = Some(pos);
                 break;
             }
-            i += rel + 1;
+            i = pos + 1;
         }
 
         let Some(esc) = deep_from else {
@@ -359,6 +365,31 @@ impl SidecarParser {
             }
         }
     }
+}
+
+/// 8 字节 SWAR 定位下一个 `ESC(0x1b)` 字节,无外部依赖且显著快于逐字节扫描。
+#[inline]
+fn find_esc(bytes: &[u8]) -> Option<usize> {
+    const ESC_REPEAT: u64 = 0x1b1b_1b1b_1b1b_1b1b;
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mut i = 0usize;
+    let (chunks, rem) = bytes.as_chunks::<8>();
+    for &chunk in chunks {
+        let word = u64::from_ne_bytes(chunk);
+        let x = word ^ ESC_REPEAT;
+        let hit = x.wrapping_sub(LO) & !x & HI;
+        if hit != 0 {
+            let lane = if cfg!(target_endian = "little") {
+                (hit.trailing_zeros() / 8) as usize
+            } else {
+                (hit.leading_zeros() / 8) as usize
+            };
+            return Some(i + lane);
+        }
+        i += 8;
+    }
+    rem.iter().position(|&b| b == 0x1b).map(|p| i + p)
 }
 
 /// 待决 OSC 在本块内的终止符(排他下标;含首扫描——终止符可能就是
