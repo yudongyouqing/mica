@@ -84,6 +84,15 @@ struct Globals {
 }
 
 const INSTANCE_CAPACITY: usize = 4096;
+/// 单帧动态 uniform 槽数:32 批足够覆盖 31 分屏 + strip,合并为单 RenderPass + 单次 submit。
+const GLOBALS_SLOTS: usize = 32;
+
+struct PendingDraw {
+    bind_group: wgpu::BindGroup,
+    globals_offset: u32,
+    instances: std::ops::Range<u32>,
+    scissor: Option<(u32, u32, u32, u32)>,
+}
 
 /// 清屏色 = 调色板背景:客户区非 8/16 整数倍时,右/下残余的
 /// 不足一格像素会露出清屏色,与背景同色才不显突兀。
@@ -124,8 +133,11 @@ pub struct Renderer {
     /// `set_atlas` 首次调用前为 None;draw 遇到它视为接线错误
     bind_group: Option<wgpu::BindGroup>,
     globals_buf: wgpu::Buffer,
+    globals_stride: usize,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
+    /// 已绑定图集的快速短路键 `(identity, version, revision, width, height)`。
+    bound_atlas_key: Option<(u64, u64, u64, u32, u32)>,
     /// Most recently bound content revision (diagnostic only).
     atlas_revision: u64,
     /// Actual queue.write_texture atlas uploads, excluding fallback setup.
@@ -155,12 +167,17 @@ pub struct Renderer {
     bg_sampler: wgpu::Sampler,
     /// #77 当前背景参数(写 globals 的缓存)
     bg_param: [f32; 4],
-    /// 帧目标(T05 分批绘制):begin_frame 建立,end_frame 呈现并取空。
-    /// 分批期间持视图与呈现句柄;每批独立 encoder+submit(顶点缓冲逐批
-    /// 覆写,同批内引用一致——合并 submit 会让先批画到后批内容)。
+    /// 帧目标(单 Pass 合批绘制):begin_frame 建立,draw_batch 记录到暂存缓冲,
+    /// end_frame 一次性上传 + 单 RenderPass + 单次 queue.submit 后呈现。
     frame: Option<FrameTarget>,
     /// 帧视口尺寸(scissor 钳制用)
     frame_extent: (u32, u32),
+    /// 单帧动态 uniform 暂存(按 globals_stride 对齐,帧间复用容量)
+    frame_globals: Vec<u8>,
+    /// 单帧全批实例暂存(帧间复用容量)
+    frame_instances: Vec<CellInstance>,
+    /// 单帧待提交 draw 调用队列(帧间复用容量)
+    frame_draws: Vec<PendingDraw>,
 }
 
 /// One process-wide nonblocking retirement pump also services GPU shells which
@@ -293,15 +310,14 @@ impl Renderer {
         );
         let device = &ctx.device;
 
-        let globals_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let globals_align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
+        let globals_size = std::mem::size_of::<Globals>();
+        let globals_stride = globals_size.div_ceil(globals_align) * globals_align;
+        let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
-            contents: cast_slice(&[Globals {
-                viewport: [1.0, 1.0],
-                atlas_size: [1.0, 1.0],
-                bg: [0.0, 1.0, 1.0, 0.0],
-                pane_tint: [0.0, 0.0, 0.0, 1.0],
-            }]),
+            size: (globals_stride * GLOBALS_SLOTS) as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
         let instance_capacity = INSTANCE_CAPACITY;
         let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -318,8 +334,8 @@ impl Renderer {
                     visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(globals_size as u64),
                     },
                     count: None,
                 },
@@ -485,8 +501,10 @@ impl Renderer {
             bgl,
             bind_group: None,
             globals_buf,
+            globals_stride,
             instance_buf,
             instance_capacity,
+            bound_atlas_key: None,
             atlas_revision: 0,
             atlas_uploads: 0,
             atlas_texture: None,
@@ -512,6 +530,9 @@ impl Renderer {
             bg_param: [0.0, 1.0, 1.0, 0.0],
             frame: None,
             frame_extent: (0, 0),
+            frame_globals: Vec::with_capacity(globals_stride * 4),
+            frame_instances: Vec::with_capacity(INSTANCE_CAPACITY),
+            frame_draws: Vec::with_capacity(8),
         })
     }
 
@@ -524,8 +545,10 @@ impl Renderer {
     /// Release byte leases even when the app must deliberately forget the driver
     /// shell. Submitted textures and the fallback remain charged until work_done.
     pub fn release_atlas_resources(&mut self) {
+        self.flush_pending_draws();
         self.atlas_texture = None;
         self.bind_group = None;
+        self.bound_atlas_key = None;
         for (_, resource) in std::mem::take(&mut self.atlas_cache) {
             self.retire_atlas(resource);
         }
@@ -600,24 +623,49 @@ impl Renderer {
     /// Cached textures survive pane switches; append-only growth copies old GPU
     /// texels, then uploads only changes after that texture's committed revision.
     pub fn set_atlas(&mut self, atlas: &GlyphAtlas) {
+        let id = atlas.identity();
+        let key = (
+            id,
+            atlas.version(),
+            atlas.revision(),
+            atlas.width(),
+            atlas.height(),
+        );
+        // 热点快路径:同一图集且版本/修订/尺寸未变、且无已死图集待回收时直接短路,
+        // 消除每批/每帧冗余的 device.poll、Vec 扫描与 HashMap 拆装。
+        if !self.atlas_degraded
+            && self.bind_group.is_some()
+            && self.bound_atlas_key == Some(key)
+            && self.atlas_cache.values().all(|r| r.life.strong_count() > 0)
+        {
+            self.atlas_tick += 1;
+            if let Some(res) = self.atlas_cache.get_mut(&id) {
+                res.touched = self.atlas_tick;
+            }
+            self.atlas_stats.cache_hits += 1;
+            return;
+        }
         let _ = self.device.poll(wgpu::PollType::Poll);
         self.atlas_tick += 1;
         self.atlas_revision = atlas.revision();
         // Drop active clones before evicting so permits track live ownership.
         self.atlas_texture = None;
         self.bind_group = None;
+        self.bound_atlas_key = None;
         let dead: Vec<_> = self
             .atlas_cache
             .iter()
             .filter(|(_, r)| r.life.strong_count() == 0)
             .map(|(&id, _)| id)
             .collect();
+        if !dead.is_empty() {
+            self.flush_pending_draws();
+        }
         for id in dead {
             if let Some(resource) = self.atlas_cache.remove(&id) {
                 self.retire_atlas(resource);
             }
         }
-        let id = atlas.identity();
         let mut old = self.atlas_cache.remove(&id);
         let size = wgpu::Extent3d {
             width: atlas.width(),
@@ -634,7 +682,11 @@ impl Renderer {
             let valid_size = atlas.width() <= self.max_atlas_dimension()
                 && atlas.height() <= self.max_atlas_dimension();
             let mut permits = valid_size.then(|| self.reserve_atlas(bytes)).flatten();
-            while permits.is_none() && self.evict_atlas() {
+            while permits.is_none() {
+                self.flush_pending_draws();
+                if !self.evict_atlas() {
+                    break;
+                }
                 permits = valid_size.then(|| self.reserve_atlas(bytes)).flatten();
             }
             // Only quota pressure waits; warm pane switches never synchronise.
@@ -645,6 +697,7 @@ impl Renderer {
             }
             if permits.is_none() {
                 if let Some(previous) = old.take() {
+                    self.flush_pending_draws();
                     self.retire_atlas(previous);
                 }
                 let _ = self.device.poll(wgpu::PollType::Poll);
@@ -725,6 +778,7 @@ impl Renderer {
             }
         };
         if let Some(previous) = old.take() {
+            self.flush_pending_draws();
             self.retire_atlas(previous);
         }
         self.atlas_degraded = false;
@@ -747,6 +801,7 @@ impl Renderer {
         resource.touched = self.atlas_tick;
         self.atlas_texture = Some(resource.texture.clone());
         self.bind_group = resource.bind_group.clone();
+        self.bound_atlas_key = Some(key);
         self.atlas_cache.insert(id, resource);
     }
     fn upload_atlas_rect(
@@ -821,7 +876,11 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
-                    resource: self.globals_buf.as_entire_binding(),
+                    resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                        buffer: &self.globals_buf,
+                        offset: 0,
+                        size: std::num::NonZeroU64::new(std::mem::size_of::<Globals>() as u64),
+                    }),
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
@@ -902,6 +961,8 @@ impl Renderer {
 
     /// #77 bg 变更后重建 bind group(用已存图集 view 与共享 glyph_sampler)
     fn rebind_after_bg(&mut self) {
+        self.flush_pending_draws();
+        self.bound_atlas_key = None;
         for resource in self.atlas_cache.values_mut() {
             resource.bind_group = None;
         }
@@ -986,6 +1047,7 @@ impl Renderer {
     }
 
     /// Fade a pane's final pixels into the terminal clear color.
+    /// 批数据追加到单帧暂存缓冲,在 `end_frame` 合并为单 RenderPass + 单次 submit。
     pub fn draw_batch_with_opacity(
         &mut self,
         instances: &[CellInstance],
@@ -995,13 +1057,16 @@ impl Renderer {
         if self.frame.is_none() {
             return; // 未 begin_frame:静默丢批(与旧 draw 空帧同哲学)
         }
+        if self.frame_draws.len() >= GLOBALS_SLOTS {
+            self.flush_pending_draws();
+        }
         // set_atlas 之前画是接线错误(T7 起先 set_atlas 再画)
         let bind_group = self
             .bind_group
             .clone()
             .expect("set_atlas() must be called before draw_batch()");
-        // globals 随批更新:atlas_size 是像素 UV 的归一化分母,分屏各
-        // pane 图集尺寸可以不同,不能用帧首一次写入
+        // globals 随批写入独立动态槽位:atlas_size/opacity 可逐批变化,
+        // 同帧内多 pane + strip 合并为单次 RenderPass 提交。
         let atlas_w = self
             .atlas_texture
             .as_ref()
@@ -1013,34 +1078,67 @@ impl Renderer {
             .map(|t| t.height() as f32)
             .unwrap_or(1.0);
         let (vp_w, vp_h) = self.frame_extent;
-        self.queue.write_buffer(
-            &self.globals_buf,
-            0,
-            cast_slice(&[Globals {
-                viewport: [vp_w as f32, vp_h as f32],
-                atlas_size: [atlas_w, atlas_h],
-                bg: self.bg_param,
-                pane_tint: [
-                    self.clear_color.r as f32,
-                    self.clear_color.g as f32,
-                    self.clear_color.b as f32,
-                    opacity,
-                ],
-            }]),
-        );
-        self.upload_instances(instances);
+        let globals = Globals {
+            viewport: [vp_w as f32, vp_h as f32],
+            atlas_size: [atlas_w, atlas_h],
+            bg: self.bg_param,
+            pane_tint: [
+                self.clear_color.r as f32,
+                self.clear_color.g as f32,
+                self.clear_color.b as f32,
+                opacity,
+            ],
+        };
+        let globals_offset = self.frame_globals.len() as u32;
+        let g_bytes = cast_slice(std::slice::from_ref(&globals));
+        self.frame_globals.extend_from_slice(g_bytes);
+        if self.globals_stride > g_bytes.len() {
+            self.frame_globals
+                .resize(globals_offset as usize + self.globals_stride, 0);
+        }
+        let start = self.frame_instances.len() as u32;
+        self.frame_instances.extend_from_slice(instances);
+        let end = self.frame_instances.len() as u32;
+        self.frame_draws.push(PendingDraw {
+            bind_group,
+            globals_offset,
+            instances: start..end,
+            scissor,
+        });
+    }
+
+    /// 把已攒批的 draws 一次性上传并合并进单次 RenderPass + queue.submit。
+    fn flush_pending_draws(&mut self) {
+        if self.frame.is_none() || self.frame_draws.is_empty() {
+            return;
+        }
+        let (vp_w, vp_h) = self.frame_extent;
+        self.queue
+            .write_buffer(&self.globals_buf, 0, &self.frame_globals);
+        if !self.frame_instances.is_empty() {
+            let bytes = cast_slice(&self.frame_instances);
+            if bytes.len() > self.instance_capacity * std::mem::size_of::<CellInstance>() {
+                let new_capacity = self.frame_instances.len().max(self.instance_capacity * 2);
+                self.instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("instances"),
+                    size: (new_capacity * std::mem::size_of::<CellInstance>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                self.instance_capacity = new_capacity;
+            }
+            self.queue.write_buffer(&self.instance_buf, 0, bytes);
+        }
         let cleared = self.frame.as_ref().map(|f| f.cleared).unwrap_or(false);
         let load = if cleared {
             wgpu::LoadOp::Load
         } else {
-            // 全量重绘,但客户区非 8/16 整数倍时右/下边缘不足一格的像素
-            // 露清屏色 —— 背景色使其融入
             wgpu::LoadOp::Clear(self.clear_color)
         };
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("frame batch"),
+                label: Some("frame"),
             });
         {
             let view = self.frame.as_ref().map(|f| &f.view).unwrap();
@@ -1061,28 +1159,39 @@ impl Renderer {
                 multiview_mask: None,
             });
             pass.set_pipeline(&self.pipeline);
-            pass.set_bind_group(0, &bind_group, &[]);
             pass.set_vertex_buffer(0, self.instance_buf.slice(..));
-            if let Some((sx, sy, sw, sh)) = scissor {
-                // 钳制到视口(wgpu 校验要求 scissor 完整落在附件内)
-                let x = sx.min(vp_w.saturating_sub(1));
-                let y = sy.min(vp_h.saturating_sub(1));
-                let w = sw.min(vp_w - x);
-                let h = sh.min(vp_h - y);
-                if w > 0 && h > 0 {
-                    pass.set_scissor_rect(x, y, w, h);
+            for draw in &self.frame_draws {
+                pass.set_bind_group(0, &draw.bind_group, &[draw.globals_offset]);
+                if let Some((sx, sy, sw, sh)) = draw.scissor {
+                    let x = sx.min(vp_w.saturating_sub(1));
+                    let y = sy.min(vp_h.saturating_sub(1));
+                    let w = sw.min(vp_w - x);
+                    let h = sh.min(vp_h - y);
+                    if w > 0 && h > 0 {
+                        pass.set_scissor_rect(x, y, w, h);
+                    } else {
+                        continue;
+                    }
+                } else if vp_w > 0 && vp_h > 0 {
+                    pass.set_scissor_rect(0, 0, vp_w, vp_h);
+                }
+                if !draw.instances.is_empty() {
+                    pass.draw(0..6, draw.instances.clone());
                 }
             }
-            pass.draw(0..6, 0..instances.len() as u32);
         }
         self.queue.submit([encoder.finish()]);
         if let Some(f) = self.frame.as_mut() {
             f.cleared = true;
         }
+        self.frame_globals.clear();
+        self.frame_instances.clear();
+        self.frame_draws.clear();
     }
 
-    /// 结束一帧:全空帧也要保证清屏(否则呈现陈旧内容),随后呈现。
+    /// 结束一帧:先冲刷全部合批 draws;全空帧也要保证清屏(否则呈现陈旧内容),随后呈现。
     pub fn end_frame(&mut self) {
+        self.flush_pending_draws();
         let Some(mut target) = self.frame.take() else {
             return;
         };
@@ -1116,22 +1225,6 @@ impl Renderer {
             // wgpu 30:present 移到了 Queue 上
             self.queue.present(frame);
         }
-    }
-
-    fn upload_instances(&mut self, instances: &[CellInstance]) {
-        let bytes = cast_slice(instances);
-        if bytes.len() > self.instance_capacity * std::mem::size_of::<CellInstance>() {
-            // 几何扩容:拖拽放大时 cell 数单调递增,按精确大小重建会逐帧分配
-            let new_capacity = instances.len().max(self.instance_capacity * 2);
-            self.instance_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("instances"),
-                size: (new_capacity * std::mem::size_of::<CellInstance>()) as u64,
-                usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            self.instance_capacity = new_capacity;
-        }
-        self.queue.write_buffer(&self.instance_buf, 0, bytes);
     }
 }
 

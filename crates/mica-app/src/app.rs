@@ -234,6 +234,10 @@ thread_local! {
     /// 整段路径选区缩回点击处半截;真正拖离 >4px 即解除并允许继续扩选。
     static DBLCLK_SPAN_POS: std::cell::Cell<Option<(i32, i32)>> =
         const { std::cell::Cell::new(None) };
+    /// 拖选去重缓存:仅当 `(pane_id, point, side)` 真正变化时才标脏并重绘,
+    /// 避免 500-1000Hz 高回报率鼠标在同格内微移引发同步全屏重绘风暴。
+    static LAST_DRAG_SEL_PT: std::cell::Cell<Option<(u64, Point, Side)>> =
+        const { std::cell::Cell::new(None) };
     /// 边缘滚动定时器(id 9)武装标记:Win32 对同 ID 重复 SetTimer 会把
     /// 倒计时清零重置——拖选中鼠标在窗外微动(高回报率鼠标 1-8ms/帧)
     /// 会持续重置 40ms 节拍导致定时器饥饿("动着不滚,手停才滚"),
@@ -355,6 +359,10 @@ pub(crate) struct Terminal<R = DwriteRouter> {
     /// 强制全量重建。Term::resize 自身会标 full,但那属于上游实现细节,
     /// 几何失配必须显式钉死在本层
     force_full: bool,
+    /// 光标闪烁单行标脏:500ms 闪烁仅重建光标所在行,免整屏重建
+    blink_dirty: bool,
+    /// 内容代号(每次 feed/resize 递增):供 WM_MOUSEMOVE 悬停路径同格缓存判鲜
+    content_gen: u64,
 }
 
 /// #88 关闭标签的恢复元数据(首个 pane;多 pane 标签重开为单 pane——
@@ -454,16 +462,9 @@ pub(crate) fn spawn_qt_forwarder(
     std::thread::Builder::new()
         .name("qt-forwarder".into())
         .spawn(move || {
-            use mica_core::pty::RecvEvent;
-            loop {
-                match reader.recv_event(Duration::from_millis(200)) {
-                    RecvEvent::Data(chunk) => {
-                        if backlog.push(epoch, &chunk).is_err() {
-                            return;
-                        }
-                    }
-                    RecvEvent::Timeout => {} /* 唤醒重试由 monitor 专职 */
-                    RecvEvent::Closed => return,
+            while let Some(chunk) = reader.recv_block() {
+                if backlog.push(epoch, &chunk).is_err() {
+                    return;
                 }
             }
         })
@@ -999,6 +1000,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             MOUSE_DOWN.with(|m| m.set(true));
             DBLCLK_SPAN_POS.with(|p| p.set(None));
+            LAST_DRAG_SEL_PT.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
             draw_frame();
             LRESULT(0)
@@ -1118,8 +1120,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 DBLCLK_SPAN_POS.with(|p| p.set(None));
             }
-            // 拖选在焦点 pane 内(坐标相对 pane 原点)
+            // 拖选在焦点 pane 内(坐标相对 pane 原点):仅当目标格或侧边真正变化时
+            // 才触发 selection_update + 重绘,消除高回报率鼠标的冗余同步全屏重绘
             let rects = active_pane_rects();
+            let mut sel_changed = false;
             TABS.with(|tabs| {
                 let mut guard = tabs.borrow_mut();
                 let Some(tab) = guard.get_mut(ACTIVE.get()) else {
@@ -1139,8 +1143,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         offset,
                         t.rows as usize,
                     );
-                    t.term.selection_update(point, side);
-                    t.force_full = true;
+                    let next = Some((pid, point, side));
+                    if LAST_DRAG_SEL_PT.with(|p| p.replace(next)) != next {
+                        t.term.selection_update(point, side);
+                        t.force_full = true;
+                        sel_changed = true;
+                    }
                 }
             });
             // 拖选边缘自动滚动:光标悬到焦点 pane 上/下边缘外才武装
@@ -1160,7 +1168,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     disarm_edge_scroll(hwnd);
                 }
             }
-            draw_frame();
+            if sel_changed {
+                draw_frame();
+            }
             LRESULT(0)
         }
         WM_MOUSEHOVER => {
@@ -1223,6 +1233,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_MOUSELEAVE => {
             // TrackMouseEvent TME_LEAVE 投递(675,本地声明——windows-rs 未收录)
             HOVER_ARMED.with(|a| a.set(false));
+            clear_hover_path_cache();
             let had = HOVER_URL.with(|h| h.borrow_mut().take().is_some());
             let path_had = HOVER_PATH.with(|h| h.borrow_mut().take().is_some());
             let tip_had = HOVER_TAB_TIP.with(|h| h.borrow_mut().take().is_some());
@@ -1323,6 +1334,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             MOUSE_DOWN.with(|m| m.set(false));
             DBLCLK_SPAN_POS.with(|p| p.set(None));
+            LAST_DRAG_SEL_PT.with(|p| p.set(None));
             // 松手必停:边缘自动滚动定时器立刻解除,不留惯性
             disarm_edge_scroll(hwnd);
             // 拖拽换序提交:被拖标签从原位拔出插入目标槽,活跃跟过去
@@ -1436,12 +1448,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
             }
             MOUSE_DOWN.with(|m| m.set(true));
-            DBLCLK_SPAN_POS.with(|p| p.set(None));
+            LAST_DRAG_SEL_PT.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
             draw_frame();
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
+            clear_hover_path_cache();
             HOVER_PATH.with(|h| h.borrow_mut().take());
             HOVER_URL.with(|h| h.borrow_mut().take());
             // 高位有符号 delta,120/格;WT 惯例 3 行/格(=delta/40)。
@@ -1613,6 +1626,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 if let Some(bytes) = bytes {
                     t.term.feed(&bytes);
+                    t.content_gen = t.content_gen.wrapping_add(1);
                 }
                 flush_input(t);
 
@@ -1811,15 +1825,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 1 => {
-                    // 光标闪烁(D20):翻相位,只重绘(光标行在 damage 里自然带出;
-                    // 无输入时 term 脏区为空,force_full 兜底成本可接受——闪烁期
-                    // 本来就是持续重绘)
+                    // 光标闪烁(D20):翻相位,仅标脏光标所在行(免整屏 rebuild)
                     BLINK_PHASE.with(|p| p.set(!p.get()));
                     TABS.with(|tabs| {
                         if let Some(t) = tabs.borrow_mut().get_mut(ACTIVE.get())
                             && let Some(p) = t.active_pane()
                         {
-                            p.force_full = true;
+                            p.blink_dirty = true;
                         }
                     });
                     draw_frame();

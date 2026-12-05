@@ -268,6 +268,8 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
         rows,
         row_insts: Vec::new(),
         force_full: true,
+        blink_dirty: false,
+        content_gen: 0,
         shell: shell_command,
         exited: None,
         strip_router: None,

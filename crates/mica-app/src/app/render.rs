@@ -257,25 +257,26 @@ pub(super) fn draw_frame() {
         };
         active.dirty = false;
         // UIA Name 快照(M5c/T2):Narrator 随时可读;仅标签数或活跃标题
-        // 变化才重写(P2-1:免每帧 format)
-        if let Ok(mut name) = uia::UIA_NAME.lock() {
-            let (count, summary) = TITLE_SNAP.with(|s| {
-                let snap = s.borrow();
-                (
-                    snap.len(),
-                    snap.get(ACTIVE.get())
-                        .map(|(t, _)| t.clone())
-                        .unwrap_or_default(),
-                )
-            });
-            UIA_SNAP.with(|s| {
-                let mut snap = s.borrow_mut();
-                if snap.0 != count || snap.1 != summary {
-                    *name = format!("Mica,{count} 个标签,{summary}");
-                    *snap = (count, summary);
+        // 变化才锁互斥量并重写(零每帧 String 克隆/format)
+        TITLE_SNAP.with(|s| {
+            let snap = s.borrow();
+            let count = snap.len();
+            let summary = snap
+                .get(ACTIVE.get())
+                .map(|(t, _)| t.as_str())
+                .unwrap_or("");
+            UIA_SNAP.with(|u| {
+                let mut prev = u.borrow_mut();
+                if prev.0 != count || prev.1 != summary {
+                    if let Ok(mut name) = uia::UIA_NAME.lock() {
+                        *name = format!("Mica,{count} 个标签,{summary}");
+                    }
+                    prev.0 = count;
+                    prev.1.clear();
+                    prev.1.push_str(summary);
                 }
             });
-        }
+        });
 
         // ---- T7 分屏渲染:客户区(减 strip)按布局树切给各 pane,逐 pane
         // build(各自己的 damage/router/光标)+ 实例偏移 pane 矩形;strip 文字走焦点 pane 的图集。
@@ -350,11 +351,25 @@ pub(super) fn draw_frame() {
                 t.last_atlas_ver = ver;
                 t.force_full = true;
             }
+            let blink_dirty = std::mem::take(&mut t.blink_dirty);
             let damage = if std::mem::take(&mut t.force_full) {
                 let _ = t.term.take_damage(); // last_cursor 旋转契约
                 Damage::Full
             } else {
-                t.term.take_damage()
+                match t.term.take_damage() {
+                    Damage::Full => Damage::Full,
+                    Damage::Lines(mut lines) => {
+                        if blink_dirty
+                            && t.term.display_offset() == 0
+                            && let Ok(cursor_line) =
+                                usize::try_from(t.term.grid().cursor.point.line.0)
+                            && !lines.contains(&cursor_line)
+                        {
+                            lines.push(cursor_line);
+                        }
+                        Damage::Lines(lines)
+                    }
+                }
             };
             let display_offset = t.term.display_offset();
             let selection = t.term.selection_range();
@@ -530,55 +545,42 @@ pub(super) fn draw_frame() {
                 .map(|(t, active)| (t.as_str(), *active))
                 .collect();
             STRIP_CACHE.with(|cache| {
-                strip_buf.extend_from_slice(
-                    cache.borrow_mut().get(
-                        &titles,
-                        strip_r,
-                        hint_r,
-                        &ui_m,
-                        &t.palette,
-                        &sm,
-                        mica_render::frame::StripExtras {
-                            drop_slot: tab_drag::drop_slot(),
-                            window_title: lock.clone().or_else(|| t.term.cwd().map(str::to_owned)),
-                            tab_colors,
-                            tab_badges,
-                            tab_shortcuts: tab_shortcuts(titles.len()),
-                            exit_dot,
-                            caption_x: Some(area_w - 3.0 * sm.caption_w),
-                            layout: mica_render::frame::StripLayout {
-                                tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
-                            },
-                            pane_exit,
-                            hover: HOVER_STRIP.with(std::cell::Cell::get),
-                            zoomed: SHARED_HWND
-                                .with(|h| {
-                                    h.borrow()
-                                        .as_ref()
-                                        .and_then(|s| *s.lock().unwrap_or_else(|e| e.into_inner()))
-                                })
-                                .is_some_and(|v| unsafe {
-                                    windows::Win32::UI::WindowsAndMessaging::IsZoomed(
-                                        windows::Win32::Foundation::HWND(v as _),
-                                    )
-                                    .as_bool()
-                                }),
-                            focus: FOCUS_PHASE.with(std::cell::Cell::get),
-                            capsule_dx: capsule_dx_now(),
-                            drag: DRAG_TAB.with(std::cell::Cell::get).map(|i| {
-                                (
-                                    i,
-                                    DRAG_SLOT.with(std::cell::Cell::get),
-                                    DRAG_X.with(std::cell::Cell::get),
-                                )
-                            }),
-                            tab_dx: TAB_DX.with(|d| d.borrow().clone()),
-                            new_tab: super::strip::new_tab_progress(),
-                            close_tab: super::strip::close_tab_progress(),
+                strip_buf.extend_from_slice(cache.borrow_mut().get(
+                    &titles,
+                    strip_r,
+                    hint_r,
+                    &ui_m,
+                    &t.palette,
+                    &sm,
+                    mica_render::frame::StripExtras {
+                        drop_slot: tab_drag::drop_slot(),
+                        window_title: lock.clone().or_else(|| t.term.cwd().map(str::to_owned)),
+                        tab_colors,
+                        tab_badges,
+                        tab_shortcuts: tab_shortcuts(titles.len()),
+                        exit_dot,
+                        caption_x: Some(area_w - 3.0 * sm.caption_w),
+                        layout: mica_render::frame::StripLayout {
+                            tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
                         },
-                        atlas_key,
-                    ),
-                )
+                        pane_exit,
+                        hover: HOVER_STRIP.with(std::cell::Cell::get),
+                        zoomed: WINDOW_MAXIMIZED.get(),
+                        focus: FOCUS_PHASE.with(std::cell::Cell::get),
+                        capsule_dx: capsule_dx_now(),
+                        drag: DRAG_TAB.with(std::cell::Cell::get).map(|i| {
+                            (
+                                i,
+                                DRAG_SLOT.with(std::cell::Cell::get),
+                                DRAG_X.with(std::cell::Cell::get),
+                            )
+                        }),
+                        tab_dx: TAB_DX.with(|d| d.borrow().clone()),
+                        new_tab: super::strip::new_tab_progress(),
+                        close_tab: super::strip::close_tab_progress(),
+                    },
+                    atlas_key,
+                ))
             });
         });
         // D28 hover 气泡:悬停链接的 URI overlay(锚点在 WM_MOUSEHOVER 记录)
@@ -686,6 +688,9 @@ pub(super) fn draw_frame() {
                     ];
                     let ink_dark = [0.05, 0.05, 0.05, 0.0];
                     for batch in pane_batches.iter_mut() {
+                        if batch.pane_id != focused_pane_id {
+                            continue;
+                        }
                         let batch_insts = &mut batch.insts;
                         for inst in batch_insts.iter_mut() {
                             let (ix, iy, iw, ih) = (

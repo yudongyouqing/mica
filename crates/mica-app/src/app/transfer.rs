@@ -40,6 +40,8 @@ impl<R> TabState<R> {
                     row_insts: _,
                     last_atlas_ver: _,
                     force_full: _,
+                    blink_dirty: _,
+                    content_gen: _,
                 } = p.terminal;
                 PaneState {
                     id: p.id,
@@ -70,6 +72,8 @@ impl<R> TabState<R> {
                         last_atlas_ver: 0,
                         row_insts: Vec::new(),
                         force_full: true,
+                        blink_dirty: false,
+                        content_gen: 0,
                     },
                 }
             })

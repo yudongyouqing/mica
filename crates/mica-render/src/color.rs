@@ -16,17 +16,24 @@ pub(crate) fn mix(from: [u8; 3], to: [u8; 3], amount: f32) -> [u8; 3] {
     })
 }
 
-/// #90 WCAG 相对亮度(sRGB 简化线性化)
-pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
-    let c = |v: u8| {
-        let s = f32::from(v) / 255.0;
+/// 256 项 sRGB → 线性亮度查表,避免热路径每格重复调用 `f32::powf(2.4)`。
+static SRGB_LINEAR_LUT: std::sync::LazyLock<[f32; 256]> = std::sync::LazyLock::new(|| {
+    std::array::from_fn(|i| {
+        let s = i as f32 / 255.0;
         if s <= 0.03928 {
             s / 12.92
         } else {
             ((s + 0.055) / 1.055).powf(2.4)
         }
-    };
-    0.2126 * c(rgb[0]) + 0.7152 * c(rgb[1]) + 0.0722 * c(rgb[2])
+    })
+});
+
+/// #90 WCAG 相对亮度(sRGB 简化线性化,与逐通道 powf 逐位等价)
+pub fn relative_luminance(rgb: [u8; 3]) -> f32 {
+    let lut = &*SRGB_LINEAR_LUT;
+    0.2126 * lut[usize::from(rgb[0])]
+        + 0.7152 * lut[usize::from(rgb[1])]
+        + 0.0722 * lut[usize::from(rgb[2])]
 }
 
 /// Resolve terminal colors from the theme, including the separate dim names.
