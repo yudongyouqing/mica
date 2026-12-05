@@ -955,15 +955,11 @@ fn qt_draw(st: &mut QtState) {
         let label = format!("[exit {code}] 会话已结束——按热键收起,再按即重开");
         let w = st.config.width as f32;
         let h = t.metrics.line_height;
-        let c = |v: u8| v as f32 / 255.0;
-        let bg = [c(slot.r), c(slot.g), c(slot.b), 0.0];
-        let fg = [1.0, 1.0, 1.0, 0.0];
-        instances.push(mica_render::frame::CellInstance {
-            pos_uv: [0.0, 0.0, 0.0, 0.0],
-            size_uv: [w, h, 0.0, 0.0],
-            fg: bg,
-            bg,
-        });
+        let bg = mica_render::frame::CellInstance::pack_rgb([slot.r, slot.g, slot.b]);
+        let fg = mica_render::frame::CellInstance::pack_rgb([255, 255, 255]);
+        instances.push(mica_render::frame::CellInstance::solid(
+            0.0, 0.0, w, h, bg, bg,
+        ));
         let mut x = 4.0;
         for ch in label.chars() {
             let g = <DwriteRouter as mica_render::font::router::GlyphRouter>::route(
@@ -972,12 +968,16 @@ fn qt_draw(st: &mut QtState) {
                 mica_render::font::GlyphStyle::PLAIN,
             );
             if g.size_px[0] > 0.0 {
-                instances.push(mica_render::frame::CellInstance {
-                    pos_uv: [x + g.offset_px[0], g.offset_px[1], g.uv[0], g.uv[1]],
-                    size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                    fg: mica_render::frame::glyph_tint(fg, g.color),
+                instances.push(mica_render::frame::CellInstance::glyph(
+                    x + g.offset_px[0],
+                    g.offset_px[1],
+                    g.size_px[0],
+                    g.size_px[1],
+                    g.uv,
+                    fg,
                     bg,
-                });
+                    g.color,
+                ));
             }
             x += t.metrics.cell_width;
         }

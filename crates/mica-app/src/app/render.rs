@@ -414,19 +414,16 @@ pub(super) fn draw_frame() {
                 )
             {
                 let c = t.palette.colors[12];
-                let color = [
-                    c.r as f32 / 255.0,
-                    c.g as f32 / 255.0,
-                    c.b as f32 / 255.0,
-                    0.0,
-                ];
+                let color = mica_render::frame::CellInstance::pack_rgb([c.r, c.g, c.b]);
                 let h = hl.h.min(2.0);
-                insts.push(mica_render::frame::CellInstance {
-                    pos_uv: [hl.x - rect.x, hl.y - rect.y + hl.h - h, 0.0, 0.0],
-                    size_uv: [hl.w, h, 0.0, 0.0],
-                    fg: color,
-                    bg: color,
-                });
+                insts.push(mica_render::frame::CellInstance::solid(
+                    hl.x - rect.x,
+                    hl.y - rect.y + hl.h - h,
+                    hl.w,
+                    h,
+                    color,
+                    color,
+                ));
             }
             let (sx, sy, sw, sh_r) = pane_scissor(rect, (area_w, area_h), sh);
             pane_batches.push(PaneBatch {
@@ -497,45 +494,31 @@ pub(super) fn draw_frame() {
             return; // 惰性建失败:本帧放弃,下帧重试
         };
         let ui_m = strip_r.metrics();
-        let channel = |bg: u8, fg: u8| (f32::from(bg) * 0.86 + f32::from(fg) * 0.14) / 255.0;
+        let channel = |bg: u8, fg: u8| ((u16::from(bg) * 86 + u16::from(fg) * 14 + 50) / 100) as u8;
         let (bg, fg) = (t.palette.bg, t.palette.fg);
-        let line = [
+        let line = mica_render::frame::CellInstance::pack_rgb([
             channel(bg.r, fg.r),
             channel(bg.g, fg.g),
             channel(bg.b, fg.b),
-            0.0,
-        ];
+        ]);
         strip_buf.clear();
         strip_buf.extend(
             dividers
                 .into_iter()
-                .map(|r| mica_render::frame::CellInstance {
-                    pos_uv: [r.x, r.y, 0.0, 0.0],
-                    size_uv: [r.w, r.h, 0.0, 0.0],
-                    fg: line,
-                    bg: line,
-                }),
+                .map(|r| mica_render::frame::CellInstance::solid(r.x, r.y, r.w, r.h, line, line)),
         );
         if rects.len() > 1
             && let Some((_, rect)) = rects.iter().find(|(id, _)| *id == focused_pane_id)
         {
-            let ink = [
-                f32::from(fg.r) / 255.0,
-                f32::from(fg.g) / 255.0,
-                f32::from(fg.b) / 255.0,
-                0.0,
-            ];
-            strip_buf.push(mica_render::frame::CellInstance {
-                pos_uv: [rect.x, rect.y, 0.0, 0.0],
-                size_uv: [
-                    (2.0 * sm.k).min(rect.w),
-                    t.metrics.line_height.min(rect.h),
-                    0.0,
-                    0.0,
-                ],
-                fg: ink,
-                bg: ink,
-            });
+            let ink = mica_render::frame::CellInstance::pack_rgb([fg.r, fg.g, fg.b]);
+            strip_buf.push(mica_render::frame::CellInstance::solid(
+                rect.x,
+                rect.y,
+                (2.0 * sm.k).min(rect.w),
+                t.metrics.line_height.min(rect.h),
+                ink,
+                ink,
+            ));
         }
         let atlas_key = {
             let a = strip_r.atlas();
@@ -647,23 +630,10 @@ pub(super) fn draw_frame() {
                 t.palette.colors[3].g,
                 t.palette.colors[3].b,
             ];
-            let mk_quad =
-                |x: f32, y: f32, w: f32, h: f32, c: [u8; 3]| mica_render::frame::CellInstance {
-                    pos_uv: [x, y, 0.0, 0.0],
-                    size_uv: [w, h, 0.0, 0.0],
-                    fg: [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        0.0,
-                    ],
-                    bg: [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        0.0,
-                    ],
-                };
+            let mk_quad = |x: f32, y: f32, w: f32, h: f32, c: [u8; 3]| {
+                let p = mica_render::frame::CellInstance::pack_rgb(c);
+                mica_render::frame::CellInstance::solid(x, y, w, h, p, p)
+            };
             let pane_rect = rects
                 .iter()
                 .find(|(id, _)| *id == focused_pane_id)
@@ -700,13 +670,8 @@ pub(super) fn draw_frame() {
                         }
                     });
                     if let Some((hx, hy, hw, hh)) = cur_rect {
-                        let hl_cur = [
-                            yellow[0] as f32 / 255.0,
-                            yellow[1] as f32 / 255.0,
-                            yellow[2] as f32 / 255.0,
-                            0.0,
-                        ];
-                        let ink_dark = [0.05, 0.05, 0.05, 0.0];
+                        let hl_cur = mica_render::frame::CellInstance::pack_rgb(yellow);
+                        let ink_dark = mica_render::frame::CellInstance::pack_rgb([13, 13, 13]);
                         // RLE 背景兼容:不原地改写合并后的 row.bg,在 overlay 层画精准黄色底块
                         // 并重绘命中区间内的字形(黑墨黄底),仅扫描焦点 pane 的字形段。
                         search_overlay.push(mk_quad(hx, hy, hw, hh, yellow));
@@ -716,17 +681,22 @@ pub(super) fn draw_frame() {
                             let [ox, oy] = batch.offset;
                             for inst in &batch.insts[batch.glyph_start..] {
                                 let (ix, iy, iw, ih) = (
-                                    inst.pos_uv[0] + ox,
-                                    inst.pos_uv[1] + oy,
-                                    inst.size_uv[0],
-                                    inst.size_uv[1],
+                                    inst.pos[0] + ox,
+                                    inst.pos[1] + oy,
+                                    inst.size[0],
+                                    inst.size[1],
                                 );
                                 if ix < hx + hw && ix + iw > hx && iy < hy + hh && iy + ih > hy {
                                     let mut copy = *inst;
-                                    copy.pos_uv[0] = ix;
-                                    copy.pos_uv[1] = iy;
-                                    if copy.size_uv[2] > 0.0 {
-                                        copy.fg = ink_dark;
+                                    copy.pos[0] = ix;
+                                    copy.pos[1] = iy;
+                                    if copy.is_glyph() {
+                                        copy.fg = mica_render::frame::glyph_tint(
+                                            ink_dark,
+                                            (copy.flags()
+                                                & mica_render::frame::INST_FLAG_COLOR_GLYPH)
+                                                != 0,
+                                        );
                                         copy.bg = hl_cur;
                                         search_overlay.push(copy);
                                     } else if ih <= 3.0 {
@@ -788,30 +758,20 @@ pub(super) fn draw_frame() {
                             break;
                         }
                         if g.size_px[0] > 0.0 {
-                            search_overlay.push(mica_render::frame::CellInstance {
-                                pos_uv: [
-                                    tx + g.offset_px[0],
-                                    ty + g.offset_px[1],
-                                    g.uv[0],
-                                    g.uv[1],
-                                ],
-                                size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                                fg: mica_render::frame::glyph_tint(
-                                    [
-                                        t.palette.fg.r as f32 / 255.0,
-                                        t.palette.fg.g as f32 / 255.0,
-                                        t.palette.fg.b as f32 / 255.0,
-                                        0.0,
-                                    ],
-                                    g.color,
-                                ),
-                                bg: [
-                                    bar_bg[0] as f32 / 255.0,
-                                    bar_bg[1] as f32 / 255.0,
-                                    bar_bg[2] as f32 / 255.0,
-                                    0.0,
-                                ],
-                            });
+                            search_overlay.push(mica_render::frame::CellInstance::glyph(
+                                tx + g.offset_px[0],
+                                ty + g.offset_px[1],
+                                g.size_px[0],
+                                g.size_px[1],
+                                g.uv,
+                                mica_render::frame::CellInstance::pack_rgb([
+                                    t.palette.fg.r,
+                                    t.palette.fg.g,
+                                    t.palette.fg.b,
+                                ]),
+                                mica_render::frame::CellInstance::pack_rgb(bar_bg),
+                                g.color,
+                            ));
                         }
                         tx += g.size_px[0].max(t.metrics.cell_width);
                     }

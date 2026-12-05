@@ -237,6 +237,9 @@ struct Shelf {
 
 /// Stable identity survives growth and generation changes. Layout only changes
 /// in prepare_frame, before any row/overlay instances are built.
+/// Mono coverage glyphs live in an R8 (1 byte/px) plane; COLR color glyphs live
+/// in a lazily allocated RGBA8 (4 bytes/px) plane so monochrome panes use 4× less
+/// CPU RAM, GPU VRAM, and texture upload bandwidth.
 pub struct GlyphAtlas {
     id: u64,
     life: Arc<()>,
@@ -245,6 +248,7 @@ pub struct GlyphAtlas {
     initial_height: u32,
     max_height: u32,
     max_bytes: usize,
+    /// R8 mono coverage pixels (`width * height` bytes, 1 B/px).
     data: Vec<u8>,
     permit: BytePermit,
     shelves: Vec<Shelf>,
@@ -257,6 +261,14 @@ pub struct GlyphAtlas {
     version: u64,
     revision: u64,
     dirty: VecDeque<(u64, Rect)>,
+    /// Lazy RGBA8 plane for COLR color glyphs (0 bytes until first ColorRgba insert).
+    color_width: u32,
+    color_height: u32,
+    color_data: Vec<u8>,
+    color_shelves: Vec<Shelf>,
+    color_index: Vec<AtlasEntry>,
+    color_revision: u64,
+    color_dirty: VecDeque<(u64, Rect)>,
     exhausted: bool,
     last_limit_log: Option<std::time::Instant>,
     recovery_key: Option<u64>,
@@ -283,8 +295,8 @@ impl GlyphAtlas {
             width <= 8192 && height <= 8192,
             "atlas initial dimensions exceed portable device limit"
         );
-        let bytes =
-            Self::byte_len(width, height).ok_or_else(|| anyhow::anyhow!("atlas size overflow"))?;
+        let bytes = Self::mono_byte_len(width, height)
+            .ok_or_else(|| anyhow::anyhow!("atlas size overflow"))?;
         anyhow::ensure!(bytes <= max_bytes, "atlas initial pane budget exceeded");
         let permit = budget
             .reserve(bytes)
@@ -317,6 +329,13 @@ impl GlyphAtlas {
             version: 0,
             revision: 0,
             dirty: VecDeque::new(),
+            color_width: 0,
+            color_height: 0,
+            color_data: Vec::new(),
+            color_shelves: Vec::new(),
+            color_index: Vec::new(),
+            color_revision: 0,
+            color_dirty: VecDeque::new(),
             exhausted: false,
             last_limit_log: None,
             recovery_key: None,
@@ -327,7 +346,10 @@ impl GlyphAtlas {
         atlas.seed_fallback();
         Ok(atlas)
     }
-    fn byte_len(width: u32, height: u32) -> Option<usize> {
+    fn mono_byte_len(width: u32, height: u32) -> Option<usize> {
+        (width as usize).checked_mul(height as usize)
+    }
+    fn color_byte_len(width: u32, height: u32) -> Option<usize> {
         (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)
@@ -344,8 +366,22 @@ impl GlyphAtlas {
     pub fn height(&self) -> u32 {
         self.height
     }
+    /// R8 monochrome atlas texels (`width * height` bytes, 1 byte/pixel).
     pub fn texture(&self) -> &[u8] {
         &self.data
+    }
+    pub fn color_width(&self) -> u32 {
+        self.color_width
+    }
+    pub fn color_height(&self) -> u32 {
+        self.color_height
+    }
+    /// Lazily allocated RGBA8 color glyph texels (`color_width * color_height * 4` bytes).
+    pub fn color_texture(&self) -> &[u8] {
+        &self.color_data
+    }
+    pub fn color_revision(&self) -> u64 {
+        self.color_revision
     }
     pub fn version(&self) -> u64 {
         self.version
@@ -365,13 +401,9 @@ impl GlyphAtlas {
         }
     }
     fn seed_fallback(&mut self) {
-        // A pinned, visible question mark. Ordinary allocation failure must never
-        // become a silent blank, nor overwrite UVs still referenced this frame.
-        let coverage = vec![255, 255, 255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0];
-        self.blit(
-            &GlyphBitmap::from_coverage(3, 5, coverage),
-            self.fallback_rect(),
-        );
+        // A pinned, visible question mark in the R8 mono plane.
+        const FALLBACK_COV: [u8; 15] = [255, 255, 255, 0, 0, 255, 0, 255, 0, 0, 0, 0, 0, 255, 0];
+        self.blit_coverage(3, &FALLBACK_COV, self.fallback_rect());
         self.shelves.push(Shelf {
             y: 0,
             height: 6,
@@ -383,6 +415,13 @@ impl GlyphAtlas {
         self.dirty.push_back((self.revision, rect));
         if self.dirty.len() > 256 {
             self.dirty.pop_front();
+        }
+    }
+    fn color_changed(&mut self, rect: Rect) {
+        self.color_revision += 1;
+        self.color_dirty.push_back((self.color_revision, rect));
+        if self.color_dirty.len() > 256 {
+            self.color_dirty.pop_front();
         }
     }
     /// Every consumer tracks its own committed revision. If its bounded journal
@@ -418,16 +457,50 @@ impl GlyphAtlas {
     /// 收集 `revision` 之后的多块脏矩形(至多 8 块并按面积开销贪心合并),
     /// 避免跨 shelf 的两个零星字形把整张图集打包成一个巨大包围盒上传。
     pub fn dirty_rects_since(&self, revision: u64, out: &mut Vec<Rect>) {
-        out.clear();
-        if revision == self.revision {
+        Self::collect_dirty_rects(
+            &self.dirty,
+            self.revision,
+            revision,
+            self.width,
+            self.height,
+            out,
+        );
+    }
+
+    /// 收集彩色 RGBA8 图集在 `revision` 之后的多块脏矩形。
+    pub fn color_dirty_rects_since(&self, revision: u64, out: &mut Vec<Rect>) {
+        if self.color_width == 0 || self.color_height == 0 {
+            out.clear();
             return;
         }
-        if revision > self.revision || self.dirty.front().is_none_or(|(r, _)| revision + 1 < *r) {
+        Self::collect_dirty_rects(
+            &self.color_dirty,
+            self.color_revision,
+            revision,
+            self.color_width,
+            self.color_height,
+            out,
+        );
+    }
+
+    fn collect_dirty_rects(
+        journal: &VecDeque<(u64, Rect)>,
+        current_rev: u64,
+        since_rev: u64,
+        width: u32,
+        height: u32,
+        out: &mut Vec<Rect>,
+    ) {
+        out.clear();
+        if since_rev == current_rev {
+            return;
+        }
+        if since_rev > current_rev || journal.front().is_none_or(|(r, _)| since_rev + 1 < *r) {
             out.push(Rect {
                 u: 0,
                 v: 0,
-                w: self.width,
-                h: self.height,
+                w: width,
+                h: height,
             });
             return;
         }
@@ -443,8 +516,8 @@ impl GlyphAtlas {
             }
         };
         let area = |r: Rect| u64::from(r.w) * u64::from(r.h);
-        for &(r, rect) in &self.dirty {
-            if r <= revision || rect.w == 0 || rect.h == 0 {
+        for &(r, rect) in journal {
+            if r <= since_rev || rect.w == 0 || rect.h == 0 {
                 continue;
             }
             let mut merged = false;
@@ -485,18 +558,29 @@ impl GlyphAtlas {
         let quota_recovered = self
             .blocked_extra
             .is_some_and(|extra| available >= extra && available > self.failed_available);
-        let dimension_changed = self.height > self.max_height;
+        let dimension_changed =
+            self.height > self.max_height || self.color_height > self.max_height;
         if !dimension_changed
             && (!self.exhausted || (self.recovery_key == Some(fingerprint) && !quota_recovered))
         {
             return false;
         }
         let initial_bytes =
-            Self::byte_len(self.width, self.initial_height).expect("validated dimensions");
+            Self::mono_byte_len(self.width, self.initial_height).expect("validated dimensions");
         self.data.truncate(initial_bytes);
         self.data.shrink_to_fit();
-        self.permit
-            .shrink(self.permit.bytes() - self.data.capacity());
+        self.color_data.clear();
+        self.color_data.shrink_to_fit();
+        self.color_width = 0;
+        self.color_height = 0;
+        self.color_shelves.clear();
+        self.color_index.clear();
+        self.color_dirty.clear();
+        self.color_revision = 0;
+        let used = self.data.capacity() + self.color_data.capacity();
+        if self.permit.bytes() > used {
+            self.permit.shrink(self.permit.bytes() - used);
+        }
         self.height = self.initial_height;
         self.data.fill(0);
         self.shelves.clear();
@@ -526,6 +610,22 @@ impl GlyphAtlas {
         }
         self.mark_exhausted(bmp.width, bmp.height);
         self.fallback_rect()
+    }
+
+    /// 插入彩色 RGBA8 字形到独立的懒分配彩色平面;超额时返回 `None`(调用方可回退单色兜底)。
+    pub fn insert_color(&mut self, width: u32, height: u32, pixels: &[u8]) -> Option<Rect> {
+        let bmp = GlyphBitmap {
+            width,
+            height,
+            pixels: pixels.to_vec(),
+            format: GlyphFormat::ColorRgba,
+        };
+        let hash = hash_bitmap(&bmp);
+        let res = self.try_insert_color_with_hash(&bmp, hash);
+        if res.is_none() {
+            self.mark_exhausted(width, height);
+        }
+        res
     }
 
     /// 直接写入 R8 灰度 coverage 切片:免构造 4× 临时 RGBA `GlyphBitmap`、免 4× 字节哈希。
@@ -583,18 +683,40 @@ impl GlyphAtlas {
 
     fn try_insert(&mut self, bmp: &GlyphBitmap) -> Option<Rect> {
         let hash = hash_bitmap(bmp);
-        self.try_insert_with_hash(bmp, hash)
+        match bmp.format {
+            GlyphFormat::Coverage => self.try_insert_with_hash(bmp, hash),
+            GlyphFormat::ColorRgba => self.try_insert_color_with_hash(bmp, hash),
+        }
     }
 
-    fn same_bitmap(&self, rect: Rect, bmp: &GlyphBitmap) -> bool {
+    fn same_mono_bitmap(&self, rect: Rect, bmp: &GlyphBitmap) -> bool {
+        if rect.w != bmp.width || rect.h != bmp.height {
+            return false;
+        }
+        let w = bmp.width as usize;
+        for y in 0..bmp.height as usize {
+            let dst = (rect.v as usize + y) * self.width as usize + rect.u as usize;
+            let src = y * w * 4;
+            let dst_row = &self.data[dst..dst + w];
+            let src_row = &bmp.pixels[src..src + w * 4];
+            for (&d, px) in dst_row.iter().zip(src_row.as_chunks::<4>().0.iter()) {
+                if d != px[3] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn same_color_bitmap(&self, rect: Rect, bmp: &GlyphBitmap) -> bool {
         if rect.w != bmp.width || rect.h != bmp.height {
             return false;
         }
         (0..rect.h).all(|y| {
-            let dst = (((rect.v + y) * self.width + rect.u) * 4) as usize;
+            let dst = (((rect.v + y) * self.color_width + rect.u) * 4) as usize;
             let src = (y * bmp.width * 4) as usize;
             let len = (rect.w * 4) as usize;
-            self.data[dst..dst + len] == bmp.pixels[src..src + len]
+            self.color_data[dst..dst + len] == bmp.pixels[src..src + len]
         })
     }
 
@@ -604,14 +726,10 @@ impl GlyphAtlas {
         }
         let w = width as usize;
         for y in 0..height as usize {
-            let dst = ((rect.v as usize + y) * self.width as usize + rect.u as usize) * 4;
+            let dst = (rect.v as usize + y) * self.width as usize + rect.u as usize;
             let src = y * w;
-            let dst_row = &self.data[dst..dst + w * 4];
-            let src_row = &coverage[src..src + w];
-            for (px, &cov) in dst_row.as_chunks::<4>().0.iter().zip(src_row.iter()) {
-                if *px != [255, 255, 255, cov] {
-                    return false;
-                }
+            if self.data[dst..dst + w] != coverage[src..src + w] {
+                return false;
             }
         }
         true
@@ -688,7 +806,9 @@ impl GlyphAtlas {
             return None;
         }
         loop {
-            if let Some(mut rect) = self.try_place(w, h) {
+            if let Some(mut rect) =
+                Self::try_place_in(&mut self.shelves, self.width, self.height, w, h)
+            {
                 rect.w = width;
                 rect.h = height;
                 return Some(rect);
@@ -697,9 +817,9 @@ impl GlyphAtlas {
             if next_height <= self.height {
                 return None;
             }
-            let bytes = Self::byte_len(self.width, next_height)?;
+            let bytes = Self::mono_byte_len(self.width, next_height)?;
             let extra = bytes - self.data.len();
-            if bytes > self.max_bytes {
+            if bytes + self.color_data.capacity() > self.max_bytes {
                 return None;
             }
             if !self.permit.grow(extra) {
@@ -716,15 +836,15 @@ impl GlyphAtlas {
                 self.permit.shrink(extra);
                 return None;
             }
-            let capacity = self.data.capacity();
-            if capacity > self.max_bytes
+            let total_cap = self.data.capacity() + self.color_data.capacity();
+            if total_cap > self.max_bytes
                 || !self
                     .permit
-                    .grow(capacity.saturating_sub(self.permit.bytes()))
+                    .grow(total_cap.saturating_sub(self.permit.bytes()))
             {
                 self.data.shrink_to_fit();
-                self.permit
-                    .shrink(self.permit.bytes() - self.data.capacity());
+                let used = self.data.capacity() + self.color_data.capacity();
+                self.permit.shrink(self.permit.bytes().saturating_sub(used));
                 return None;
             }
             let old_height = self.height;
@@ -737,6 +857,99 @@ impl GlyphAtlas {
                 h: 0,
             });
         }
+    }
+
+    fn alloc_color_rect(&mut self, width: u32, height: u32) -> Option<Rect> {
+        let w = width.checked_add(1)?;
+        let h = height.checked_add(1)?;
+        let target_w = if self.color_width == 0 {
+            self.width.min(512).max(w)
+        } else {
+            self.color_width
+        };
+        if w > target_w || h > self.max_height {
+            return None;
+        }
+        loop {
+            if self.color_height > 0
+                && let Some(mut rect) = Self::try_place_in(
+                    &mut self.color_shelves,
+                    self.color_width,
+                    self.color_height,
+                    w,
+                    h,
+                )
+            {
+                rect.w = width;
+                rect.h = height;
+                return Some(rect);
+            }
+            let step = if self.color_height == 0 {
+                self.initial_height.min(256).max(h)
+            } else {
+                256
+            };
+            let next_height = self.color_height.checked_add(step)?.min(self.max_height);
+            if next_height <= self.color_height {
+                return None;
+            }
+            let bytes = Self::color_byte_len(target_w, next_height)?;
+            let extra = bytes - self.color_data.len();
+            if self.data.capacity() + bytes > self.max_bytes {
+                return None;
+            }
+            if !self.permit.grow(extra) {
+                self.blocked_budget = Some(self.permit.budget.clone());
+                self.blocked_extra = Some(extra);
+                self.failed_available = self
+                    .permit
+                    .budget
+                    .limit
+                    .saturating_sub(self.permit.budget.used());
+                return None;
+            }
+            if self.color_data.try_reserve_exact(extra).is_err() {
+                self.permit.shrink(extra);
+                return None;
+            }
+            let total_cap = self.data.capacity() + self.color_data.capacity();
+            if total_cap > self.max_bytes
+                || !self
+                    .permit
+                    .grow(total_cap.saturating_sub(self.permit.bytes()))
+            {
+                self.color_data.shrink_to_fit();
+                let used = self.data.capacity() + self.color_data.capacity();
+                self.permit.shrink(self.permit.bytes().saturating_sub(used));
+                return None;
+            }
+            let old_height = self.color_height;
+            self.color_data.resize(bytes, 0);
+            self.color_width = target_w;
+            self.color_height = next_height;
+            self.color_changed(Rect {
+                u: 0,
+                v: old_height,
+                w: 0,
+                h: 0,
+            });
+        }
+    }
+
+    fn try_insert_color_with_hash(&mut self, bmp: &GlyphBitmap, hash: u64) -> Option<Rect> {
+        if Self::color_byte_len(bmp.width, bmp.height)? != bmp.pixels.len() {
+            return None;
+        }
+        for entry in &self.color_index {
+            if entry.hash == hash && self.same_color_bitmap(entry.rect, bmp) {
+                return Some(entry.rect);
+            }
+        }
+        let rect = self.alloc_color_rect(bmp.width, bmp.height)?;
+        self.blit_color(bmp, rect);
+        self.color_index.push(AtlasEntry { hash, rect });
+        self.color_changed(rect);
+        Some(rect)
     }
 
     fn try_insert_coverage(&mut self, width: u32, height: u32, coverage: &[u8]) -> Option<Rect> {
@@ -778,7 +991,7 @@ impl GlyphAtlas {
     }
 
     fn try_insert_with_hash(&mut self, bmp: &GlyphBitmap, hash: u64) -> Option<Rect> {
-        if Self::byte_len(bmp.width, bmp.height)? != bmp.pixels.len() {
+        if Self::color_byte_len(bmp.width, bmp.height)? != bmp.pixels.len() {
             return None;
         }
         let w = bmp.width.checked_add(1)?;
@@ -794,7 +1007,7 @@ impl GlyphAtlas {
                 if entry.rect.u == u32::MAX {
                     break;
                 }
-                if entry.hash == hash && self.same_bitmap(entry.rect, bmp) {
+                if entry.hash == hash && self.same_mono_bitmap(entry.rect, bmp) {
                     return Some(entry.rect);
                 }
                 slot += 1;
@@ -807,14 +1020,20 @@ impl GlyphAtlas {
             return None;
         }
         let rect = self.alloc_rect(bmp.width, bmp.height)?;
-        self.blit(bmp, rect);
+        self.blit_mono_rgba(bmp, rect);
         self.index_insert_entry(AtlasEntry { hash, rect });
         self.changed(rect);
         Some(rect)
     }
-    fn try_place(&mut self, w: u32, h: u32) -> Option<Rect> {
-        for shelf in &mut self.shelves {
-            if h <= shelf.height && shelf.used_x + w <= self.width {
+    fn try_place_in(
+        shelves: &mut Vec<Shelf>,
+        atlas_w: u32,
+        atlas_h: u32,
+        w: u32,
+        h: u32,
+    ) -> Option<Rect> {
+        for shelf in shelves.iter_mut() {
+            if h <= shelf.height && shelf.used_x + w <= atlas_w {
                 let r = Rect {
                     u: shelf.used_x,
                     v: shelf.y,
@@ -825,11 +1044,11 @@ impl GlyphAtlas {
                 return Some(r);
             }
         }
-        let bottom = self.shelves.last().map_or(0, |s| s.y + s.height);
-        if bottom + h > self.height {
+        let bottom = shelves.last().map_or(0, |s| s.y + s.height);
+        if bottom + h > atlas_h {
             return None;
         }
-        self.shelves.push(Shelf {
+        shelves.push(Shelf {
             y: bottom,
             height: h,
             used_x: w,
@@ -841,30 +1060,32 @@ impl GlyphAtlas {
             h,
         })
     }
-    fn blit(&mut self, bmp: &GlyphBitmap, r: Rect) {
-        for y in 0..r.h {
-            let dst = (((r.v + y) * self.width + r.u) * 4) as usize;
-            let src = (y * bmp.width * 4) as usize;
-            let span = (r.w * 4) as usize;
-            self.data[dst..dst + span].copy_from_slice(&bmp.pixels[src..src + span]);
+    fn blit_mono_rgba(&mut self, bmp: &GlyphBitmap, r: Rect) {
+        let w = bmp.width as usize;
+        for y in 0..r.h as usize {
+            let dst = (r.v as usize + y) * self.width as usize + r.u as usize;
+            let src = y * w * 4;
+            let dst_row = &mut self.data[dst..dst + w];
+            let src_row = &bmp.pixels[src..src + w * 4];
+            for (d, px) in dst_row.iter_mut().zip(src_row.as_chunks::<4>().0.iter()) {
+                *d = px[3];
+            }
         }
     }
-
+    fn blit_color(&mut self, bmp: &GlyphBitmap, r: Rect) {
+        for y in 0..r.h {
+            let dst = (((r.v + y) * self.color_width + r.u) * 4) as usize;
+            let src = (y * bmp.width * 4) as usize;
+            let span = (r.w * 4) as usize;
+            self.color_data[dst..dst + span].copy_from_slice(&bmp.pixels[src..src + span]);
+        }
+    }
     fn blit_coverage(&mut self, width: u32, coverage: &[u8], r: Rect) {
         let w = width as usize;
         for y in 0..r.h as usize {
-            let dst = ((r.v as usize + y) * self.width as usize + r.u as usize) * 4;
+            let dst = (r.v as usize + y) * self.width as usize + r.u as usize;
             let src = y * w;
-            let dst_row = &mut self.data[dst..dst + w * 4];
-            let src_row = &coverage[src..src + w];
-            for (px, &cov) in dst_row
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(src_row.iter())
-            {
-                *px = [255, 255, 255, cov];
-            }
+            self.data[dst..dst + w].copy_from_slice(&coverage[src..src + w]);
         }
     }
 }
@@ -873,9 +1094,9 @@ impl GlyphAtlas {
 mod tests {
     #[test]
     fn recovery_tracks_latest_denied_budget_after_metadata_then_pixel_pressure() {
-        let pixels = ByteBudget::new(64 * 320 * 4);
-        let pixel_blocker = pixels.reserve(64 * 64 * 4).unwrap();
-        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 320 * 4, pixels).unwrap();
+        let pixels = ByteBudget::new(64 * 320);
+        let pixel_blocker = pixels.reserve(64 * 64).unwrap();
+        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 320, pixels).unwrap();
         let size = std::mem::size_of::<AtlasEntry>();
         let metadata = ByteBudget::new(size);
         let metadata_blocker = metadata.reserve(size).unwrap();
@@ -971,9 +1192,9 @@ mod tests {
 
     #[test]
     fn process_quota_recovery_requires_enough_newly_available_bytes() {
-        let budget = ByteBudget::new(64 * 320 * 4);
-        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 320 * 4, budget.clone()).unwrap();
-        let other = GlyphAtlas::with_budget(64, 64, 64 * 320 * 4, budget.clone()).unwrap();
+        let budget = ByteBudget::new(64 * 320);
+        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 320, budget.clone()).unwrap();
+        let other = GlyphAtlas::with_budget(64, 64, 64 * 320, budget.clone()).unwrap();
         let tall = bmp(40, 100, 255);
         a.insert(&tall);
         assert!(a.prepare_frame(101, 8192));
@@ -985,9 +1206,9 @@ mod tests {
     }
     #[test]
     fn static_oversized_panes_cannot_trigger_each_others_rebuilds() {
-        let budget = ByteBudget::new(2 * 64 * 320 * 4);
-        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 320 * 4, budget.clone()).unwrap();
-        let mut b = GlyphAtlas::with_budget(64, 64, 64 * 320 * 4, budget).unwrap();
+        let budget = ByteBudget::new(2 * 64 * 320);
+        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 320, budget.clone()).unwrap();
+        let mut b = GlyphAtlas::with_budget(64, 64, 64 * 320, budget).unwrap();
         for pane in [&mut a, &mut b] {
             for tag in 0..4 {
                 pane.insert(&bmp(40, 100, tag));
@@ -1011,9 +1232,9 @@ mod tests {
         let budget = ByteBudget::new(8 * 1024 * 1024);
         let mut a = GlyphAtlas::with_budget(512, 512, 8 * 1024 * 1024, budget).unwrap();
         for n in 0..1000u32 {
-            let mut glyph = bmp(40, 40, 2);
-            glyph.pixels[..4].copy_from_slice(&n.to_le_bytes());
-            a.insert(&glyph);
+            let mut cov = vec![2u8; 40 * 40];
+            cov[..4].copy_from_slice(&n.to_le_bytes());
+            a.insert_coverage(40, 40, &cov);
         }
         assert!(a.height() > 2048);
         assert!(!a.exhausted());
@@ -1024,9 +1245,9 @@ mod tests {
 
     #[test]
     fn generations_preserve_uv_until_boundary_and_recover_without_storm() {
-        let budget = ByteBudget::new(2 * 64 * 64 * 4);
-        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 64 * 4, budget.clone()).unwrap();
-        let other = GlyphAtlas::with_budget(64, 64, 64 * 64 * 4, budget.clone()).unwrap();
+        let budget = ByteBudget::new(2 * 64 * 64);
+        let mut a = GlyphAtlas::with_budget(64, 64, 64 * 64, budget.clone()).unwrap();
+        let other = GlyphAtlas::with_budget(64, 64, 64 * 64, budget.clone()).unwrap();
         let first = a.insert(&bmp(40, 40, 80));
         let revision = a.revision();
         assert_eq!(a.insert(&bmp(40, 40, 90)), a.fallback_rect());
@@ -1069,9 +1290,7 @@ mod tests {
         );
         assert_eq!(a.dirty_since(a.revision()), None);
         for n in 0..300u32 {
-            let mut glyph = bmp(1, 1, 1);
-            glyph.pixels.copy_from_slice(&n.to_le_bytes());
-            a.insert(&glyph);
+            a.insert_coverage(4, 1, &n.to_le_bytes());
         }
         assert!(a.dirty.len() <= 256);
         assert_eq!(
@@ -1087,11 +1306,11 @@ mod tests {
 
     #[test]
     fn process_bitmap_budget_repeated_fill_drop_releases_exact_capacity() {
-        let budget = ByteBudget::new(64 * 64 * 4);
+        let budget = ByteBudget::new(64 * 64);
         for _ in 0..20 {
-            let a = GlyphAtlas::with_budget(64, 64, 64 * 64 * 4, budget.clone()).unwrap();
+            let a = GlyphAtlas::with_budget(64, 64, 64 * 64, budget.clone()).unwrap();
             assert_eq!(budget.used(), a.data.capacity());
-            assert!(GlyphAtlas::with_budget(64, 64, 64 * 64 * 4, budget.clone()).is_err());
+            assert!(GlyphAtlas::with_budget(64, 64, 64 * 64, budget.clone()).is_err());
             drop(a);
             assert_eq!(budget.used(), 0);
         }
@@ -1100,17 +1319,17 @@ mod tests {
     #[test]
     fn atlas_default_stops_at_device_safe_budget() {
         let mut atlas = GlyphAtlas::new(512, 512);
-        let mut glyph = bmp(40, 40, 255);
+        let mut cov = vec![255u8; 40 * 40];
         for n in 0..10000u32 {
-            glyph.pixels[..4].copy_from_slice(&n.to_le_bytes());
-            atlas.insert(&glyph);
+            cov[..4].copy_from_slice(&n.to_le_bytes());
+            atlas.insert_coverage(40, 40, &cov);
         }
         assert!(
             atlas.height() <= 8192,
             "unbounded atlas height {}",
             atlas.height()
         );
-        assert!(atlas.texture().len() <= 16 * 1024 * 1024);
+        assert!(atlas.texture().len() <= 4 * 1024 * 1024);
     }
 
     use super::*;
@@ -1121,7 +1340,7 @@ mod tests {
     }
 
     fn tex_alpha(a: &GlyphAtlas, x: u32, y: u32) -> u8 {
-        a.texture()[((y * a.width() + x) * 4 + 3) as usize]
+        a.texture()[(y * a.width() + x) as usize]
     }
 
     #[test]
@@ -1165,8 +1384,8 @@ mod tests {
         );
         assert_eq!(
             a.texture().len(),
-            (a.width() * a.height()) as usize * 4,
-            "RGBA8"
+            (a.width() * a.height()) as usize,
+            "R8 mono atlas (1 byte/pixel)"
         );
     }
 
@@ -1235,7 +1454,7 @@ mod tests {
         for i in 0..200u8 {
             rects.push(a.insert(&bmp((i % 7 + 2) as u32, (i % 5 + 2) as u32, i)));
         }
-        assert_eq!(a.texture().len(), (a.width() * a.height()) as usize * 4);
+        assert_eq!(a.texture().len(), (a.width() * a.height()) as usize);
         for (i, r) in rects.iter().enumerate() {
             assert!(
                 r.u + r.w <= a.width() && r.v + r.h <= a.height(),
@@ -1318,5 +1537,39 @@ mod tests {
         a.dirty_rects_since(rev2, &mut rects);
         assert_eq!(rects.len(), 2, "distant dirty rects stay split: {rects:?}");
         assert!(rects.contains(&r_top) && rects.contains(&r_bot));
+    }
+
+    #[test]
+    fn color_plane_is_lazy_and_isolated_from_r8_mono_plane() {
+        let mut a = GlyphAtlas::new(512, 512);
+        assert_eq!(
+            a.texture().len(),
+            512 * 512,
+            "R8 mono = 256 KiB (4x smaller)"
+        );
+        assert_eq!(
+            a.color_height(),
+            0,
+            "color plane stays unallocated until needed"
+        );
+        assert!(a.color_texture().is_empty());
+        let mono_rev = a.revision();
+        let px = [255u8, 128, 64, 255].repeat(8 * 8);
+        let r1 = a.insert_color(8, 8, &px).unwrap();
+        assert_eq!(
+            a.revision(),
+            mono_rev,
+            "color insert must not dirty mono plane"
+        );
+        assert!(a.color_height() > 0 && a.color_revision() > 0);
+        let crev = a.color_revision();
+        assert_eq!(
+            a.insert_color(8, 8, &px),
+            Some(r1),
+            "color dedup reuses rect"
+        );
+        assert_eq!(a.color_revision(), crev);
+        let off = ((r1.v * a.color_width() + r1.u) * 4) as usize;
+        assert_eq!(&a.color_texture()[off..off + 4], &[255, 128, 64, 255]);
     }
 }
