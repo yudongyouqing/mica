@@ -185,6 +185,13 @@ pub(super) fn strip_h() -> f32 {
     {
         return sm.title_h + (final_h - sm.title_h) * p;
     }
+    // 2→1 关闭收起:第二行从全高平滑收拢至标题行(同上,PTY 一次性切终态)。
+    if let Some((_, p)) = close_tab_progress()
+        && TAB_COUNT.with(std::cell::Cell::get) == 1
+        && sm.hide_single
+    {
+        return sm.title_h + (sm.h - sm.title_h) * (1.0 - p);
+    }
     final_h
 }
 
@@ -206,6 +213,24 @@ thread_local! {
     /// 默认 200ms(libadwaita 新页节奏),显式 strip-animation-duration
     /// 覆盖,0 = 直达终态;拖拽/关闭/热重载取消。
     static NEW_TAB: std::cell::Cell<Option<(usize, f64)>> = const { std::cell::Cell::new(None) };
+    /// 关闭标签收起(对称于 NEW_TAB):(被关标签原槽位 0..=TAB_COUNT, CLOCK0 起点秒)。
+    /// 共用入场时长(0 = 直达终态);新建/拖拽/热重载取消。
+    static CLOSE_TAB: std::cell::Cell<Option<(usize, f64)>> = const { std::cell::Cell::new(None) };
+}
+
+/// 同一帧的 strip 槽位动画快照(入场/关闭互斥,供命中与关闭按钮同源复用)。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum StripAnim {
+    New(usize, f32),
+    Close(usize, f32),
+}
+
+pub(super) fn strip_anim_snapshot() -> Option<StripAnim> {
+    if let Some((idx, p)) = new_tab_progress() {
+        Some(StripAnim::New(idx, p))
+    } else {
+        close_tab_progress().map(|(slot, p)| StripAnim::Close(slot, p))
+    }
 }
 
 fn now_secs() -> f64 {
@@ -249,6 +274,7 @@ pub(super) fn new_tab_anim_ms() -> f32 {
 
 /// 武装新增标签入场(时长 0 = 不武装,调用方回落胶囊滑动)。
 pub(super) fn arm_new_tab(index: usize) {
+    cancel_close_tab();
     if new_tab_anim_ms() <= 0.0 {
         return;
     }
@@ -271,6 +297,33 @@ pub(super) fn new_tab_progress() -> Option<(usize, f32)> {
         return None;
     }
     Some((idx, mica_render::frame::ease_css(t)))
+}
+
+/// 武装关闭标签收起(时长 0 = 不武装,调用方回落胶囊滑动)。
+pub(super) fn arm_close_tab(closed_slot: usize) {
+    cancel_new_tab();
+    if new_tab_anim_ms() <= 0.0 {
+        return;
+    }
+    CAPS_T0.set(-1.0);
+    CLOSE_TAB.with(|c| c.set(Some((closed_slot, now_secs()))));
+    ensure_anim_timer();
+}
+
+pub(super) fn cancel_close_tab() {
+    CLOSE_TAB.with(|c| c.set(None));
+}
+
+/// 当前关闭收起 (原槽位, 缓动进度);到期或槽位越界自动作废。
+pub(super) fn close_tab_progress() -> Option<(usize, f32)> {
+    let (slot, t0) = CLOSE_TAB.with(std::cell::Cell::get)?;
+    let ms = new_tab_anim_ms();
+    let t = ((now_secs() - t0) * 1000.0) as f32 / ms.max(1.0);
+    if t >= 1.0 || slot > TAB_COUNT.with(std::cell::Cell::get) {
+        CLOSE_TAB.with(|c| c.set(None));
+        return None;
+    }
+    Some((slot, mica_render::frame::ease_css(t)))
 }
 
 /// 起一次胶囊滑动(切换/新建/关闭标签后调用):从旧活跃位滑到新活跃位
@@ -343,8 +396,8 @@ pub(super) fn strip_anim_step() -> bool {
     } else if t0 >= 0.0 {
         CAPS_T0.with(|t| t.set(-1.0));
     }
-    // 新增标签入场:进度推进中即忙(timer 续命)
-    if new_tab_progress().is_some() {
+    // 新增标签入场 / 关闭标签收起:进度推进中即忙(timer 续命)
+    if new_tab_progress().is_some() || close_tab_progress().is_some() {
         busy = true;
     }
     // 邻位滑移:指数衰减(15ms 一拍 ×0.72 ≈ 105ms 收敛),全落定即停
@@ -363,30 +416,47 @@ pub(super) fn strip_anim_step() -> bool {
 }
 
 /// 单个标签在标签空间(相对 `tabs_x0 - shift`)的 `(左缘, 宽度)`。
-/// 渲染、`strip_hit` 与关闭按钮命中同源取此几何,避免入场动画中途点击
+/// 渲染、`strip_hit` 与关闭按钮命中同源取此几何,避免入场/关闭动画中途点击
 /// 标签正文时因终态等宽坐标错位而误关标签。
 pub(super) fn tab_slot_span(
     idx: usize,
     n: usize,
     area_w: f32,
     sm: &mica_render::frame::StripMetrics,
-    anim: Option<(usize, f32)>,
+    anim: Option<StripAnim>,
 ) -> (f32, f32) {
-    if let Some((entering, p)) = anim.filter(|(i, _)| *i < n) {
-        let (w_enter, w_rest, enter_gap) =
-            mica_render::frame::anim_tab_geometry(n, area_w, sm, entering, p);
-        let mut cursor = 0.0f32;
-        for i in 0..n {
-            let (w, gap) = if i == entering {
-                (w_enter, enter_gap)
-            } else {
-                (w_rest, sm.tab_gap)
-            };
-            if i == idx {
-                return (cursor, w);
+    match anim {
+        Some(StripAnim::New(entering, p)) if entering < n => {
+            let (w_enter, w_rest, enter_gap) =
+                mica_render::frame::anim_tab_geometry(n, area_w, sm, entering, p);
+            let mut cursor = 0.0f32;
+            for i in 0..n {
+                let (w, gap) = if i == entering {
+                    (w_enter, enter_gap)
+                } else {
+                    (w_rest, sm.tab_gap)
+                };
+                if i == idx {
+                    return (cursor, w);
+                }
+                cursor += w + gap;
             }
-            cursor += w + gap;
         }
+        Some(StripAnim::Close(closed_slot, p)) if closed_slot <= n => {
+            let (w_closing, w_rest, closing_gap) =
+                mica_render::frame::close_tab_geometry(n, area_w, sm, p);
+            let mut cursor = 0.0f32;
+            for i in 0..n {
+                if i == closed_slot {
+                    cursor += w_closing + closing_gap;
+                }
+                if i == idx {
+                    return (cursor, w_rest);
+                }
+                cursor += w_rest + sm.tab_gap;
+            }
+        }
+        _ => {}
     }
     let w = mica_render::frame::tab_w_now(n, area_w, sm);
     (idx as f32 * (w + sm.tab_gap), w)
@@ -401,7 +471,7 @@ pub(super) fn hit_tab_close(
     area_w: f32,
     sm: &mica_render::frame::StripMetrics,
     scroll: i32,
-    anim: Option<(usize, f32)>,
+    anim: Option<StripAnim>,
 ) -> bool {
     let (slot_left, slot_w) = tab_slot_span(idx, n, area_w, sm, anim);
     if slot_w < sm.tab_close_w {
@@ -417,23 +487,27 @@ pub(super) fn hit_tab_close(
 /// (单标签时第二行整行隐藏,上界取动态 strip_h)。
 /// 布局常量单源在 frame(tabs_x0/plus_x/tab_w_now/arrow_w)。
 pub(super) fn strip_hit(px: i32, py: i32) -> Option<mica_render::frame::StripTabHit> {
-    strip_hit_with_anim(px, py, new_tab_progress())
+    strip_hit_with_anim(px, py, strip_anim_snapshot())
 }
 
 pub(super) fn strip_hit_with_anim(
     px: i32,
     py: i32,
-    anim_raw: Option<(usize, f32)>,
+    anim_raw: Option<StripAnim>,
 ) -> Option<mica_render::frame::StripTabHit> {
     use mica_render::frame::StripTabHit;
     let sm = strip_metrics();
     let final_h = strip_h_final();
-    let cur_h = if let Some((_, p)) = anim_raw
-        && TAB_COUNT.with(std::cell::Cell::get) == 2
-    {
-        sm.title_h + (final_h - sm.title_h) * p
-    } else {
-        final_h
+    let cur_h = match anim_raw {
+        Some(StripAnim::New(_, p)) if TAB_COUNT.with(std::cell::Cell::get) == 2 => {
+            sm.title_h + (final_h - sm.title_h) * p
+        }
+        Some(StripAnim::Close(_, p))
+            if TAB_COUNT.with(std::cell::Cell::get) == 1 && sm.hide_single =>
+        {
+            sm.title_h + (sm.h - sm.title_h) * (1.0 - p)
+        }
+        _ => final_h,
     };
     if py < 0 || py as f32 >= cur_h {
         return None; // 不在 strip 区
@@ -453,7 +527,6 @@ pub(super) fn strip_hit_with_anim(
     }
     let w = mica_render::frame::tab_w_now(n, area_w, &sm);
     let span = w + sm.tab_gap;
-    let anim = anim_raw.filter(|(i, _)| *i < n);
     let right = mica_render::frame::tabs_right(area_w, &sm);
     // 溢出才显箭头(与渲染同判据);箭头绘制在固定屏幕坐标 [2k, 2k+arrow_w) /
     // [right-arrow_w, right),不随 TAB_SCROLL 偏移
@@ -471,25 +544,47 @@ pub(super) fn strip_hit_with_anim(
     }
     let shift = TAB_SCROLL.with(std::cell::Cell::get) as f32 * sm.tab_min_w;
     let local = x + shift - x0;
-    // 入场期间逐格宽度不等(进入标签从零展开):按实际几何走格,
-    // 与渲染同源(anim_tab_geometry)
-    if let Some((entering, p)) = anim {
-        let (w_enter, w_rest, enter_gap) =
-            mica_render::frame::anim_tab_geometry(n, area_w, &sm, entering, p);
-        let mut cursor = 0.0f32;
-        for i in 0..n {
-            let end = cursor
-                + if i == entering {
-                    w_enter + enter_gap
-                } else {
-                    w_rest + sm.tab_gap
-                };
-            if local >= cursor && local < end {
-                return Some(StripTabHit::Tab(i));
+    // 入场/关闭期间逐格宽度或占位不等:按实际几何走格,与渲染同源
+    match anim_raw {
+        Some(StripAnim::New(entering, p)) if entering < n => {
+            let (w_enter, w_rest, enter_gap) =
+                mica_render::frame::anim_tab_geometry(n, area_w, &sm, entering, p);
+            let mut cursor = 0.0f32;
+            for i in 0..n {
+                let end = cursor
+                    + if i == entering {
+                        w_enter + enter_gap
+                    } else {
+                        w_rest + sm.tab_gap
+                    };
+                if local >= cursor && local < end {
+                    return Some(StripTabHit::Tab(i));
+                }
+                cursor = end;
             }
-            cursor = end;
+            return None;
         }
-        return None;
+        Some(StripAnim::Close(closed_slot, p)) if closed_slot <= n => {
+            let (w_closing, w_rest, closing_gap) =
+                mica_render::frame::close_tab_geometry(n, area_w, &sm, p);
+            let mut cursor = 0.0f32;
+            for i in 0..n {
+                if i == closed_slot {
+                    let gap_end = cursor + w_closing + closing_gap;
+                    if local >= cursor && local < gap_end {
+                        return None; // 收起中的空槽不得误命中邻位标签
+                    }
+                    cursor = gap_end;
+                }
+                let end = cursor + w_rest + sm.tab_gap;
+                if local >= cursor && local < end {
+                    return Some(StripTabHit::Tab(i));
+                }
+                cursor = end;
+            }
+            return None;
+        }
+        _ => {}
     }
     let idx = (local / span).floor();
     if idx >= 0.0 && (idx as usize) < n {
@@ -788,7 +883,7 @@ mod compact_tests {
         let area_w = 1000.0;
         let n = 3;
         // 插入中间标签 1,进度 p=0.2 时旧算法会把标签 2 正文错判为关闭区
-        let anim = Some((1, 0.2));
+        let anim = Some(StripAnim::New(1, 0.2));
         let final_w = mica_render::frame::tab_w_now(n, area_w, &sm);
         let buggy_close_x = (mica_render::frame::tabs_x0(&sm)
             + 2.0 * (final_w + sm.tab_gap)
@@ -803,7 +898,7 @@ mod compact_tests {
             (mica_render::frame::tabs_x0(&sm) + slot2_left + sm.tab_close_w * 0.5) as i32;
         assert!(hit_tab_close(real_close_x, 2, n, area_w, &sm, 0, anim));
         // 尚未展开到关闭按钮宽度的入场标签不得误关
-        let (slot1_left, slot1_w) = tab_slot_span(1, n, area_w, &sm, Some((1, 0.02)));
+        let (slot1_left, slot1_w) = tab_slot_span(1, n, area_w, &sm, Some(StripAnim::New(1, 0.02)));
         assert!(slot1_w < sm.tab_close_w);
         let entering_x = (mica_render::frame::tabs_x0(&sm) + slot1_left + 1.0) as i32;
         assert!(!hit_tab_close(
@@ -813,7 +908,92 @@ mod compact_tests {
             area_w,
             &sm,
             0,
-            Some((1, 0.02))
+            Some(StripAnim::New(1, 0.02))
         ));
+    }
+
+    #[test]
+    fn close_tab_animation_arms_cancels_invalidates_and_animates_two_to_one_height() {
+        TAB_COUNT.with(|c| c.set(2));
+        cancel_new_tab();
+        cancel_close_tab();
+        assert_eq!(close_tab_progress(), None);
+
+        // 武装关闭动画同时取消进行中的入场动画
+        arm_new_tab(1);
+        assert!(new_tab_progress().is_some());
+        arm_close_tab(1);
+        assert_eq!(new_tab_progress(), None);
+        let (slot, p) = close_tab_progress().expect("close anim armed");
+        assert_eq!(slot, 1);
+        assert!(p > 0.0 && p < 1.0, "缓动进度在 (0,1),得 {p}");
+
+        // 新建入场反向取消关闭动画
+        arm_new_tab(0);
+        assert_eq!(close_tab_progress(), None);
+        cancel_new_tab();
+
+        // 2→1 隐藏单标签模式:strip_h 处于 (title_h, h) 之间
+        TAB_COUNT.with(|c| c.set(1));
+        arm_close_tab(1);
+        let sm = strip_metrics();
+        assert!(sm.hide_single);
+        let h = strip_h();
+        assert!(
+            h > sm.title_h && h < sm.h,
+            "2→1 收起期间 strip_h 应在 ({}, {}) 内, 得 {h}",
+            sm.title_h,
+            sm.h
+        );
+
+        // 槽位越界自动作废
+        arm_close_tab(5);
+        assert_eq!(close_tab_progress(), None);
+
+        // 显式 0ms 不武装
+        TAB_COUNT.with(|c| c.set(2));
+        STRIP_CFG.with(|c| {
+            c.borrow_mut().anim_explicit = true;
+            c.borrow_mut().anim_ms = 0.0;
+        });
+        arm_close_tab(0);
+        assert_eq!(close_tab_progress(), None);
+
+        // 还原全局状态
+        STRIP_CFG.with(|c| {
+            c.borrow_mut().anim_explicit = false;
+            c.borrow_mut().anim_ms = 120.0;
+        });
+        cancel_close_tab();
+        cancel_new_tab();
+        TAB_COUNT.with(|c| c.set(0));
+    }
+
+    #[test]
+    fn close_tab_hit_geometry_matches_collapsing_slot_and_prevents_misclose() {
+        let sm = mica_render::frame::StripMetrics::from_scale(1.0);
+        let area_w = 1000.0;
+        let n = 2; // 原 3 标签关掉中间槽位 1,现剩 0/1 两个标签
+        let anim = Some(StripAnim::Close(1, 0.2));
+        let (slot0_left, slot0_w) = tab_slot_span(0, n, area_w, &sm, anim);
+        let (slot1_left, slot1_w) = tab_slot_span(1, n, area_w, &sm, anim);
+        let (w_closing, w_rest, closing_gap) =
+            mica_render::frame::close_tab_geometry(n, area_w, &sm, 0.2);
+        assert!((slot0_left - 0.0).abs() < 1e-3);
+        assert!((slot0_w - w_rest).abs() < 1e-3);
+        assert!((slot1_left - (w_rest + sm.tab_gap + w_closing + closing_gap)).abs() < 1e-3);
+        assert!((slot1_w - w_rest).abs() < 1e-3);
+
+        // 终态标签 1 的 × 位置在收起期间正落在空槽/偏移前区,不得命中标签 1 关闭按钮
+        let final_w = mica_render::frame::tab_w_now(n, area_w, &sm);
+        let final_close_x = (mica_render::frame::tabs_x0(&sm)
+            + (final_w + sm.tab_gap)
+            + sm.tab_close_w * 0.5) as i32;
+        assert!(!hit_tab_close(final_close_x, 1, n, area_w, &sm, 0, anim));
+
+        // 真正点在动画期标签 1 左缘 × 上才命中关闭
+        let real_close_x =
+            (mica_render::frame::tabs_x0(&sm) + slot1_left + sm.tab_close_w * 0.5) as i32;
+        assert!(hit_tab_close(real_close_x, 1, n, area_w, &sm, 0, anim));
     }
 }

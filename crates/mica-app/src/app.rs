@@ -844,7 +844,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             // strip 区(T7):命中标签则切换、+ 新建、箭头步进滚动(#39)
-            let anim_snap = new_tab_progress();
+            let anim_snap = strip_anim_snapshot();
             match strip_hit_with_anim(px, py, anim_snap) {
                 Some(mica_render::frame::StripTabHit::Tab(idx)) => {
                     // 悬停态即刻同步到按下位(点击后旧高亮不再闪别的标签);
@@ -858,8 +858,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         .with(|g| g.borrow().as_ref().map(|gpu| gpu.config.width as f32))
                         .unwrap_or(0.0);
                     let scroll = TAB_SCROLL.with(std::cell::Cell::get);
-                    let anim = anim_snap.filter(|(i, _)| *i < n);
-                    if hit_tab_close(px, idx, n, area_w, &sm, scroll, anim) {
+                    if hit_tab_close(px, idx, n, area_w, &sm, scroll, anim_snap) {
                         close_tab(idx);
                         return LRESULT(0);
                     }
