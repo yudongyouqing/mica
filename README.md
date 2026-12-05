@@ -173,19 +173,18 @@ mica +validate-config
 | `window-padding-x` / `window-padding-y` | 逻辑像素、随 DPI 缩放，保存后热重载 |
 | `window-title-font-family` / `strip-font-family` | 同一项 UI 字体配置，默认 Segoe UI，独立于终端字体；热重载 |
 | `strip-font-size` / `strip-font-weight` | 标题栏字号和字重，默认 11pt / 600 半粗体；400 常规、700 粗体，范围 100–900 |
-| `strip-title-align` | `center`（整窗居中）或 `left`，长标题省略并避开按钮 |
+| `strip-title-height` | 标题始终靠左，标题行默认高 32 个逻辑像素，最大化时增加 6 个逻辑像素 |
 | `strip-title-highlight` / `-color` / `-opacity` / `-radius` | 标题圆角底的开关、颜色、强度与半径，支持热重载 |
 | `quick-terminal-key` | 热键可重绑或设 `none` 禁用 |
 | Quick Terminal 的 shell、字体、配色、`quick-terminal-height` | 完全退出 Mica 后重启 |
 
 首次创建配置文件后需重启以开启监听；坏配置热重载会保留当前设置。
 
-例如按现有窗口的物理像素大小启动，并设置居中标题：
+下面的配置按指定的物理像素大小启动窗口，并显示标题高亮。
 
 ```ini
 window-size-pixels = 2032,1041
 window-title-font-family = Segoe UI
-strip-title-align = center
 strip-title-highlight = true
 ```
 

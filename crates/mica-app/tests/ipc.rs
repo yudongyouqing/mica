@@ -582,6 +582,165 @@ fn ordinary_pane_count() -> usize {
 }
 
 #[test]
+fn new_tab_inserts_after_active_tab_and_returns_its_index() {
+    use mica_core::ipc::PaneInfo;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::HiDpi::{
+        DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForWindow, SetThreadDpiAwarenessContext,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+    let _guard = guard().lock().unwrap_or_else(|e| e.into_inner());
+    let _app = launch_isolated();
+    assert!(wait_ready(Duration::from_secs(20)));
+    let create = || {
+        let response = exchange(&IpcRequest::new(970, "new-tab"));
+        assert_eq!(response.status, IpcStatus::Applied, "{response:?}");
+        serde_json::from_value::<PaneInfo>(response.data.unwrap()).unwrap()
+    };
+    let middle = create();
+    let last = create();
+    assert_eq!((middle.tab_index, last.tab_index), (1, 2));
+
+    let mut focus = IpcRequest::new(971, "focus");
+    focus.pane_id = Some(middle.pane_id);
+    assert_eq!(exchange(&focus).status, IpcStatus::Applied);
+    let inserted = create();
+    assert_eq!(inserted.tab_index, 2);
+    assert!(inserted.is_active_tab);
+
+    let tabs = pane_list();
+    let find = |id| tabs.iter().find(|pane| pane.pane_id == id).unwrap();
+    assert_eq!(find(middle.pane_id).tab_index, 1);
+    assert_eq!(find(inserted.pane_id).tab_index, 2);
+    assert!(find(inserted.pane_id).is_active_tab);
+    assert_eq!(find(last.pane_id).tab_index, 3);
+
+    // Revisit the first tab through the mouse path, including hint redraw
+    // after the button is released. The renderer checks both atlas identities.
+    let hwnd = HWND(inserted.window_id as usize as _);
+    unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let dpi = GetDpiForWindow(hwnd) as isize;
+        let (x, y) = (80 * dpi / 96, 55 * dpi / 96);
+        let position = LPARAM(x | (y << 16));
+        SendMessageW(hwnd, WM_LBUTTONDOWN, Some(WPARAM(1)), Some(position));
+        SendMessageW(hwnd, WM_LBUTTONUP, None, Some(position));
+        SetThreadDpiAwarenessContext(previous);
+    }
+    let active = pane_list()
+        .into_iter()
+        .find(|pane| pane.window_id == inserted.window_id && pane.is_active_tab)
+        .expect("active pane after clicking");
+    assert_eq!(active.tab_index, 0);
+}
+
+#[test]
+fn gui_tab_and_window_inherit_the_shells_reported_directory() {
+    use mica_core::ipc::{PaneInfo, ReadTextResult};
+    use std::path::Path;
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_KEYDOWN};
+
+    let _guard = guard().lock().unwrap_or_else(|e| e.into_inner());
+    let _app = launch_isolated_config("keybind = insert=new_tab\nkeybind = home=new_window\n");
+    assert!(wait_ready(Duration::from_secs(20)));
+    let mut create = IpcRequest::new(972, "new-tab");
+    create.command = Some("powershell.exe -NoLogo -NoProfile".into());
+    let response = exchange(&create);
+    assert_eq!(response.status, IpcStatus::Applied, "{response:?}");
+    let source: PaneInfo = serde_json::from_value(response.data.unwrap()).unwrap();
+    let dir = std::env::temp_dir();
+    assert_ne!(source.cwd.as_deref().map(Path::new), Some(dir.as_path()));
+
+    let send = |id, text: String| {
+        let mut req = IpcRequest::new(973, "send-text");
+        req.pane_id = Some(id);
+        req.text = Some(text);
+        assert!(matches!(
+            exchange(&req).status,
+            IpcStatus::Applied | IpcStatus::Queued
+        ));
+    };
+    let literal = dir.to_string_lossy().replace('\'', "''");
+    send(
+        source.pane_id,
+        format!(
+            "cd -LiteralPath '{literal}'; [Console]::Write(([char]27)+']7'+[char]59+([uri](Get-Location).Path).AbsoluteUri+[char]7)\r"
+        ),
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !pane_list().iter().any(|pane| {
+        pane.pane_id == source.pane_id && pane.cwd.as_deref().map(Path::new) == Some(dir.as_path())
+    }) {
+        assert!(
+            Instant::now() < deadline,
+            "shell did not report its new directory"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let hwnd = HWND(source.window_id as usize as _);
+    let send_key =
+        |key| unsafe { SendMessageW(hwnd, WM_KEYDOWN, Some(WPARAM(key)), Some(LPARAM(0))) };
+    send_key(0x2d); // Insert: create a tab through the GUI action.
+    let tab = pane_list()
+        .into_iter()
+        .find(|pane| {
+            pane.window_id == source.window_id
+                && pane.is_active_tab
+                && pane.pane_id != source.pane_id
+        })
+        .expect("new GUI tab");
+    let mut focus = IpcRequest::new(974, "focus");
+    focus.pane_id = Some(source.pane_id);
+    assert_eq!(exchange(&focus).status, IpcStatus::Applied);
+    send_key(0x24); // Home: create a separate window through the GUI action.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let window = loop {
+        if let Some(pane) = pane_list()
+            .into_iter()
+            .find(|pane| pane.window_id != source.window_id && !pane.is_quick_terminal)
+        {
+            break pane;
+        }
+        assert!(Instant::now() < deadline, "missing new GUI window");
+        std::thread::sleep(Duration::from_millis(100));
+    };
+
+    for (kind, pane) in [("tab", tab), ("window", window)] {
+        assert_eq!(
+            pane.cwd.as_deref().map(Path::new),
+            Some(dir.as_path()),
+            "new {kind}"
+        );
+        send(pane.pane_id, "echo MICA_CWD_%CD%\r".into());
+        let expected = format!(
+            "MICA_CWD_{}",
+            dir.to_string_lossy()
+                .trim_end_matches(std::path::is_separator)
+        );
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            let mut req = IpcRequest::new(975, "read-text");
+            req.pane_id = Some(pane.pane_id);
+            let response = exchange(&req);
+            assert_eq!(response.status, IpcStatus::Applied, "{response:?}");
+            let snapshot: ReadTextResult = serde_json::from_value(response.data.unwrap()).unwrap();
+            if snapshot.text.contains(&expected) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "new {kind} did not start in {dir:?}: {:?}",
+                snapshot.text
+            );
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    }
+}
+
+#[test]
 fn reopened_tab_restores_launch_env_and_registers_new_pane_owner() {
     use mica_core::ipc::{PaneInfo, ReadTextResult};
     use std::io::BufRead;
