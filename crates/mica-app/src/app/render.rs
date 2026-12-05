@@ -16,6 +16,9 @@ thread_local! {
     /// (OSC 标题变更稀少,帧间零 String 克隆)。引用不能跨下方 TABS 的
     /// get_mut 存活,故快照放独立 TLS,消费方在各 with 闭包内取用。
     static TITLE_SNAP: RefCell<Vec<(String, bool)>> = const { RefCell::new(Vec::new()) };
+    /// 顶栏 StripExtras 复用槽:帧间原地更新各 Vec/String 容量,命中 StripCache 时零堆分配。
+    static STRIP_EXTRAS_BUF: RefCell<mica_render::frame::StripExtras> =
+        RefCell::new(mica_render::frame::StripExtras::default());
 }
 
 fn take_inst_buf() -> Vec<mica_render::frame::CellInstance> {
@@ -144,10 +147,12 @@ pub(super) fn pane_scissor(
     (sx, sy, sw, sh_r)
 }
 
-/// T05 一次绘制批:pane id + scissor 矩形(px)+ 实例(该 pane 的图集批)
+/// T05 一次绘制批:pane id + scissor 矩形(px)+ 批原点偏移 + 实例(该 pane 的图集批)
 struct PaneBatch {
     pane_id: u64,
     scissor: (u32, u32, u32, u32),
+    offset: [f32; 2],
+    glyph_start: usize,
     insts: Vec<mica_render::frame::CellInstance>,
     opacity: f32,
 }
@@ -194,9 +199,10 @@ pub(super) fn draw_frame() {
     }
     // 条高先取(动态:单标签隐藏第二行;取值含 TABS 借用,须在 guard 外)
     let _ = tab_scroll_adjust(0);
-    let sh = strip_h();
+    let sm = strip_metrics();
+    let sh = super::strip::strip_h_for(&sm);
     // 终态条高:入场动画只做视觉位移,网格/PTY resize 以此为准
-    let sh_final = strip_h_final();
+    let sh_final = super::strip::strip_h_final_for(&sm);
     // T05 批次容器:TABS 闭包填充,GPU 阶段消费(闭包早退 = 空批,
     // GPU 阶段退化为纯清屏帧)。实例缓冲取自池,帧尾归还(P2-1)
     let mut pane_batches: Vec<PaneBatch> = Vec::new();
@@ -229,8 +235,12 @@ pub(super) fn draw_frame() {
                 }
             });
         }
-        let tab_colors = guard.iter().map(|tab| tab.color).collect();
-        let tab_badges = super::strip::tab_badges(&guard);
+        STRIP_EXTRAS_BUF.with(|buf| {
+            let mut ex = buf.borrow_mut();
+            ex.tab_colors.clear();
+            ex.tab_colors.extend(guard.iter().map(|tab| tab.color));
+            super::strip::fill_tab_badges(&guard, &mut ex.tab_badges);
+        });
         // 标签悬停 tooltip 文案:每帧现算(pane 徽标备注即时反映,清空
         // 即回纯标题);记录时的标签总数不符(建/关标签挪动下标)即不画
         let tab_tip = HOVER_TAB_TIP
@@ -392,10 +402,7 @@ pub(super) fn draw_frame() {
             );
             let mut insts = take_inst_buf();
             repack_into(&t.row_insts, &mut insts);
-            for inst in &mut insts {
-                inst.pos_uv[0] += rect.x;
-                inst.pos_uv[1] += rect.y;
-            }
+            let glyph_start: usize = t.row_insts.iter().map(|r| r.bg.len()).sum();
             if let Some(hover) = HOVER_PATH.with(|h| *h.borrow())
                 && let Some(hl) = path_hover_rect(
                     hover,
@@ -415,7 +422,7 @@ pub(super) fn draw_frame() {
                 ];
                 let h = hl.h.min(2.0);
                 insts.push(mica_render::frame::CellInstance {
-                    pos_uv: [hl.x, hl.y + hl.h - h, 0.0, 0.0],
+                    pos_uv: [hl.x - rect.x, hl.y - rect.y + hl.h - h, 0.0, 0.0],
                     size_uv: [hl.w, h, 0.0, 0.0],
                     fg: color,
                     bg: color,
@@ -425,6 +432,8 @@ pub(super) fn draw_frame() {
             pane_batches.push(PaneBatch {
                 pane_id: pane.id,
                 scissor: (sx, sy, sw, sh_r),
+                offset: [rect.x, rect.y],
+                glyph_start,
                 insts,
                 opacity: if pane.id == focused_pane_id {
                     1.0
@@ -447,7 +456,6 @@ pub(super) fn draw_frame() {
             Some(_) => mica_render::frame::ExitDot::Red,
             None => mica_render::frame::ExitDot::Gray,
         });
-        let sm = strip_metrics();
         if t.strip_router.is_none() {
             STRIP_CACHE.with(|c| c.borrow_mut().clear());
             let cfg = STRIP_CFG.with(|c| c.borrow().clone());
@@ -544,43 +552,50 @@ pub(super) fn draw_frame() {
                 .iter()
                 .map(|(t, active)| (t.as_str(), *active))
                 .collect();
-            STRIP_CACHE.with(|cache| {
-                strip_buf.extend_from_slice(cache.borrow_mut().get(
-                    &titles,
-                    strip_r,
-                    hint_r,
-                    &ui_m,
-                    &t.palette,
-                    &sm,
-                    mica_render::frame::StripExtras {
-                        drop_slot: tab_drag::drop_slot(),
-                        window_title: lock.clone().or_else(|| t.term.cwd().map(str::to_owned)),
-                        tab_colors,
-                        tab_badges,
-                        tab_shortcuts: tab_shortcuts(titles.len()),
-                        exit_dot,
-                        caption_x: Some(area_w - 3.0 * sm.caption_w),
-                        layout: mica_render::frame::StripLayout {
-                            tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
-                        },
-                        pane_exit,
-                        hover: HOVER_STRIP.with(std::cell::Cell::get),
-                        zoomed: WINDOW_MAXIMIZED.get(),
-                        focus: FOCUS_PHASE.with(std::cell::Cell::get),
-                        capsule_dx: capsule_dx_now(),
-                        drag: DRAG_TAB.with(std::cell::Cell::get).map(|i| {
-                            (
-                                i,
-                                DRAG_SLOT.with(std::cell::Cell::get),
-                                DRAG_X.with(std::cell::Cell::get),
-                            )
-                        }),
-                        tab_dx: TAB_DX.with(|d| d.borrow().clone()),
-                        new_tab: super::strip::new_tab_progress(),
-                        close_tab: super::strip::close_tab_progress(),
-                    },
-                    atlas_key,
-                ))
+            STRIP_EXTRAS_BUF.with(|buf| {
+                let mut ex = buf.borrow_mut();
+                ex.drop_slot = tab_drag::drop_slot();
+                let want_title = lock.as_deref().or_else(|| t.term.cwd());
+                match (&mut ex.window_title, want_title) {
+                    (Some(dst), Some(src)) => {
+                        if dst.as_str() != src {
+                            dst.clear();
+                            dst.push_str(src);
+                        }
+                    }
+                    (slot, Some(src)) => *slot = Some(src.to_owned()),
+                    (slot, None) => *slot = None,
+                }
+                super::strip::fill_tab_shortcuts(titles.len(), &mut ex.tab_shortcuts);
+                ex.exit_dot = exit_dot;
+                ex.caption_x = Some(area_w - 3.0 * sm.caption_w);
+                ex.layout = mica_render::frame::StripLayout {
+                    tab_scroll: TAB_SCROLL.with(std::cell::Cell::get),
+                };
+                ex.pane_exit = pane_exit;
+                ex.hover = HOVER_STRIP.with(std::cell::Cell::get);
+                ex.zoomed = WINDOW_MAXIMIZED.get();
+                ex.focus = FOCUS_PHASE.with(std::cell::Cell::get);
+                ex.capsule_dx = capsule_dx_now();
+                ex.drag = DRAG_TAB.with(std::cell::Cell::get).map(|i| {
+                    (
+                        i,
+                        DRAG_SLOT.with(std::cell::Cell::get),
+                        DRAG_X.with(std::cell::Cell::get),
+                    )
+                });
+                TAB_DX.with(|d| {
+                    let src = d.borrow();
+                    ex.tab_dx.clear();
+                    ex.tab_dx.extend_from_slice(&src);
+                });
+                ex.new_tab = super::strip::new_tab_progress();
+                ex.close_tab = super::strip::close_tab_progress();
+                STRIP_CACHE.with(|cache| {
+                    strip_buf.extend_from_slice(cache.borrow_mut().get_borrowed(
+                        &titles, strip_r, hint_r, &ui_m, &t.palette, &sm, &ex, atlas_key,
+                    ))
+                });
             });
         });
         // D28 hover 气泡:悬停链接的 URI overlay(锚点在 WM_MOUSEHOVER 记录)
@@ -655,21 +670,25 @@ pub(super) fn draw_frame() {
                 .map(|(_, r)| *r);
             if let Some(pr) = pane_rect {
                 if search_open {
-                    let mut hit_rects: Vec<(f32, f32, f32, f32, bool)> = Vec::new();
+                    let mut cur_rect: Option<(f32, f32, f32, f32)> = None;
+                    let min_line = -offset;
+                    let max_line = rows - offset;
                     SEARCH_MATCHES.with(|m| {
                         let matches = m.borrow();
-                        for (mi, (line, col, len)) in matches.iter().enumerate() {
-                            let view = line + offset;
-                            if !(0..rows).contains(&view) {
-                                continue;
+                        let start = matches.partition_point(|(line, _, _)| *line < min_line);
+                        for (rel, (line, col, len)) in matches[start..].iter().enumerate() {
+                            if *line >= max_line {
+                                break;
                             }
+                            let mi = start + rel;
+                            let view = line + offset;
                             let (x, y, w) = (
                                 pr.x + *col as f32 * t.metrics.cell_width,
                                 pr.y + view as f32 * t.metrics.line_height,
                                 *len as f32 * t.metrics.cell_width,
                             );
                             if mi == cur {
-                                hit_rects.push((x, y, w, t.metrics.line_height, true));
+                                cur_rect = Some((x, y, w, t.metrics.line_height));
                             } else {
                                 let lh = t.metrics.line_height;
                                 let b = 2.0;
@@ -680,35 +699,41 @@ pub(super) fn draw_frame() {
                             }
                         }
                     });
-                    let hl_cur = [
-                        yellow[0] as f32 / 255.0,
-                        yellow[1] as f32 / 255.0,
-                        yellow[2] as f32 / 255.0,
-                        0.0,
-                    ];
-                    let ink_dark = [0.05, 0.05, 0.05, 0.0];
-                    for batch in pane_batches.iter_mut() {
-                        if batch.pane_id != focused_pane_id {
-                            continue;
-                        }
-                        let batch_insts = &mut batch.insts;
-                        for inst in batch_insts.iter_mut() {
-                            let (ix, iy, iw, ih) = (
-                                inst.pos_uv[0],
-                                inst.pos_uv[1],
-                                inst.size_uv[0],
-                                inst.size_uv[1],
-                            );
-                            for &(hx, hy, hw, hh, _is_cur) in hit_rects.iter() {
+                    if let Some((hx, hy, hw, hh)) = cur_rect {
+                        let hl_cur = [
+                            yellow[0] as f32 / 255.0,
+                            yellow[1] as f32 / 255.0,
+                            yellow[2] as f32 / 255.0,
+                            0.0,
+                        ];
+                        let ink_dark = [0.05, 0.05, 0.05, 0.0];
+                        // RLE 背景兼容:不原地改写合并后的 row.bg,在 overlay 层画精准黄色底块
+                        // 并重绘命中区间内的字形(黑墨黄底),仅扫描焦点 pane 的字形段。
+                        search_overlay.push(mk_quad(hx, hy, hw, hh, yellow));
+                        if let Some(batch) =
+                            pane_batches.iter().find(|b| b.pane_id == focused_pane_id)
+                        {
+                            let [ox, oy] = batch.offset;
+                            for inst in &batch.insts[batch.glyph_start..] {
+                                let (ix, iy, iw, ih) = (
+                                    inst.pos_uv[0] + ox,
+                                    inst.pos_uv[1] + oy,
+                                    inst.size_uv[0],
+                                    inst.size_uv[1],
+                                );
                                 if ix < hx + hw && ix + iw > hx && iy < hy + hh && iy + ih > hy {
-                                    if inst.size_uv[2] > 0.0 {
-                                        inst.fg = ink_dark;
-                                        inst.bg = hl_cur;
-                                    } else {
-                                        inst.fg = hl_cur;
-                                        inst.bg = hl_cur;
+                                    let mut copy = *inst;
+                                    copy.pos_uv[0] = ix;
+                                    copy.pos_uv[1] = iy;
+                                    if copy.size_uv[2] > 0.0 {
+                                        copy.fg = ink_dark;
+                                        copy.bg = hl_cur;
+                                        search_overlay.push(copy);
+                                    } else if ih <= 3.0 {
+                                        copy.fg = ink_dark;
+                                        copy.bg = ink_dark;
+                                        search_overlay.push(copy);
                                     }
-                                    break;
                                 }
                             }
                         }
@@ -820,8 +845,12 @@ pub(super) fn draw_frame() {
                     return; // 批构建后 pane 已关:整批丢弃
                 };
                 gpu.renderer.set_atlas(&p.terminal.router.atlas());
-                gpu.renderer
-                    .draw_batch_with_opacity(insts, Some(*scissor), batch.opacity);
+                gpu.renderer.draw_batch_with_offset_and_opacity(
+                    insts,
+                    Some(*scissor),
+                    batch.offset,
+                    batch.opacity,
+                );
             });
         }
         // strip + 搜索 overlay:焦点图集,无 scissor(strip 在 pane 区外)

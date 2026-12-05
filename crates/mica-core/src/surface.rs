@@ -251,7 +251,7 @@ struct MarkRecord {
 }
 
 /// 滚动历史行数上限(与 Config::scrolling_history 同源)。
-const SCROLLBACK_LIMIT: usize = 10_000;
+pub const SCROLLBACK_LIMIT: usize = 10_000;
 
 /// 行属性表上限:长会话千级 prompt 足够,jump 只关心最近的。
 const MAX_MARKS: usize = 4096;
@@ -311,14 +311,19 @@ impl Surface {
             self.parser.advance(&mut self.term, slice);
             return;
         }
-        // 临近或已达 SCROLLBACK_LIMIT:分小块放宽上限 → 喂入 → 统计超额淘汰数 → 恢复上限。
-        // 用本块实际行数上界收紧 headroom,避免每次 chunk 都越过 Storage 缓存阈值反复整表旋转。
-        for chunk in slice.chunks(4096) {
+        // 临近或已达 SCROLLBACK_LIMIT:按 16 KiB 分块放宽上限 → 喂入 → 统计超额淘汰数 → 恢复上限,
+        // 相比 4 KiB 块减少 4× update_history 往返;单块内直接复用已计换行数免二次遍历。
+        const TRACKED_CHUNK: usize = 16 * 1024;
+        for chunk in slice.chunks(TRACKED_CHUNK) {
             if self.term.mode().contains(TermMode::ALT_SCREEN) {
                 self.parser.advance(&mut self.term, chunk);
                 continue;
             }
-            let chunk_nl = chunk.iter().filter(|&&b| b == b'\n').count();
+            let chunk_nl = if chunk.len() == slice.len() {
+                newlines
+            } else {
+                chunk.iter().filter(|&&b| b == b'\n').count()
+            };
             let headroom = (chunk_nl + chunk.len() / cols + self.size.screen_lines.max(1) + 4)
                 .min(chunk.len() + self.size.screen_lines.max(1) * 4);
             self.term

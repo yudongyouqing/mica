@@ -21,6 +21,8 @@ struct Globals {
     /// (cover 平铺采样归一在 shader 做)
     bg_alpha_size: vec4f,
     pane_tint: vec4f,
+    /// 分屏批原点偏移 (xy = pane 左上角像素坐标, zw 保留),免 CPU 逐实例加法遍历
+    pane_offset: vec4f,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var glyphs: texture_2d<f32>;
@@ -49,8 +51,8 @@ fn vs(
     @location(3) bg: vec4f,
 ) -> VsOut {
     let corner = CORNERS[vi];
-    let x = pos_uv.x + corner.x * size_uv.x;
-    let y = pos_uv.y + corner.y * size_uv.y;
+    let x = pos_uv.x + globals.pane_offset.x + corner.x * size_uv.x;
+    let y = pos_uv.y + globals.pane_offset.y + corner.y * size_uv.y;
     var out: VsOut;
     out.pos = vec4f(x / globals.viewport.x * 2.0 - 1.0, 1.0 - y / globals.viewport.y * 2.0, 0.0, 1.0);
     // Map the full texel domain to geometry. Rasterization already evaluates

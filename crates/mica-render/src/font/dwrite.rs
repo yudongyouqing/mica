@@ -69,16 +69,24 @@ impl FamilyFaces {
     }
 }
 
-/// Collapse the three horizontally offset ClearType samples symmetrically.
-fn grayscale_coverage(raw: &[u8]) -> Vec<u8> {
-    raw.as_chunks::<3>()
-        .0
-        .iter()
-        .map(|&[r, g, b]| ((u16::from(r) + u16::from(g) + u16::from(b) + 1) / 3) as u8)
-        .collect()
+/// Collapse the three horizontally offset ClearType samples symmetrically into `out`.
+fn grayscale_coverage_into(raw: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    let (chunks, _) = raw.as_chunks::<3>();
+    out.reserve(chunks.len());
+    for &[r, g, b] in chunks {
+        out.push(((u16::from(r) + u16::from(g) + u16::from(b) + 1) / 3) as u8);
+    }
 }
 
-type RunCacheBucket = BoundedCache<Box<[char]>, Option<Vec<ClusterLayout>>>;
+/// Collapse the three horizontally offset ClearType samples symmetrically.
+fn grayscale_coverage(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    grayscale_coverage_into(raw, &mut out);
+    out
+}
+
+type RunCacheBucket = BoundedCache<std::sync::Arc<[char]>, Option<Vec<ClusterLayout>>>;
 
 pub struct DwriteRouter {
     factory: IDWriteFactory,
@@ -107,6 +115,9 @@ pub struct DwriteRouter {
     /// 零分配借用查询;值为 `None` 表示该段无连字(命中零克隆直回退线性逐字)。
     run_caches: [RunCacheBucket; 4],
     shape_scratch: ShapeScratch,
+    /// 光栅化复用缓冲(ClearType 3x1 + R8 coverage):消除每次冷字形光栅化的 3 次堆分配。
+    raster_raw: Vec<u8>,
+    raster_cov: Vec<u8>,
 }
 
 /// 缓存键的样式位:bold=bit0,italic=bit1。
@@ -139,6 +150,64 @@ fn cached_face_with_glyph(face: &IDWriteFontFace, ch: char) -> Option<(IDWriteFo
 }
 
 impl DwriteRouter {
+    /// 启动期轻量字体度量探测:仅解析首命中家族的 plain 面并记录可用家族名,
+    /// 不分配 1 MiB `GlyphAtlas`、不创建粗斜体面、不做连字 COM 探测。
+    pub fn measure_metrics(
+        font_size_pt: f32,
+        families: &[&str],
+    ) -> anyhow::Result<(FontMetrics, Vec<String>)> {
+        let factory = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)? };
+        let mut collection: Option<IDWriteFontCollection> = None;
+        // SAFETY: 出参由本侧 Option 承接;checkForUpdates=false 免重扫系统字体注册表
+        unsafe { factory.GetSystemFontCollection(&mut collection, false)? };
+        let collection = collection.ok_or_else(|| anyhow::anyhow!("no system font collection"))?;
+
+        let em_size_dip = font_size_pt * 96.0 / 72.0;
+        let mut names = Vec::new();
+        let mut metrics = None;
+        for name in families {
+            let wide: HSTRING = (*name).into();
+            let mut index = 0u32;
+            let mut exists = BOOL::default();
+            // SAFETY: index/exists 出参由本侧持有
+            unsafe { collection.FindFamilyName(&wide, &mut index, &mut exists)? };
+            if !exists.as_bool() {
+                continue;
+            }
+            if metrics.is_none() {
+                // SAFETY: index 来自 FindFamilyName 的成功探测
+                let family = unsafe { collection.GetFontFamily(index)? };
+                let plain = unsafe {
+                    family.GetFirstMatchingFont(
+                        DWRITE_FONT_WEIGHT_NORMAL,
+                        DWRITE_FONT_STRETCH_NORMAL,
+                        DWRITE_FONT_STYLE_NORMAL,
+                    )?
+                };
+                let plain_face = unsafe { plain.CreateFontFace()? };
+                let mut dm = DWRITE_FONT_METRICS::default();
+                unsafe { plain.GetMetrics(&mut dm) };
+                let m_idx = [glyph_index_for(&plain_face, 'M')?];
+                let mut gm = [DWRITE_GLYPH_METRICS::default()];
+                unsafe {
+                    plain_face.GetDesignGlyphMetrics(m_idx.as_ptr(), 1, gm.as_mut_ptr(), false)?;
+                }
+                metrics = Some(FontMetrics::from_dwrite(
+                    dm.ascent,
+                    dm.descent,
+                    dm.lineGap,
+                    dm.designUnitsPerEm,
+                    em_size_dip,
+                    gm[0].advanceWidth,
+                ));
+            }
+            names.push((*name).to_string());
+        }
+        let metrics =
+            metrics.ok_or_else(|| anyhow::anyhow!("no font family resolved from {families:?}"))?;
+        Ok((metrics, names))
+    }
+
     /// 共享图集路由(2026-10-12):与既有路由共写同一图集——strip UI
     /// 字体路由与终端路由的绑定方式;单 draw 单纹理的硬约束
     pub fn new_with_atlas(
@@ -151,6 +220,7 @@ impl DwriteRouter {
             families,
             Some(atlas),
             DWRITE_FONT_WEIGHT_NORMAL,
+            false,
         )?;
         // 版本哨兵对齐共享图集当前值(其上已有终端字形——不能误清)
         r.last_atlas_version = r.atlas.borrow().version();
@@ -163,7 +233,13 @@ impl DwriteRouter {
     }
 
     pub fn new(font_size_pt: f32, families: &[&str]) -> anyhow::Result<Self> {
-        Self::new_internal(font_size_pt, families, None, DWRITE_FONT_WEIGHT_NORMAL)
+        Self::new_internal(
+            font_size_pt,
+            families,
+            None,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+        )
     }
     /// Select a real UI font weight; terminal constructors retain regular faces.
     pub fn new_ui(
@@ -181,6 +257,7 @@ impl DwriteRouter {
             families,
             atlas,
             DWRITE_FONT_WEIGHT(i32::from(weight)),
+            true,
         )?;
         router.last_atlas_version = router.atlas.borrow().version();
         Ok(router)
@@ -190,6 +267,7 @@ impl DwriteRouter {
         families: &[&str],
         atlas: Option<std::rc::Rc<std::cell::RefCell<GlyphAtlas>>>,
         normal_weight: DWRITE_FONT_WEIGHT,
+        is_ui: bool,
     ) -> anyhow::Result<Self> {
         // SAFETY: 工厂创建,T 由 turbofish 指定
         let factory = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)? };
@@ -219,13 +297,17 @@ impl DwriteRouter {
             };
             let plain = pick(normal_weight, DWRITE_FONT_STYLE_NORMAL)?;
             let bold = pick(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL)?;
-            let italic = pick(normal_weight, DWRITE_FONT_STYLE_ITALIC)?;
-            let bold_italic = pick(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC)?;
             // SAFETY: IDWriteFont::CreateFontFace 无额外前提;构造期缓存避免热路径重复建 COM 对象
             let plain_face = unsafe { plain.CreateFontFace()? };
             let bold_face = unsafe { bold.CreateFontFace()? };
-            let italic_face = unsafe { italic.CreateFontFace()? };
-            let bold_italic_face = unsafe { bold_italic.CreateFontFace()? };
+            // UI 顶栏仅使用常规/粗体(活跃标签),跳过 italic/bold_italic COM 字体面创建
+            let (italic_face, bold_italic_face) = if is_ui {
+                (plain_face.clone(), bold_face.clone())
+            } else {
+                let italic = pick(normal_weight, DWRITE_FONT_STYLE_ITALIC)?;
+                let bold_italic = pick(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC)?;
+                unsafe { (italic.CreateFontFace()?, bold_italic.CreateFontFace()?) }
+            };
             let mut dm = DWRITE_FONT_METRICS::default();
             // SAFETY: GetMetrics 无 Result,只填充本侧结构体
             unsafe { plain.GetMetrics(&mut dm) };
@@ -259,16 +341,18 @@ impl DwriteRouter {
             em_size_dip,
             resolved[0].max_advance_du,
         );
-        // 连字探测(D16):主字体 shape 若干常见连字序列,全都不产合成
-        // 字形则关闭整条 shaping 路径(探测在构造期,零运行时成本)
+        // 连字探测(D16):UI 路由不需要编程连字,跳过探测省去全部 COM shaping 往返;
+        // 终端路由探测全家族(链中任一支持连字即启用)。
         let mut shape_scratch = ShapeScratch::default();
-        // 探测全家族:链中任一支持连字即启用(承载段不支持时 cluster
-        // 自然 1:1 回退逐字,不会误渲染)
-        let ligature_family = text_analyzer.as_ref().and_then(|analyzer| {
-            resolved
-                .iter()
-                .find(|f| probe_ligatures(analyzer, &f.plain_face, em_size_dip, &mut shape_scratch))
-        });
+        let ligature_family = if is_ui {
+            None
+        } else {
+            text_analyzer.as_ref().and_then(|analyzer| {
+                resolved.iter().find(|f| {
+                    probe_ligatures(analyzer, &f.plain_face, em_size_dip, &mut shape_scratch)
+                })
+            })
+        };
         let ligatures = ligature_family.is_some();
         if let Some(f) = ligature_family {
             eprintln!("ligatures: enabled for {}", f.name);
@@ -297,6 +381,8 @@ impl DwriteRouter {
                 BoundedCache::new(512 * 1024, 256, shaping_budget.clone())
             }),
             shape_scratch,
+            raster_raw: Vec::new(),
+            raster_cov: Vec::new(),
         })
     }
 
@@ -331,6 +417,10 @@ impl DwriteRouter {
     #[cfg(test)]
     fn run_cache_len(&self) -> usize {
         self.run_caches.iter().map(BoundedCache::len).sum()
+    }
+    #[cfg(test)]
+    pub(crate) fn enable_ligatures_for_test(&mut self) {
+        self.ligatures = true;
     }
     /// Must precede building grid, strip and overlay for this atlas.
     pub fn prepare_frame(&mut self, fingerprint: u64, max_dimension: u32) -> bool {
@@ -471,18 +561,20 @@ impl DwriteRouter {
         if !Self::raster_dimensions_ok(w, h) {
             return Some(self.replacement());
         }
-        let mut raw = vec![0u8; w as usize * h as usize * 3]; // 3x1:RGB 亚像素
+        let raw_len = w as usize * h as usize * 3; // 3x1:RGB 亚像素
+        self.raster_raw.clear();
+        self.raster_raw.resize(raw_len, 0);
         // SAFETY: 缓冲恰好 bounds 大小 × 3 字节/像素
         unsafe {
             analysis
-                .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut raw)
+                .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut self.raster_raw)
                 .ok()?
         };
-        let coverage = grayscale_coverage(&raw);
+        grayscale_coverage_into(&self.raster_raw, &mut self.raster_cov);
         let rect = self
             .atlas
             .borrow_mut()
-            .insert(&GlyphBitmap::from_coverage(w, h, coverage));
+            .insert_coverage(w, h, &self.raster_cov);
         // 字形相对格左上:水平 = bounds.left;垂直 = ascent + bounds.top(top 为负 = 基线上方)
         // UV = 纹素坐标(2026-10-08 页追加式):shader 用 globals.atlas_size
         // 归一——高度追加不再改变既有条目的采样位置
@@ -548,18 +640,20 @@ impl DwriteRouter {
             if !Self::raster_dimensions_ok(w as u32, h as u32) {
                 return self.replacement();
             }
-            let mut raw = vec![0u8; (w * h) as usize * 3];
+            let raw_len = (w * h) as usize * 3;
+            self.raster_raw.clear();
+            self.raster_raw.resize(raw_len, 0);
             if analysis
-                .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut raw)
+                .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut self.raster_raw)
                 .is_err()
             {
                 return blank_glyph();
             }
-            let coverage = grayscale_coverage(&raw);
-            let rect = self
-                .atlas
-                .borrow_mut()
-                .insert(&GlyphBitmap::from_coverage(w as u32, h as u32, coverage));
+            grayscale_coverage_into(&self.raster_raw, &mut self.raster_cov);
+            let rect =
+                self.atlas
+                    .borrow_mut()
+                    .insert_coverage(w as u32, h as u32, &self.raster_cov);
             GlyphInfo {
                 uv: [rect.u as f32, rect.v as f32, rect.w as f32, rect.h as f32],
                 size_px: [w as f32, h as f32],
@@ -774,7 +868,7 @@ impl DwriteRouter {
             ShapeOutcome::Merged => true,
         };
         if !has_merged {
-            let key: Box<[char]> = chars.into();
+            let key: std::sync::Arc<[char]> = std::sync::Arc::from(chars);
             let bytes = key.len() * std::mem::size_of::<char>() + 64;
             self.run_caches[bucket].insert(key, None, bytes);
             return Some(None);
@@ -843,7 +937,7 @@ impl DwriteRouter {
             }
             u = v;
         }
-        let key: Box<[char]> = chars.into();
+        let key: std::sync::Arc<[char]> = std::sync::Arc::from(chars);
         if !any_ligature {
             let bytes = key.len() * std::mem::size_of::<char>() + 64;
             self.run_caches[bucket].insert(key, None, bytes);
@@ -950,8 +1044,7 @@ impl GlyphRouter for DwriteRouter {
         if let Some((pw, ph, cov)) =
             crate::font::sprite::draw(ch as u32, self.metrics.cell_width, self.metrics.line_height)
         {
-            let bmp = GlyphBitmap::from_coverage(pw, ph, cov);
-            let rect = self.atlas.borrow_mut().insert(&bmp);
+            let rect = self.atlas.borrow_mut().insert_coverage(pw, ph, &cov);
             let info = GlyphInfo {
                 uv: [rect.u as f32, rect.v as f32, rect.w as f32, rect.h as f32],
                 size_px: [self.metrics.cell_width, self.metrics.line_height],

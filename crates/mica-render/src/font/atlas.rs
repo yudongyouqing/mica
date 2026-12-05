@@ -165,6 +165,63 @@ struct AtlasEntry {
     hash: u64,
     rect: Rect,
 }
+
+const EMPTY_ENTRY: AtlasEntry = AtlasEntry {
+    hash: 0,
+    rect: Rect {
+        u: u32::MAX,
+        v: 0,
+        w: 0,
+        h: 0,
+    },
+};
+
+#[inline]
+fn fx_mix(h: u64, v: u64) -> u64 {
+    h.rotate_left(5)
+        .wrapping_add(v)
+        .wrapping_mul(0x517c_c1b7_2722_0a95)
+}
+
+fn hash_coverage_bytes(width: u32, height: u32, coverage: &[u8]) -> u64 {
+    let mut h = fx_mix(u64::from(width), u64::from(height));
+    h = fx_mix(h, 1);
+    let (chunks, rem) = coverage.as_chunks::<8>();
+    for &c in chunks {
+        h = fx_mix(h, u64::from_le_bytes(c));
+    }
+    for &b in rem {
+        h = fx_mix(h, u64::from(b));
+    }
+    h
+}
+
+fn hash_bitmap(bmp: &GlyphBitmap) -> u64 {
+    if bmp.format == GlyphFormat::Coverage {
+        let mut h = fx_mix(u64::from(bmp.width), u64::from(bmp.height));
+        h = fx_mix(h, 1);
+        let (rgba_chunks, _) = bmp.pixels.as_chunks::<32>();
+        for c in rgba_chunks {
+            let word = u64::from_le_bytes([c[3], c[7], c[11], c[15], c[19], c[23], c[27], c[31]]);
+            h = fx_mix(h, word);
+        }
+        let tail_start = rgba_chunks.len() * 32;
+        for px in bmp.pixels[tail_start..].as_chunks::<4>().0 {
+            h = fx_mix(h, u64::from(px[3]));
+        }
+        return h;
+    }
+    let mut h = fx_mix(u64::from(bmp.width), u64::from(bmp.height));
+    h = fx_mix(h, 2);
+    let (chunks, rem) = bmp.pixels.as_chunks::<8>();
+    for &c in chunks {
+        h = fx_mix(h, u64::from_le_bytes(c));
+    }
+    for &b in rem {
+        h = fx_mix(h, u64::from(b));
+    }
+    h
+}
 fn index_budget() -> Arc<ByteBudget> {
     static BUDGET: OnceLock<Arc<ByteBudget>> = OnceLock::new();
     BUDGET
@@ -191,9 +248,10 @@ pub struct GlyphAtlas {
     data: Vec<u8>,
     permit: BytePermit,
     shelves: Vec<Shelf>,
-    // Sorted metadata can move; bitmap pixel UVs never do. Full byte comparison
-    // resolves hash collisions, so an LRU miss cannot append duplicate ink.
+    // Open-addressed hash table (linear probing, empty sentinel rect.u == u32::MAX):
+    // O(1) dedup lookup & insert with exact BytePermit capacity accounting.
     index: Vec<AtlasEntry>,
+    index_count: usize,
     index_permit: BytePermit,
     index_max_bytes: usize,
     version: u64,
@@ -251,6 +309,7 @@ impl GlyphAtlas {
             permit,
             shelves: Vec::new(),
             index: Vec::new(),
+            index_count: 0,
             index_permit: index_budget()
                 .reserve(0)
                 .expect("zero-byte index reservation"),
@@ -355,6 +414,67 @@ impl GlyphAtlas {
                 }
             })
     }
+
+    /// 收集 `revision` 之后的多块脏矩形(至多 8 块并按面积开销贪心合并),
+    /// 避免跨 shelf 的两个零星字形把整张图集打包成一个巨大包围盒上传。
+    pub fn dirty_rects_since(&self, revision: u64, out: &mut Vec<Rect>) {
+        out.clear();
+        if revision == self.revision {
+            return;
+        }
+        if revision > self.revision || self.dirty.front().is_none_or(|(r, _)| revision + 1 < *r) {
+            out.push(Rect {
+                u: 0,
+                v: 0,
+                w: self.width,
+                h: self.height,
+            });
+            return;
+        }
+        const MAX_RECTS: usize = 8;
+        let union = |a: Rect, b: Rect| -> Rect {
+            let u = a.u.min(b.u);
+            let v = a.v.min(b.v);
+            Rect {
+                u,
+                v,
+                w: (a.u + a.w).max(b.u + b.w) - u,
+                h: (a.v + a.h).max(b.v + b.h) - v,
+            }
+        };
+        let area = |r: Rect| u64::from(r.w) * u64::from(r.h);
+        for &(r, rect) in &self.dirty {
+            if r <= revision || rect.w == 0 || rect.h == 0 {
+                continue;
+            }
+            let mut merged = false;
+            for existing in out.iter_mut() {
+                let u = union(*existing, rect);
+                if area(u) <= (area(*existing) + area(rect)) * 2 {
+                    *existing = u;
+                    merged = true;
+                    break;
+                }
+            }
+            if !merged {
+                if out.len() < MAX_RECTS {
+                    out.push(rect);
+                } else {
+                    let mut best_i = 0;
+                    let mut best_waste = u64::MAX;
+                    for (idx, existing) in out.iter().enumerate() {
+                        let u = union(*existing, rect);
+                        let waste = area(u).saturating_sub(area(*existing) + area(rect));
+                        if waste < best_waste {
+                            best_waste = waste;
+                            best_i = idx;
+                        }
+                    }
+                    out[best_i] = union(out[best_i], rect);
+                }
+            }
+        }
+    }
     /// Called once at the frame boundary, including hidden-to-visible transitions.
     /// One failed working set gets one retry. Unchanged oversized viewports do not
     /// cause generation/rebuild storms; quota release or changed content retries.
@@ -382,6 +502,7 @@ impl GlyphAtlas {
         self.shelves.clear();
         self.index.clear();
         self.index.shrink_to_fit();
+        self.index_count = 0;
         self.index_permit.shrink(self.index_permit.bytes());
         self.seed_fallback();
         self.version += 1;
@@ -403,6 +524,20 @@ impl GlyphAtlas {
         if let Some(rect) = self.try_insert(bmp) {
             return rect;
         }
+        self.mark_exhausted(bmp.width, bmp.height);
+        self.fallback_rect()
+    }
+
+    /// 直接写入 R8 灰度 coverage 切片:免构造 4× 临时 RGBA `GlyphBitmap`、免 4× 字节哈希。
+    pub fn insert_coverage(&mut self, width: u32, height: u32, coverage: &[u8]) -> Rect {
+        if let Some(rect) = self.try_insert_coverage(width, height, coverage) {
+            return rect;
+        }
+        self.mark_exhausted(width, height);
+        self.fallback_rect()
+    }
+
+    fn mark_exhausted(&mut self, width: u32, height: u32) {
         if !self.exhausted
             && self
                 .last_limit_log
@@ -413,20 +548,44 @@ impl GlyphAtlas {
                 "Mica: atlas {} resource limit ({} bytes, {}x{} glyph); using visible replacement until frame-boundary recovery",
                 self.id,
                 self.data.len(),
-                bmp.width,
-                bmp.height
+                width,
+                height
             );
         }
         self.exhausted = true;
-        self.fallback_rect()
     }
+
+    #[inline]
+    fn slot_for(hash: u64, cap: usize) -> usize {
+        if cap.is_power_of_two() {
+            (hash as usize) & (cap - 1)
+        } else {
+            (hash as usize) % cap
+        }
+    }
+
+    fn index_insert_entry(&mut self, entry: AtlasEntry) {
+        let cap = self.index.len();
+        debug_assert!(cap > 0);
+        let mut slot = Self::slot_for(entry.hash, cap);
+        loop {
+            if self.index[slot].rect.u == u32::MAX {
+                self.index[slot] = entry;
+                self.index_count += 1;
+                return;
+            }
+            slot += 1;
+            if slot == cap {
+                slot = 0;
+            }
+        }
+    }
+
     fn try_insert(&mut self, bmp: &GlyphBitmap) -> Option<Rect> {
-        use std::hash::{Hash, Hasher};
-        let mut hash = std::collections::hash_map::DefaultHasher::new();
-        (bmp.width, bmp.height, bmp.format).hash(&mut hash);
-        bmp.pixels.hash(&mut hash);
-        self.try_insert_with_hash(bmp, hash.finish())
+        let hash = hash_bitmap(bmp);
+        self.try_insert_with_hash(bmp, hash)
     }
+
     fn same_bitmap(&self, rect: Rect, bmp: &GlyphBitmap) -> bool {
         if rect.w != bmp.width || rect.h != bmp.height {
             return false;
@@ -438,19 +597,44 @@ impl GlyphAtlas {
             self.data[dst..dst + len] == bmp.pixels[src..src + len]
         })
     }
-    fn reserve_index_entry(&mut self) -> bool {
-        if self.index.len() < self.index.capacity() {
-            return true;
-        }
-        let size = std::mem::size_of::<AtlasEntry>();
-        let max_entries = self.index_max_bytes / size;
-        if self.index.len() >= max_entries {
+
+    fn same_coverage(&self, rect: Rect, width: u32, height: u32, coverage: &[u8]) -> bool {
+        if rect.w != width || rect.h != height {
             return false;
         }
-        let target = (self.index.len() + 1)
-            .next_multiple_of(256)
-            .min(max_entries);
-        let extra = (target - self.index.capacity()) * size;
+        let w = width as usize;
+        for y in 0..height as usize {
+            let dst = ((rect.v as usize + y) * self.width as usize + rect.u as usize) * 4;
+            let src = y * w;
+            let dst_row = &self.data[dst..dst + w * 4];
+            let src_row = &coverage[src..src + w];
+            for (px, &cov) in dst_row.as_chunks::<4>().0.iter().zip(src_row.iter()) {
+                if *px != [255, 255, 255, cov] {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn reserve_index_entry(&mut self) -> bool {
+        let size = std::mem::size_of::<AtlasEntry>();
+        let max_entries = self.index_max_bytes / size;
+        if self.index_count >= max_entries {
+            return false;
+        }
+        let cur_cap = self.index.len();
+        let need_grow =
+            cur_cap == 0 || ((self.index_count + 1) * 4 > cur_cap * 3 && cur_cap < max_entries);
+        if !need_grow {
+            return true;
+        }
+        let target = if cur_cap == 0 {
+            256.min(max_entries)
+        } else {
+            (cur_cap * 2).min(max_entries)
+        };
+        let extra = target.saturating_sub(self.index.capacity()) * size;
         if !self.index_permit.grow(extra) {
             self.blocked_extra = Some(extra);
             self.blocked_budget = Some(self.index_permit.budget.clone());
@@ -461,60 +645,59 @@ impl GlyphAtlas {
                 .saturating_sub(self.index_permit.budget.used());
             return false;
         }
-        if self
-            .index
-            .try_reserve_exact(target - self.index.len())
-            .is_err()
-        {
+        let mut next = Vec::new();
+        if next.try_reserve_exact(target).is_err() {
             self.index_permit.shrink(extra);
             return false;
         }
-        let actual = self.index.capacity() * size;
+        let actual = next.capacity() * size;
         if actual > self.index_max_bytes
             || !self
                 .index_permit
                 .grow(actual.saturating_sub(self.index_permit.bytes()))
         {
-            self.index.shrink_to_fit();
-            self.index_permit
-                .shrink(self.index_permit.bytes() - self.index.capacity() * size);
+            self.index_permit.shrink(extra);
             return false;
+        }
+        next.resize(target, EMPTY_ENTRY);
+        for entry in self.index.drain(..) {
+            if entry.rect.u != u32::MAX {
+                let mut slot = Self::slot_for(entry.hash, target);
+                while next[slot].rect.u != u32::MAX {
+                    slot += 1;
+                    if slot == target {
+                        slot = 0;
+                    }
+                }
+                next[slot] = entry;
+            }
+        }
+        self.index = next;
+        let used_bytes = self.index.capacity() * size;
+        if self.index_permit.bytes() > used_bytes {
+            self.index_permit
+                .shrink(self.index_permit.bytes() - used_bytes);
         }
         true
     }
-    fn try_insert_with_hash(&mut self, bmp: &GlyphBitmap, hash: u64) -> Option<Rect> {
-        if Self::byte_len(bmp.width, bmp.height)? != bmp.pixels.len() {
-            return None;
-        }
-        let w = bmp.width.checked_add(1)?;
-        let h = bmp.height.checked_add(1)?;
+
+    fn alloc_rect(&mut self, width: u32, height: u32) -> Option<Rect> {
+        let w = width.checked_add(1)?;
+        let h = height.checked_add(1)?;
         if w > self.width || h > self.max_height {
-            return None;
-        }
-        let mut slot = self.index.partition_point(|entry| entry.hash < hash);
-        while let Some(entry) = self.index.get(slot).filter(|entry| entry.hash == hash) {
-            if self.same_bitmap(entry.rect, bmp) {
-                return Some(entry.rect);
-            }
-            slot += 1;
-        }
-        if !self.reserve_index_entry() {
             return None;
         }
         loop {
             if let Some(mut rect) = self.try_place(w, h) {
-                rect.w = bmp.width;
-                rect.h = bmp.height;
-                self.blit(bmp, rect);
-                self.index.insert(slot, AtlasEntry { hash, rect });
-                self.changed(rect);
+                rect.w = width;
+                rect.h = height;
                 return Some(rect);
             }
-            let height = self.height.checked_add(256)?.min(self.max_height);
-            if height <= self.height {
+            let next_height = self.height.checked_add(256)?.min(self.max_height);
+            if next_height <= self.height {
                 return None;
             }
-            let bytes = Self::byte_len(self.width, height)?;
+            let bytes = Self::byte_len(self.width, next_height)?;
             let extra = bytes - self.data.len();
             if bytes > self.max_bytes {
                 return None;
@@ -546,7 +729,7 @@ impl GlyphAtlas {
             }
             let old_height = self.height;
             self.data.resize(bytes, 0);
-            self.height = height;
+            self.height = next_height;
             self.changed(Rect {
                 u: 0,
                 v: old_height,
@@ -554,6 +737,80 @@ impl GlyphAtlas {
                 h: 0,
             });
         }
+    }
+
+    fn try_insert_coverage(&mut self, width: u32, height: u32, coverage: &[u8]) -> Option<Rect> {
+        let expected = (width as usize).checked_mul(height as usize)?;
+        if expected != coverage.len() {
+            return None;
+        }
+        let w = width.checked_add(1)?;
+        let h = height.checked_add(1)?;
+        if w > self.width || h > self.max_height {
+            return None;
+        }
+        let hash = hash_coverage_bytes(width, height, coverage);
+        if !self.index.is_empty() {
+            let cap = self.index.len();
+            let mut slot = Self::slot_for(hash, cap);
+            for _ in 0..cap {
+                let entry = self.index[slot];
+                if entry.rect.u == u32::MAX {
+                    break;
+                }
+                if entry.hash == hash && self.same_coverage(entry.rect, width, height, coverage) {
+                    return Some(entry.rect);
+                }
+                slot += 1;
+                if slot == cap {
+                    slot = 0;
+                }
+            }
+        }
+        if !self.reserve_index_entry() {
+            return None;
+        }
+        let rect = self.alloc_rect(width, height)?;
+        self.blit_coverage(width, coverage, rect);
+        self.index_insert_entry(AtlasEntry { hash, rect });
+        self.changed(rect);
+        Some(rect)
+    }
+
+    fn try_insert_with_hash(&mut self, bmp: &GlyphBitmap, hash: u64) -> Option<Rect> {
+        if Self::byte_len(bmp.width, bmp.height)? != bmp.pixels.len() {
+            return None;
+        }
+        let w = bmp.width.checked_add(1)?;
+        let h = bmp.height.checked_add(1)?;
+        if w > self.width || h > self.max_height {
+            return None;
+        }
+        if !self.index.is_empty() {
+            let cap = self.index.len();
+            let mut slot = Self::slot_for(hash, cap);
+            for _ in 0..cap {
+                let entry = self.index[slot];
+                if entry.rect.u == u32::MAX {
+                    break;
+                }
+                if entry.hash == hash && self.same_bitmap(entry.rect, bmp) {
+                    return Some(entry.rect);
+                }
+                slot += 1;
+                if slot == cap {
+                    slot = 0;
+                }
+            }
+        }
+        if !self.reserve_index_entry() {
+            return None;
+        }
+        let rect = self.alloc_rect(bmp.width, bmp.height)?;
+        self.blit(bmp, rect);
+        self.index_insert_entry(AtlasEntry { hash, rect });
+        self.changed(rect);
+        Some(rect)
     }
     fn try_place(&mut self, w: u32, h: u32) -> Option<Rect> {
         for shelf in &mut self.shelves {
@@ -590,6 +847,24 @@ impl GlyphAtlas {
             let src = (y * bmp.width * 4) as usize;
             let span = (r.w * 4) as usize;
             self.data[dst..dst + span].copy_from_slice(&bmp.pixels[src..src + span]);
+        }
+    }
+
+    fn blit_coverage(&mut self, width: u32, coverage: &[u8], r: Rect) {
+        let w = width as usize;
+        for y in 0..r.h as usize {
+            let dst = ((r.v as usize + y) * self.width as usize + r.u as usize) * 4;
+            let src = y * w;
+            let dst_row = &mut self.data[dst..dst + w * 4];
+            let src_row = &coverage[src..src + w];
+            for (px, &cov) in dst_row
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src_row.iter())
+            {
+                *px = [255, 255, 255, cov];
+            }
         }
     }
 }
@@ -967,5 +1242,81 @@ mod tests {
                 "#{i} {r:?}"
             );
         }
+    }
+
+    #[test]
+    #[ignore = "Round 2 atlas bulk insert benchmark"]
+    fn bench_atlas_bulk_insert() {
+        // 3000 distinct 12x18 coverage glyphs (typical CJK/symbol cold start)
+        let glyphs: Vec<Vec<u8>> = (0..3000u32)
+            .map(|n| {
+                let mut cov = vec![128u8; 12 * 18];
+                cov[..4].copy_from_slice(&n.to_le_bytes());
+                cov[12 * 9..12 * 9 + 4].copy_from_slice(&n.wrapping_mul(2654435761).to_le_bytes());
+                cov
+            })
+            .collect();
+        let iters = 5usize;
+        let t0 = std::time::Instant::now();
+        let mut last_rev = 0u64;
+        for _ in 0..iters {
+            let mut a = GlyphAtlas::new(512, 512);
+            for cov in &glyphs {
+                let bmp = GlyphBitmap::from_coverage(12, 18, cov.clone());
+                std::hint::black_box(a.insert(&bmp));
+            }
+            last_rev = a.revision();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        eprintln!("BENCH_ATLAS_INSERT insert_3000_ms={ms:.2} rev={last_rev}");
+    }
+
+    #[test]
+    #[ignore = "Round 2 atlas direct insert_coverage benchmark"]
+    fn bench_atlas_bulk_insert_coverage() {
+        let glyphs: Vec<Vec<u8>> = (0..3000u32)
+            .map(|n| {
+                let mut cov = vec![128u8; 12 * 18];
+                cov[..4].copy_from_slice(&n.to_le_bytes());
+                cov[12 * 9..12 * 9 + 4].copy_from_slice(&n.wrapping_mul(2654435761).to_le_bytes());
+                cov
+            })
+            .collect();
+        let iters = 5usize;
+        let t0 = std::time::Instant::now();
+        let mut last_rev = 0u64;
+        for _ in 0..iters {
+            let mut a = GlyphAtlas::new(512, 512);
+            for cov in &glyphs {
+                std::hint::black_box(a.insert_coverage(12, 18, cov));
+            }
+            last_rev = a.revision();
+        }
+        let ms = t0.elapsed().as_secs_f64() * 1e3 / iters as f64;
+        eprintln!("BENCH_ATLAS_INSERT_COV insert_3000_ms={ms:.2} rev={last_rev}");
+    }
+
+    #[test]
+    fn insert_coverage_deduplicates_with_from_coverage_and_splits_distant_dirty_rects() {
+        let mut a = GlyphAtlas::new(512, 512);
+        let cov = vec![77u8; 10 * 12];
+        let r1 = a.insert_coverage(10, 12, &cov);
+        let rev = a.revision();
+        let r2 = a.insert(&GlyphBitmap::from_coverage(10, 12, cov.clone()));
+        assert_eq!(
+            r1, r2,
+            "insert_coverage and insert(from_coverage) must deduplicate"
+        );
+        assert_eq!(a.revision(), rev);
+        // Distant shelves produce separate dirty rects instead of one giant bbox
+        let tall = vec![99u8; 10 * 200];
+        let _ = a.insert_coverage(10, 200, &tall);
+        let rev2 = a.revision();
+        let r_top = a.insert_coverage(8, 5, &[55u8; 40]);
+        let r_bot = a.insert_coverage(8, 220, &vec![66u8; 8 * 220]);
+        let mut rects = Vec::new();
+        a.dirty_rects_since(rev2, &mut rects);
+        assert_eq!(rects.len(), 2, "distant dirty rects stay split: {rects:?}");
+        assert!(rects.contains(&r_top) && rects.contains(&r_bot));
     }
 }

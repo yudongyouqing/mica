@@ -208,6 +208,8 @@ thread_local! {
     /// 非 BMP 字符(emoji、扩展区汉字)以 UTF-16 代理对各发一次 WM_CHAR,
     /// 高代理暂存于此,低代理到达时重组成码点
     static PENDING_SURROGATE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    /// PTY 批量取数复用缓冲(WM_APP_RENDER):免去每批至多 256 KiB 堆分配。
+    static PTY_DRAIN_BUF: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
     /// 窗口级键位表(Settings 合成;热重载时整表替换)
     static KEYMAP: RefCell<Keymap> = RefCell::new(Keymap::wt_default());
     /// IPC 服务端消息队列(主线程 WM_APP_IPC 时 try_recv)
@@ -638,7 +640,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
             }
             // Windows 把退格发成 0x08,终端世界统一 DEL(0x7f)
-            if std::env::var_os("MICA_DEBUG_KEYS").is_some() {
+            static DEBUG_KEYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *DEBUG_KEYS.get_or_init(|| std::env::var_os("MICA_DEBUG_KEYS").is_some()) {
                 let kitty = TABS.with(|tabs| {
                     tabs.borrow_mut()
                         .get_mut(ACTIVE.get())
@@ -647,10 +650,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
                 eprintln!("[key] WM_CHAR ch={ch:?} code={code:#x} kitty={kitty}");
             }
-            let bytes: Vec<u8> = if ch == '\u{8}' {
-                vec![0x7f]
+            let mut utf8 = [0u8; 4];
+            let bytes: &[u8] = if ch == '\u{8}' {
+                &[0x7f]
             } else {
-                ch.to_string().into_bytes() // UTF-8,中文/emoji 原样
+                ch.encode_utf8(&mut utf8).as_bytes() // UTF-8 栈编码,中文/emoji 原样零分配
             };
             TABS.with(|tabs| {
                 if let Some(t) = tabs
@@ -658,7 +662,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     .get_mut(ACTIVE.get())
                     .and_then(|tab| tab.active_pane())
                 {
-                    let _ = stage_input(t, &bytes);
+                    let _ = stage_input(t, bytes);
                 }
             });
             LRESULT(0)
@@ -1620,18 +1624,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // T08 批预算:单批 ≤256 KiB;drain_batch 内部完成
                 // "清标记→复查→补通知"的防丢唤醒契约(含续批自唤醒)
                 let pending = std::mem::take(&mut t.output_pending);
-                let bytes = t.pty_buf.drain_batch(pty_bridge::UI_BATCH_BYTES);
-                if bytes.is_none() && !pending {
+                let old_offset = t.term.display_offset();
+                let old_hist = t.term.grid_dims().0;
+                let had_bytes = PTY_DRAIN_BUF.with(|buf| {
+                    let mut bytes = buf.borrow_mut();
+                    let ok = t
+                        .pty_buf
+                        .drain_batch_into(pty_bridge::UI_BATCH_BYTES, &mut bytes);
+                    if ok {
+                        t.term.feed(&bytes);
+                        t.content_gen = t.content_gen.wrapping_add(1);
+                        bytes.clear();
+                    }
+                    ok
+                });
+                if !had_bytes && !pending {
                     return;
-                }
-                if let Some(bytes) = bytes {
-                    t.term.feed(&bytes);
-                    t.content_gen = t.content_gen.wrapping_add(1);
                 }
                 flush_input(t);
 
-                // 钉在历史区时仍有输出:保守全量(滚动期间通常无输出,量小)
-                if t.term.display_offset() > 0 {
+                // 钉在历史区时:仅在部分重叠视口、滚动偏移变化或历史已触顶/增长时全量重绘,
+                // 避免滚回超过一页阅读日志时后台进度条/光标原地刷新触发整屏重绘。
+                let new_offset = t.term.display_offset();
+                if new_offset > 0
+                    && (new_offset < usize::from(t.rows)
+                        || new_offset != old_offset
+                        || old_hist >= mica_core::surface::SCROLLBACK_LIMIT
+                        || t.term.grid_dims().0 != old_hist)
+                {
                     t.force_full = true;
                 }
                 // 终端对查询的应答(DSR/OSC)必须写回 pty,否则 shell 会卡在等待

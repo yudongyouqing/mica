@@ -81,6 +81,8 @@ struct Globals {
     bg: [f32; 4],
     /// Display RGB of the terminal background plus the pane content opacity.
     pane_tint: [f32; 4],
+    /// Screen-space origin offset for this batch (xy = pane origin in px).
+    pane_offset: [f32; 4],
 }
 
 const INSTANCE_CAPACITY: usize = 4096;
@@ -149,6 +151,8 @@ pub struct Renderer {
     atlas_stats: AtlasStats,
     /// 窄脏矩形上传的紧凑暂存(P2-3):紧步长行拷出,复用容量
     upload_scratch: Vec<u8>,
+    /// 多块脏矩形上传暂存(帧间复用)
+    dirty_rects: Vec<crate::font::atlas::Rect>,
     atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
     atlas_window_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
     glyph_sampler: wgpu::Sampler,
@@ -512,6 +516,7 @@ impl Renderer {
             atlas_tick: 0,
             atlas_stats: AtlasStats::default(),
             upload_scratch: Vec::new(),
+            dirty_rects: Vec::with_capacity(8),
             atlas_budget,
             atlas_window_budget,
             glyph_sampler,
@@ -783,9 +788,13 @@ impl Renderer {
         }
         self.atlas_degraded = false;
         if resource.revision != atlas.revision() {
-            if let Some(rect) = atlas.dirty_since(resource.revision) {
+            let mut rects = std::mem::take(&mut self.dirty_rects);
+            atlas.dirty_rects_since(resource.revision, &mut rects);
+            for &rect in &rects {
                 self.upload_atlas_rect(&resource.texture, atlas, rect);
             }
+            rects.clear();
+            self.dirty_rects = rects;
             // write_texture validation succeeded; each renderer commits independently.
             resource.revision = atlas.revision();
         } else {
@@ -1054,6 +1063,18 @@ impl Renderer {
         scissor: Option<(u32, u32, u32, u32)>,
         opacity: f32,
     ) {
+        self.draw_batch_with_offset_and_opacity(instances, scissor, [0.0, 0.0], opacity);
+    }
+
+    /// Translate pane-local instances by `offset` in the vertex shader while
+    /// fading pixels by `opacity`, avoiding a per-instance CPU translation pass.
+    pub fn draw_batch_with_offset_and_opacity(
+        &mut self,
+        instances: &[CellInstance],
+        scissor: Option<(u32, u32, u32, u32)>,
+        offset: [f32; 2],
+        opacity: f32,
+    ) {
         if self.frame.is_none() {
             return; // 未 begin_frame:静默丢批(与旧 draw 空帧同哲学)
         }
@@ -1065,7 +1086,7 @@ impl Renderer {
             .bind_group
             .clone()
             .expect("set_atlas() must be called before draw_batch()");
-        // globals 随批写入独立动态槽位:atlas_size/opacity 可逐批变化,
+        // globals 随批写入独立动态槽位:atlas_size/opacity/offset 可逐批变化,
         // 同帧内多 pane + strip 合并为单次 RenderPass 提交。
         let atlas_w = self
             .atlas_texture
@@ -1088,6 +1109,7 @@ impl Renderer {
                 self.clear_color.b as f32,
                 opacity,
             ],
+            pane_offset: [offset[0], offset[1], 0.0, 0.0],
         };
         let globals_offset = self.frame_globals.len() as u32;
         let g_bytes = cast_slice(std::slice::from_ref(&globals));
