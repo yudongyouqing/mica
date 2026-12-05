@@ -230,6 +230,10 @@ thread_local! {
     /// 定时器(id 9)按它与焦点 pane 边缘的溢出量决定滚动方向与速度)
     static DRAG_SEL_POS: std::cell::Cell<(i32, i32)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// 双击命中完整路径/URL 选区时的像素锚点:防止松手前 1~4px 微抖把
+    /// 整段路径选区缩回点击处半截;真正拖离 >4px 即解除并允许继续扩选。
+    static DBLCLK_SPAN_POS: std::cell::Cell<Option<(i32, i32)>> =
+        const { std::cell::Cell::new(None) };
     /// 边缘滚动定时器(id 9)武装标记:Win32 对同 ID 重复 SetTimer 会把
     /// 倒计时清零重置——拖选中鼠标在窗外微动(高回报率鼠标 1-8ms/帧)
     /// 会持续重置 40ms 节拍导致定时器饥饿("动着不滚,手停才滚"),
@@ -994,6 +998,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 });
             }
             MOUSE_DOWN.with(|m| m.set(true));
+            DBLCLK_SPAN_POS.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
             draw_frame();
             LRESULT(0)
@@ -1105,6 +1110,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if MOUSE_CAPTURED.with(std::cell::Cell::get) {
                 let _ = forward_mouse(px, py, 32, true, true);
                 return LRESULT(0);
+            }
+            // 双击刚选中完整路径/URL 后忽略 ≤4px 的手部微抖,避免把整段选区缩回半截
+            if let Some((dx, dy)) = DBLCLK_SPAN_POS.with(std::cell::Cell::get) {
+                if (px - dx).abs() <= 4 && (py - dy).abs() <= 4 {
+                    return LRESULT(0);
+                }
+                DBLCLK_SPAN_POS.with(|p| p.set(None));
             }
             // 拖选在焦点 pane 内(坐标相对 pane 原点)
             let rects = active_pane_rects();
@@ -1310,6 +1322,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             MOUSE_DOWN.with(|m| m.set(false));
+            DBLCLK_SPAN_POS.with(|p| p.set(None));
             // 松手必停:边缘自动滚动定时器立刻解除,不留惯性
             disarm_edge_scroll(hwnd);
             // 拖拽换序提交:被拖标签从原位拔出插入目标槽,活跃跟过去
@@ -1403,12 +1416,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             t.term.display_offset(),
                             t.rows as usize,
                         );
-                        t.term.selection_begin(ty, point, side);
+                        if ty == SelectionType::Semantic
+                            && let Some((start_col, cells)) =
+                                semantic_click_span(&t.term, point.line.0, point.column.0)
+                            && cells > 0
+                        {
+                            let start = Point::new(point.line, Column(start_col));
+                            let end = Point::new(point.line, Column(start_col + cells - 1));
+                            t.term
+                                .selection_begin(SelectionType::Simple, start, Side::Left);
+                            t.term.selection_update(end, Side::Right);
+                            DBLCLK_SPAN_POS.with(|p| p.set(Some((px, py))));
+                        } else {
+                            DBLCLK_SPAN_POS.with(|p| p.set(None));
+                            t.term.selection_begin(ty, point, side);
+                        }
                         t.force_full = true;
                     }
                 });
             }
             MOUSE_DOWN.with(|m| m.set(true));
+            DBLCLK_SPAN_POS.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
             draw_frame();
             LRESULT(0)
@@ -2332,6 +2360,80 @@ mod tests {
             Some("http://127.0.0.1:18765/ui.html")
         );
         assert_eq!(super::detect_url_token(text, &cell_of, 0), None);
+    }
+
+    #[test]
+    fn spaced_paths_quoted_and_unquoted_select_completely_without_swallowing_prose() {
+        use mica_core::surface::{Column, Line, Point, SelectionType, Side};
+        let mut surface =
+            mica_core::surface::Surface::new(mica_core::surface::ScreenSize::new(120, 4));
+        let path = r"C:\Project folder\项目\mica\docs\previews";
+        surface.feed(format!("open \"{path}\" now\r\n").as_bytes());
+        surface.feed(format!("{path} is ready\r\n").as_bytes());
+        surface.feed(b"C:\\a\\b C:\\c\\d  \"hello world\"\r\n");
+        surface.feed(b"see C:\\Project folder\\my report.md:12:4 ok");
+
+        // 行 0: 引号包裹含空格与中文的路径 — 点在空格前、空格上、空格后均命中整段路径
+        let (t0, c0) = mica_render::frame::row_string(surface.grid(), 0);
+        for probe in [8usize, 16, 20, 35] {
+            assert_eq!(
+                super::detect_path_token(&t0, &c0, probe).as_deref(),
+                Some(path),
+                "quoted probe col={probe}"
+            );
+            let (start, width) = super::semantic_click_span(&surface, 0, probe).unwrap();
+            let start_pt = Point::new(Line(0), Column(start));
+            let end_pt = Point::new(Line(0), Column(start + width - 1));
+            surface.selection_begin(SelectionType::Simple, start_pt, Side::Left);
+            surface.selection_update(end_pt, Side::Right);
+            assert_eq!(surface.selection_text().as_deref(), Some(path));
+        }
+
+        // 行 1: 裸含空格路径后接普通英文 — 完整选中路径且不吞入 " is ready"
+        let (t1, c1) = mica_render::frame::row_string(surface.grid(), 1);
+        for probe in [0usize, 10, 15, 30] {
+            assert_eq!(
+                super::detect_path_token(&t1, &c1, probe).as_deref(),
+                Some(path),
+                "unquoted probe col={probe}"
+            );
+        }
+        let (start, width) = super::semantic_click_span(&surface, 1, 10).unwrap();
+        surface.selection_begin(
+            SelectionType::Simple,
+            Point::new(Line(1), Column(start)),
+            Side::Left,
+        );
+        surface.selection_update(Point::new(Line(1), Column(start + width - 1)), Side::Right);
+        assert_eq!(surface.selection_text().as_deref(), Some(path));
+        // 后续 "is ready" 不被当成路径
+        assert_eq!(
+            super::semantic_click_span(&surface, 1, start + width + 2),
+            None
+        );
+
+        // 行 2: 两个相邻盘符路径互不合并;普通带空格引号串不误判为路径
+        let (t2, c2) = mica_render::frame::row_string(surface.grid(), 2);
+        assert_eq!(
+            super::detect_path_token(&t2, &c2, 1).as_deref(),
+            Some(r"C:\a\b")
+        );
+        assert_eq!(
+            super::detect_path_token(&t2, &c2, 8).as_deref(),
+            Some(r"C:\c\d")
+        );
+        assert_eq!(super::semantic_click_span(&surface, 2, 18), None);
+
+        // 行 3: 末段文件名带空格与扩展名 + :line:col
+        let (t3, c3) = mica_render::frame::row_string(surface.grid(), 3);
+        assert_eq!(
+            super::detect_path_token(&t3, &c3, 10).as_deref(),
+            Some(r"C:\Project folder\my report.md")
+        );
+        assert_eq!(
+            super::detect_path_token(&t3, &c3, 28).as_deref(),
+            Some(r"C:\Project folder\my report.md")
+        );
     }
 
     /// 合帧决策表:只武装一次(续批不顺延,旧版每批重置可无限推迟
