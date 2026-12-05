@@ -24,10 +24,6 @@ pub use crate::config::defaults::{DEFAULT_FAMILIES, DEFAULT_FONT_SIZE_PT};
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripCfg {
     pub font_weight: u16,
-    pub title_centered: bool,
-    /// 用户/主题是否显式写过 `strip-title-align`。未写过时单行(单会话)
-    /// 窗口默认居中、多标签沿用默认 left——默认值变化不波及双行。
-    pub title_align_explicit: bool,
     pub title_highlight: bool,
     pub title_highlight_color: Option<Rgb>,
     pub title_highlight_opacity: f32,
@@ -171,8 +167,6 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
             title: None,
             strip: StripCfg {
                 font_weight: 0,
-                title_centered: false,
-                title_align_explicit: false,
                 title_highlight: false,
                 title_highlight_color: None,
                 title_highlight_opacity: 0.0,
@@ -208,11 +202,7 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
         let mut explicit = [false; 4];
         apply_pairs(&mut settings, pairs, &mut errors, &mut explicit);
         assert!(errors.is_empty(), "invalid built-in defaults: {errors:?}");
-        // 默认层只供值不供显式性:内置源里的 `strip-title-align = left` 是
-        // 默认而非用户覆盖,单行窗口的默认居中不被它关掉;
-        // `strip-animation-duration = 120` 同理(新增入场的 200ms 默认
-        // 只被用户显式值覆盖)。
-        settings.strip.title_align_explicit = false;
+        // 新增入场的 200ms 默认只被用户显式配置的动画时长覆盖。
         settings.strip.anim_explicit = false;
         finish_palette(&mut settings, &explicit);
         (settings, explicit)
@@ -384,14 +374,8 @@ fn apply_pairs(
                 }
             }
             "strip-title-align" => match value.as_str() {
-                "center" => {
-                    settings.strip.title_centered = true;
-                    settings.strip.title_align_explicit = true;
-                }
-                "left" => {
-                    settings.strip.title_centered = false;
-                    settings.strip.title_align_explicit = true;
-                }
+                // Accept legacy configurations. The title always aligns left.
+                "center" | "left" => {}
                 _ => err
                     .values
                     .push("strip-title-align must be center or left".into()),
@@ -732,7 +716,6 @@ mod tests {
         let settings = resolve(source).unwrap();
         assert_eq!(settings.window_size_pixels, Some((2032, 1041)));
         assert_eq!(settings.strip.font_family.as_deref(), Some("Segoe UI"));
-        assert!(!settings.strip.title_centered);
         assert!(!settings.strip.title_highlight);
         assert_eq!(
             settings.strip.title_highlight_color,
@@ -796,10 +779,7 @@ mod tests {
             "all product defaults must have an external source"
         );
         let source = std::fs::read_to_string(path).unwrap();
-        // 内置默认作为"用户层"再解析时,`strip-title-align` 会带上显式
-        // 标记——值语义不变,显式性按层区分(单行默认居中正依赖于此)。
         let mut as_user = resolve(&source).unwrap();
-        as_user.strip.title_align_explicit = false;
         as_user.strip.anim_explicit = false;
         assert_eq!(as_user, Settings::default());
         assert_eq!(Settings::default().font_size_pt, 12.0);
@@ -827,7 +807,6 @@ mod tests {
             Settings::default().strip,
             StripCfg {
                 font_weight: 400,
-                title_centered: false,
                 title_highlight: false,
                 title_highlight_color: None,
                 title_highlight_opacity: 0.06,
@@ -844,10 +823,9 @@ mod tests {
                 tab_close_icon_padding: 0.33,
                 wide_tabs: true,
                 hide_single: true,
-                title_align_explicit: false,
                 bar: None,
-                bar_wash: 0.0,
-                bar_wash_unfocused: 0.04,
+                bar_wash: 0.15,
+                bar_wash_unfocused: 0.0,
                 active_tab: None,
                 text: None,
                 dim: None,
@@ -951,14 +929,11 @@ mod tests {
         assert_eq!(c.bar_wash, 0.25);
         assert_eq!(c.anim_ms, 0.0, "动画关");
         assert_eq!(c.focus_ms, 300.0);
-        // 单会话默认单行(2026-12-02 定稿);对齐显式性按层区分
         let d = resolve("").unwrap();
         assert!(d.strip.hide_single, "默认隐藏单标签第二行");
-        assert!(!d.strip.title_align_explicit, "默认层不标显式");
-        for (key, centered) in [("left", false), ("center", true)] {
-            let s = resolve(&format!("strip-title-align = {key}")).unwrap();
-            assert!(s.strip.title_align_explicit, "用户写过 {key} 即显式");
-            assert_eq!(s.strip.title_centered, centered);
+        for alignment in ["left", "center"] {
+            let s = resolve(&format!("strip-title-align = {alignment}")).unwrap();
+            assert_eq!(s.strip, d.strip);
         }
 
         // 坏值收集不中断

@@ -704,14 +704,24 @@ pub(super) unsafe fn create_pane_with_options(
 
 /// 建标签并接入渲染链(T7):create_pane 包成 Tab → 入池 → forwarder → 置为活跃。
 pub(super) unsafe fn start_tab(hwnd: HWND) {
-    start_tab_with_profile(hwnd, None, None);
+    let cwd = active_reported_cwd();
+    start_tab_with_profile(hwnd, None, cwd.as_deref());
 }
 
-/// 带 profile 的建标签(M3a):IPC new-tab / CLI 注入。
+pub(super) fn active_reported_cwd() -> Option<String> {
+    TABS.with(|tabs| {
+        tabs.borrow()
+            .get(ACTIVE.get())
+            .and_then(|tab| tab.active_pane_ref())
+            .and_then(|t| t.term.cwd().map(str::to_owned))
+    })
+}
+
+/// Build a GUI tab with the default shell or a startup profile.
 pub(super) unsafe fn start_tab_with_profile(
     hwnd: HWND,
     profile: Option<&str>,
-    font_size: Option<f32>,
+    cwd: Option<&str>,
 ) -> bool {
     let profiles = mica_core::profile::cached_profiles();
     let picked = profile.and_then(|name| {
@@ -729,13 +739,7 @@ pub(super) unsafe fn start_tab_with_profile(
         .as_ref()
         .map(|p| p.name.clone())
         .unwrap_or_else(|| "PowerShell".to_string());
-    let inherit = TABS.with(|tabs| {
-        tabs.borrow()
-            .get(ACTIVE.get())
-            .and_then(|tab| tab.active_pane_ref())
-            .and_then(|t| t.term.cwd().map(str::to_string))
-    });
-    start_tab_with_shell(hwnd, &shell, font_size, inherit.as_deref(), title)
+    start_tab_with_shell(hwnd, &shell, None, cwd, title)
 }
 
 /// 带 shell/cwd/标题的建标签(#35 tear-off 与 profile 路径的公共底):
@@ -820,10 +824,9 @@ pub(super) unsafe fn start_tab_with_options(
         .map(|p| p.name.clone())
         .unwrap_or_else(|| shell.clone());
     let pane_id = pair.0.id;
-    install_tab(hwnd, pair, title);
+    let index = install_tab(hwnd, pair, title);
     TABS.with(|tabs| {
         let tabs = tabs.borrow();
-        let index = tabs.len() - 1;
         Ok(window_ipc::pane_info(
             hwnd,
             index,
@@ -835,10 +838,11 @@ pub(super) unsafe fn start_tab_with_options(
     .inspect(|info| debug_assert_eq!(info.pane_id, pane_id))
 }
 
-unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title: String) {
+unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title: String) -> usize {
     let old_active = ACTIVE.get();
+    let index = TABS.with(|tabs| old_active.saturating_add(1).min(tabs.borrow().len()));
     let pane_id = pane.id;
-    window_ipc::pane_created(hwnd, TABS.with(|t| t.borrow().len()), &pane);
+    window_ipc::pane_created(hwnd, index, &pane);
     let tab = TabState {
         title,
         color: None,
@@ -852,16 +856,16 @@ unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title:
     let fwd_epoch = tab.panes[0].terminal.session_gen;
     TABS.with(|tabs| {
         let mut guard = tabs.borrow_mut();
-        guard.push(tab);
+        guard.insert(index, tab);
         TAB_COUNT.with(|c| c.set(guard.len()));
     });
-    ACTIVE.with(|a| a.set(TABS.with(|tabs| tabs.borrow().len() - 1)));
+    ACTIVE.set(index);
     // 新增标签入场(2026-12-02):从零宽展开 + 邻位让位,不叠加胶囊
     // 滑动;时长 0(显式关)回落旧节奏
     if new_tab_anim_ms() > 0.0 {
-        arm_new_tab(ACTIVE.get());
+        arm_new_tab(index);
     } else {
-        prime_capsule_slide(old_active, ACTIVE.get());
+        prime_capsule_slide(old_active, index);
     }
     ensure_anim_timer();
     tab_follow_active();
@@ -869,6 +873,7 @@ unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title:
         let _ = &slot;
         spawn_render_forwarder(reader, pty_buf, id, fwd_epoch);
     }
+    index
 }
 
 /// 切到指定下标的标签:置活跃 + force_full(strip 也要换高亮)+ 重绘。

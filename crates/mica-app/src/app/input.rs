@@ -640,7 +640,7 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
         }
     }
     if new_window {
-        spawn_window(None);
+        spawn_window();
     }
     if new_tab {
         unsafe { start_tab(hwnd) };

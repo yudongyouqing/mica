@@ -82,7 +82,6 @@ window-title-font-family = Segoe UI
 strip-font-size = 9.5
 # DirectWrite weights: 400 regular, 600 semibold, 700 bold.
 strip-font-weight = 400
-strip-title-align = left
 strip-title-highlight = false
 strip-title-highlight-color = auto
 strip-title-highlight-opacity = 0.06
@@ -103,8 +102,8 @@ strip-active-tab-color = auto
 strip-text-color = auto
 strip-dim-color = auto
 # Auto strip colors shade toward black by these amounts (0..1).
-strip-bar-wash = 0
-strip-bar-wash-unfocused = 0.04
+strip-bar-wash = 0.15
+strip-bar-wash-unfocused = 0
 strip-animation-duration = 120
 strip-focus-animation-duration = 150
 

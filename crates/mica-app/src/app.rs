@@ -44,10 +44,10 @@ use windows::Win32::UI::WindowsAndMessaging::HICON;
 use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    DispatchMessageW, GetClientRect, GetMessageW, GetWindowRect, LoadCursorW, MSG, MessageBoxW,
-    PostMessageW, PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowTextW,
-    TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_GETOBJECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
+    DispatchMessageW, GetClientRect, GetMessageW, LoadCursorW, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SendMessageW, SetWindowTextW, TranslateMessage,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND,
+    WM_GETOBJECT, WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
     WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN, WM_NCMOUSEMOVE, WM_PAINT,
     WM_RBUTTONDOWN, WM_SETTINGCHANGE, WM_SIZE, WM_SYSCHAR, WM_SYSCOMMAND, WM_SYSKEYDOWN,
@@ -242,6 +242,7 @@ thread_local! {
     /// per-monitor DPI 缩放(M5b/T4):当前窗口 DPI/96;字号在建 router 时
     /// 乘它(度量数学层零改动),配置里的 pt 值不受污染(换屏可逆)
     static DPI_SCALE: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
+    static WINDOW_MAXIMIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// D28 hover 气泡:URL + 绘制锚(客户区坐标)。None = 不画
     static HOVER_URL: RefCell<Option<(String, f32, f32)>> =
         const { RefCell::new(None) };
@@ -339,11 +340,8 @@ pub(crate) struct Terminal<R = DwriteRouter> {
     row_insts: Vec<RowInst>,
     /// 重开用(M5b/T3):pane 的 shell 命令串(profile 出处不存,重启等价)
     shell: String,
-    /// strip 小号字体路由(2026-10-12):终端字号字形会挤出 × 关闭区
-    /// (用户实报),strip 文字改 9.5pt 等宽(族链仍随配置)——与终端
-    /// 路由共享图集(单 draw 单纹理约束)。放 Terminal 是渲染借用拓扑
-    /// 需要(draw 时与 router 同一借用链)
-    strip_router: Option<R>,
+    /// Titlebar text and shortcut hints share this pane's terminal atlas.
+    strip_router: Option<(R, R)>,
     /// 上次消费的图集布局版本(grow 重排即变)——变了必须 force_full
     /// 重建行实例,否则旧 UV 指向重排后的错误条目(一块一块根因)
     last_atlas_ver: u64,
@@ -846,25 +844,22 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             // strip 区(T7):命中标签则切换、+ 新建、箭头步进滚动(#39)
-            match strip_hit(px, py) {
+            let anim_snap = new_tab_progress();
+            match strip_hit_with_anim(px, py, anim_snap) {
                 Some(mica_render::frame::StripTabHit::Tab(idx)) => {
                     // 悬停态即刻同步到按下位(点击后旧高亮不再闪别的标签);
                     // 按下即消费悬停语义——标签 tooltip 不残留旧锚点
                     HOVER_STRIP.with(|s| s.set(strip_hover_at(px, py)));
                     clear_tab_tooltip();
-                    // × 关闭区(与渲染同几何,均分等宽):标签尾部 close_w;
-                    // 单标签无 ×(整窗关闭走 caption),退回切换
+                    // × 关闭区(与渲染/strip_hit 同源动画几何):命中标签真实左缘才关
                     let sm = strip_metrics();
                     let n = TABS.with(|t| t.borrow().len());
                     let area_w = GPU
                         .with(|g| g.borrow().as_ref().map(|gpu| gpu.config.width as f32))
                         .unwrap_or(0.0);
-                    let w = mica_render::frame::tab_w_now(n, area_w, &sm);
-                    let shift = TAB_SCROLL.with(std::cell::Cell::get) as f32 * sm.tab_min_w;
-                    let local = px as f32 + shift
-                        - mica_render::frame::tabs_x0(&sm)
-                        - idx as f32 * (w + sm.tab_gap);
-                    if local >= 0.0 && local < sm.tab_close_w {
+                    let scroll = TAB_SCROLL.with(std::cell::Cell::get);
+                    let anim = anim_snap.filter(|(i, _)| *i < n);
+                    if hit_tab_close(px, idx, n, area_w, &sm, scroll, anim) {
                         close_tab(idx);
                         return LRESULT(0);
                     }
@@ -873,6 +868,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     {
                         tab_drag::begin(idx);
                         DRAG_SLOT.with(|s| s.set(idx));
+                        let w = mica_render::frame::tab_w_now(n, area_w, &sm);
+                        let shift = scroll as f32 * sm.tab_min_w;
                         let span = w + sm.tab_gap;
                         let local = px.max(0) as f32 + shift;
                         DRAG_GRAB.with(|g| g.set((local - idx as f32 * span).clamp(0.0, w)));
@@ -1531,7 +1528,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             {
                 return LRESULT(0); // 最小化
             }
-            let mut resized = false;
+            let maximized =
+                wparam.0 == windows::Win32::UI::WindowsAndMessaging::SIZE_MAXIMIZED as usize;
+            let mut resized = WINDOW_MAXIMIZED.replace(maximized) != maximized;
             resized |= resize_all_grids(width as f32, height as f32);
             GPU.with(|g| {
                 if let Some(gpu) = g.borrow_mut().as_mut()
@@ -1799,50 +1798,60 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_NCCALCSIZE => {
-            // 去系统标题栏(T8):整窗=客户区,顶栏由 strip 自绘。
-            // wparam=0 时是查询形态,交默认;=1 才是真正的尺寸计算
+            // Maximized outer bounds include an invisible resize frame that
+            // extends beyond the work area. Keep the custom chrome inside it.
             if wparam.0 == 1 {
+                if windows::Win32::UI::WindowsAndMessaging::IsZoomed(hwnd).as_bool() {
+                    use windows::Win32::UI::WindowsAndMessaging::NCCALCSIZE_PARAMS;
+                    let params = &mut *(lparam.0 as *mut NCCALCSIZE_PARAMS);
+                    params.rgrc[0] = maximized_client_rect(params.rgrc[0]);
+                }
                 return LRESULT(0);
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_NCHITTEST => {
-            // lparam = 屏幕坐标;转窗口本地坐标判区域
-            let px = (lparam.0 & 0xffff) as u16 as i16 as i32;
-            let py = ((lparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
-            let mut wr = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut wr);
-            let (cx, cy) = (px - wr.left, py - wr.top);
-            let (w, h) = (wr.right - wr.left, wr.bottom - wr.top);
+            let (x, y) = mouse_xy(lparam);
+            let mut point = windows::Win32::Foundation::POINT { x, y };
+            let mut client = RECT::default();
+            if !windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut point).as_bool()
+                || GetClientRect(hwnd, &mut client).is_err()
+            {
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
+            let (cx, cy) = (point.x, point.y);
+            let (w, h) = (client.right, client.bottom);
             let sm = strip_metrics();
             let sh = strip_h() as i32; // 动态:单标签 = 仅标题行高
             // 边缘 8 向 resize(优先于一切)
             let rb = resize_border();
             let (near_l, near_r) = (cx < rb, cx >= w - rb);
             let (near_t, near_b) = (cy < rb, cy >= h - rb);
-            if near_t && near_l {
-                return LRESULT(HTTOPLEFT as isize);
-            }
-            if near_t && near_r {
-                return LRESULT(HTTOPRIGHT as isize);
-            }
-            if near_b && near_l {
-                return LRESULT(HTBOTTOMLEFT as isize);
-            }
-            if near_b && near_r {
-                return LRESULT(HTBOTTOMRIGHT as isize);
-            }
-            if near_l {
-                return LRESULT(HTLEFT as isize);
-            }
-            if near_r {
-                return LRESULT(HTRIGHT as isize);
-            }
-            if near_t {
-                return LRESULT(HTTOP as isize);
-            }
-            if near_b {
-                return LRESULT(HTBOTTOM as isize);
+            if !WINDOW_MAXIMIZED.get() {
+                if near_t && near_l {
+                    return LRESULT(HTTOPLEFT as isize);
+                }
+                if near_t && near_r {
+                    return LRESULT(HTTOPRIGHT as isize);
+                }
+                if near_b && near_l {
+                    return LRESULT(HTBOTTOMLEFT as isize);
+                }
+                if near_b && near_r {
+                    return LRESULT(HTBOTTOMRIGHT as isize);
+                }
+                if near_l {
+                    return LRESULT(HTLEFT as isize);
+                }
+                if near_r {
+                    return LRESULT(HTRIGHT as isize);
+                }
+                if near_t {
+                    return LRESULT(HTTOP as isize);
+                }
+                if near_b {
+                    return LRESULT(HTBOTTOM as isize);
+                }
             }
             // 双行条(2026-10-12):第一行 = 标题 + caption 三键(右端;
             // 其余 = 拖拽);第二行 = 标签与右端 "+"(HTCLIENT,点击走

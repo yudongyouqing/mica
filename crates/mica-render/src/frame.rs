@@ -201,9 +201,6 @@ pub const TAB_PAD_BASE: f32 = 10.0;
 /// scale = 窗口 DPI/96(M5b 的 DPI_SCALE);cfg = 用户配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct StripMetrics {
-    pub title_centered: bool,
-    /// `strip-title-align` 是否被显式写过:未写过时单行窗口默认居中。
-    pub title_align_explicit: bool,
     pub title_highlight: bool,
     pub title_highlight_color: Option<[u8; 3]>,
     pub title_highlight_opacity: f32,
@@ -261,8 +258,6 @@ impl StripMetrics {
         let s = scale.max(1.0);
         let c = |v: Option<Rgb>| v.map(|r| [r.r, r.g, r.b]);
         Self {
-            title_centered: cfg.title_centered,
-            title_align_explicit: cfg.title_align_explicit,
             title_highlight: cfg.title_highlight,
             title_highlight_color: c(cfg.title_highlight_color),
             title_highlight_opacity: cfg.title_highlight_opacity,
@@ -385,23 +380,22 @@ pub fn ease_css(t: f32) -> f32 {
     bezier(Y1, Y2, (lo + hi) * 0.5)
 }
 
-/// 新增标签入场的逐格宽度:(进入标签宽, 其余标签宽)。进入标签从零
-/// 长到终宽,既有标签从 n-1 均分宽平滑过渡到 n 均分宽——p=1 时两者
-/// 都等于终宽(与无动画布局严格一致)。渲染与命中同取此几何。
+/// Widths of the entering and existing tabs, followed by the entering tab's gap.
+/// Growing the gap with the width preserves the previous layout at progress zero.
 pub fn anim_tab_geometry(
     n: usize,
     avail_w: f32,
     sm: &StripMetrics,
     entering: usize,
     p: f32,
-) -> (f32, f32) {
+) -> (f32, f32, f32) {
     let final_w = tab_w_now(n, avail_w, sm);
     let prev_w = tab_w_now(n.saturating_sub(1), avail_w, sm);
     let p = p.clamp(0.0, 1.0);
     if entering >= n {
-        return (final_w, final_w);
+        return (final_w, final_w, sm.tab_gap);
     }
-    (final_w * p, prev_w + (final_w - prev_w) * p)
+    (final_w * p, prev_w + (final_w - prev_w) * p, sm.tab_gap * p)
 }
 
 /// Scroll steps use tab_min_w pixels in every width policy. Half a physical
@@ -621,7 +615,7 @@ pub fn find_row_matches(
 }
 
 /// tab strip 的 UI 实例(T7,spec §3 同管线),**双行形制**(2026-10-12
-/// 用户裁定):第一行 = 窗口标题(活跃标签名,居中)+ 右端 caption 三键
+/// 用户裁定):第一行 = 窗口标题 + 右端 caption 三键
 /// (— □ ×);第二行 = 均分标签占满 + 右端 "+" 开新标签;再下才是终端
 /// 主体。单标签时第二行整行隐藏(上游 hasTabBar 同款)。
 /// 条底采用配置中的聚焦/失焦加深比例(上游 becomeMain/
@@ -671,7 +665,7 @@ pub fn strip_quads(
     let bar = sm.bar_c.unwrap_or_else(|| mix(bg3, [0; 3], wash));
     let active_face = sm
         .active_c
-        .unwrap_or_else(|| mix(bar, rgb3(palette.fg), 0.21));
+        .unwrap_or_else(|| mix(bar, rgb3(palette.fg), 0.22));
     let white = sm
         .text_c
         .unwrap_or([palette.fg.r, palette.fg.g, palette.fg.b]);
@@ -704,9 +698,6 @@ pub fn strip_quads(
     // 可恒显):条高只余标题行
     let single = sm.hide_single && titles.len() <= 1 && drop_slot.is_none();
     let eff_h = if single { sm.title_h } else { sm.h };
-    // 未显式配置 `strip-title-align` 时,单行(单会话)窗口标题默认居中;
-    // 显式 left/center 与多标签默认对齐不受默认值变化波及。
-    let center_title = sm.title_centered || (single && !sm.title_align_explicit);
     // 全条底(两行同色;发丝线退役——活跃块要与内容区无缝相接)
     let strip_w = caption_x
         .map(|cx| (cx + 3.0 * sm.caption_w).max(0.0))
@@ -718,12 +709,12 @@ pub fn strip_quads(
         bg: bg_of(bar),
     });
 
-    // ---- 第一行:窗口标题(活跃标签名,居中;caption 左界内,超宽省略号)
+    // ---- 第一行:窗口标题(caption 左界内,超宽省略号)
     let mut title_y = (sm.title_h - metrics.line_height).max(0.0) / 2.0;
-    let left = 28.0 * k;
+    let left = 37.0 * k;
     let folder = rgb3(palette.colors[4]);
     out.push(rounded(
-        12.0 * k,
+        13.0 * k,
         (sm.title_h - 11.0 * k) * 0.5 + 2.0 * k,
         12.0 * k,
         9.0 * k,
@@ -732,7 +723,7 @@ pub fn strip_quads(
         (1.5 * k, 1.5 * k),
     ));
     out.push(rounded(
-        12.0 * k,
+        13.0 * k,
         (sm.title_h - 11.0 * k) * 0.5,
         5.0 * k,
         3.0 * k,
@@ -741,16 +732,10 @@ pub fn strip_quads(
         (1.0 * k, 0.0),
     ));
     let right = (caption_x.unwrap_or(strip_w) - 8.0 * k).max(left);
-    let center = (strip_w * 0.5).clamp(left, right);
     let pad_x = if sm.title_highlight { 8.0 * k } else { 0.0 };
     // 单行(单会话)不再画标签状态点:第二行的一切标识随行退场,第一行
     // 只剩窗口标题(定稿 2026-12-02)。
-    let title_avail = (if center_title {
-        2.0 * (center - left).min(right - center)
-    } else {
-        right - left
-    } - 2.0 * pad_x)
-        .max(0.0);
+    let title_avail = (right - left - 2.0 * pad_x).max(0.0);
     let title = window_title.as_deref().unwrap_or_else(|| {
         titles
             .iter()
@@ -802,11 +787,7 @@ pub fn strip_quads(
     if ink_top.is_finite() && ink_bottom.is_finite() {
         title_y = (sm.title_h - (ink_bottom - ink_top)) * 0.5 - ink_top;
     }
-    let text_x = if center_title {
-        center - text_w * 0.5
-    } else {
-        left + pad_x
-    };
+    let text_x = left + pad_x;
     let title_face = if sm.title_highlight && text_w > 0.0 {
         let accent = sm.title_highlight_color.unwrap_or(white);
         mix(
@@ -914,7 +895,7 @@ pub fn strip_quads(
     if !single {
         let tab_y = sm.title_h;
         let tab_d = sm.h - sm.title_h;
-        let rail_y = tab_y + 2.0 * k;
+        let rail_y = tab_y + 3.0 * k;
         let rail_h = (tab_d - 6.0 * k).max(1.0);
         let pill_y = rail_y + 2.0 * k;
         let pill_h = (rail_h - 4.0 * k).max(1.0);
@@ -938,9 +919,9 @@ pub fn strip_quads(
         // 手粘光标(左缘 = drag_x),邻位实时让位;松手 app 侧提交顺序
         // 入场动画几何(与 strip.rs 命中同源):拖拽期间取消动画,两不相扰
         let anim = new_tab.filter(|(i, _)| *i < n && drag.is_none());
-        let (w_enter, w_rest) = match anim {
+        let (w_enter, w_rest, enter_gap) = match anim {
             Some((entering, p)) => anim_tab_geometry(n, strip_w, sm, entering, p),
-            None => (w, w),
+            None => (w, w, sm.tab_gap),
         };
         let (drag_idx, drag_slot, drag_x) = match drag {
             Some((i, s, x)) if i < n => (i, s.min(n - 1), x),
@@ -959,16 +940,15 @@ pub fn strip_quads(
             let slot_x = cursor;
             // 入场中的标签从零宽展开;其余标签用过渡宽(循环体内 w 被
             // 遮蔽为该槽实际宽,胶囊/标签/裁切几何自动一致)
-            let w = if let Some((entering, _)) = anim
-                && i == entering
-            {
-                w_enter
-            } else if anim.is_some() {
-                w_rest
+            let (w, gap) = if anim.is_some_and(|(entering, _)| i == entering) {
+                (w_enter, enter_gap)
             } else {
-                w
+                (w_rest, sm.tab_gap)
             };
-            cursor += w + sm.tab_gap;
+            cursor += w + gap;
+            if w <= 0.0 {
+                continue;
+            }
             let squeeze = tab_dx.get(i).copied().unwrap_or(0.0);
             let x0 = if i == drag_idx {
                 drag_x - shift
@@ -992,7 +972,7 @@ pub fn strip_quads(
             };
             if active || hovered {
                 let radius = sm.tab_top_r.min(pill_h * 0.5);
-                let border = mix(backdrop, white, 0.18);
+                let border = mix(backdrop, white, 0.21);
                 out.push(rounded(
                     x0,
                     pill_y,
@@ -1118,7 +1098,7 @@ pub fn strip_quads(
                 // 提案 B(定稿):无底无框,与标签同底色,只留淡色小字
                 // 右锚——提示是辅助信息而不是控件。墨色按当前标签底色
                 // 与标题墨推导(浅/深主题自适应),不引入新配置键。
-                let hint_ink = mix(backdrop, ink, 0.40);
+                let hint_ink = mix(backdrop, ink, 0.33);
                 let mut x = label_right - shortcut_ink_width;
                 for ch in shortcut.chars() {
                     let g = hint.route(ch, GlyphStyle::PLAIN);
@@ -1167,47 +1147,35 @@ pub fn strip_quads(
                 quad.size_uv[0] = end - left;
             }
         }
-        // "+" 开新标签(第二行右端;Chrome/WT/Tahoe 都在标签行右端,
-        // 2026-10-12 双行重排时用户点名"最右边")
+        // New-tab icon and hover face are independent of the full-width hit target.
         {
             let x = plus_x(strip_w, sm);
-            let hovered = hover.plus;
-            let face = mix(bar, white, 0.05);
-            // "+":开标签的主入口,恒白(旧 dim 在浅灰条上实测不可见)
-            let (glyph_bg, ink) = if hovered { (face, white) } else { (bar, white) };
-            let diameter = rail_h.min(sm.plus_w - 2.0 * k);
-            let circle_y = rail_y + (rail_h - diameter) * 0.5;
-            let circle_x = x + (sm.plus_w - diameter) * 0.5;
-            out.push(rounded(
-                circle_x,
-                circle_y,
-                diameter,
-                diameter,
-                mix(bar, white, 0.16),
-                bar,
-                (diameter * 0.5, diameter * 0.5),
-            ));
-            out.push(rounded_hard(
-                circle_x + k,
-                circle_y + k,
-                diameter - 2.0 * k,
-                diameter - 2.0 * k,
-                glyph_bg,
-                (diameter - 2.0 * k) * 0.5,
-            ));
-            let g = router.route('+', GlyphStyle::PLAIN);
+            let button_size = (28.0 * k).min(sm.plus_w).min(tab_d);
+            let face = if hover.plus {
+                let face = mix(bar, white, 0.08);
+                out.push(rounded(
+                    x + (sm.plus_w - button_size) * 0.5,
+                    tab_y + (tab_d - button_size) * 0.5,
+                    button_size,
+                    button_size,
+                    face,
+                    bar,
+                    (5.0 * k, 5.0 * k),
+                ));
+                face
+            } else {
+                bar
+            };
+            let g = router.route('\u{E710}', GlyphStyle::PLAIN);
             if g.size_px[0] > 0.0 {
-                out.push(CellInstance {
-                    pos_uv: [
-                        x + (sm.plus_w - g.size_px[0]) / 2.0,
-                        tab_y + (tab_d - g.size_px[1]) / 2.0,
-                        g.uv[0],
-                        g.uv[1],
-                    ],
-                    size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                    fg: glyph_tint(bg_of(ink), g.color),
-                    bg: bg_of(glyph_bg),
-                });
+                let icon_size = (12.0 * k).min(button_size);
+                out.push(centered_icon(
+                    &g,
+                    [x, tab_y + (tab_d - icon_size) * 0.5, sm.plus_w, icon_size],
+                    0.0,
+                    white,
+                    face,
+                ));
             }
         }
         // 溢出滚动箭头(#39):总占宽超右缘即显(左右缘各一,条底垫背
@@ -1988,7 +1956,7 @@ mod tests {
     }
 
     #[test]
-    fn window_title_is_centered_in_full_viewport_not_caption_free_left_area() {
+    fn window_title_starts_at_left_and_header_fits_with_overflow_tabs() {
         let mut router = FakeRouter {
             atlas_w: 256.0,
             atlas_h: 256.0,
@@ -1996,10 +1964,7 @@ mod tests {
             glyph_h: 12.0,
             wide: |_| false,
         };
-        let metrics = StripMetrics {
-            title_centered: true,
-            ..StripMetrics::default()
-        };
+        let metrics = StripMetrics::default();
         let width = 600.0;
         let caption = width - 3.0 * metrics.caption_w;
         let quads = strip_quads_with_hint(
@@ -2025,14 +1990,7 @@ mod tests {
             .iter()
             .map(|q| q.pos_uv[0])
             .fold(f32::INFINITY, f32::min);
-        let right = title
-            .iter()
-            .map(|q| q.pos_uv[0] + q.size_uv[0])
-            .fold(f32::NEG_INFINITY, f32::max);
-        assert!(
-            ((left + right) / 2.0 - width / 2.0).abs() <= 1.1,
-            "title bounds {left}..{right}, viewport {width}"
-        );
+        assert_eq!(left, 38.0);
         let many: Vec<_> = (0..20).map(|i| ("Mica", i == 0)).collect();
         let quads = strip_quads_with_hint(
             &many,
@@ -2104,6 +2062,48 @@ mod tests {
         );
         // 提示字形必须钉在标签右端(让位语义):远大于文字区中心
         assert!(with[9] > with[1], "提示药丸右锚,不与文字混排");
+    }
+
+    #[test]
+    fn new_tab_button_centers_a_small_icon_and_only_fills_on_hover() {
+        for scale in [1.0, 1.5, 2.0] {
+            let sm = StripMetrics::from_scale(scale);
+            let width = 640.0 * scale;
+            let x = plus_x(width, &sm);
+            let render = |plus| {
+                strip_quads_with_hint(
+                    &[("one", false), ("two", true)],
+                    &mut fake8x12(),
+                    &metrics_8x16(),
+                    &Palette::DEFAULT,
+                    &sm,
+                    StripExtras {
+                        caption_x: Some(width - 3.0 * sm.caption_w),
+                        hover: StripHover {
+                            plus,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    },
+                )
+                .into_iter()
+                .filter(|q| q.pos_uv[0] >= x && q.pos_uv[1] >= sm.title_h)
+                .collect::<Vec<_>>()
+            };
+            let idle = render(false);
+            assert_eq!(idle.len(), 1);
+            let icon = &idle[0];
+            assert_eq!(icon.size_uv[1], 12.0 * scale);
+            assert!((icon.pos_uv[0] + icon.size_uv[0] * 0.5 - (x + sm.plus_w * 0.5)).abs() <= 0.5);
+            assert!(
+                (icon.pos_uv[1] + icon.size_uv[1] * 0.5 - (sm.title_h + sm.tab_h * 0.5)).abs()
+                    <= 0.5
+            );
+            let hovered = render(true);
+            assert_eq!(hovered.len(), 2);
+            assert_eq!(hovered[0].size_uv[..2], [28.0 * scale, 28.0 * scale]);
+            assert_eq!(hovered[1].pos_uv, icon.pos_uv);
+        }
     }
 
     #[test]
@@ -2224,16 +2224,25 @@ mod tests {
         let n = 3;
         let final_w = tab_w_now(n, area, &sm);
         let prev_w = tab_w_now(n - 1, area, &sm);
-        let (e0, r0) = anim_tab_geometry(n, area, &sm, 2, 0.0);
+        let (e0, r0, gap0) = anim_tab_geometry(n, area, &sm, 2, 0.0);
         assert_eq!(e0, 0.0, "入场从零宽开始");
+        assert_eq!(gap0, 0.0);
         assert_eq!(r0, prev_w, "邻位起始 = 旧均分宽");
-        let (e1, r1) = anim_tab_geometry(n, area, &sm, 2, 1.0);
-        assert_eq!((e1, r1), (final_w, final_w), "p=1 严格等于终态");
-        let (eh, rh) = anim_tab_geometry(n, area, &sm, 2, 0.5);
+        let (e1, r1, gap1) = anim_tab_geometry(n, area, &sm, 2, 1.0);
+        assert_eq!(
+            (e1, r1, gap1),
+            (final_w, final_w, sm.tab_gap),
+            "p=1 严格等于终态"
+        );
+        let (eh, rh, gap_half) = anim_tab_geometry(n, area, &sm, 2, 0.5);
         assert!(eh > 0.0 && eh < final_w);
         assert!(rh > final_w && rh < prev_w, "邻位在旧/新宽之间过渡");
+        assert_eq!(gap_half, sm.tab_gap * 0.5);
         // 越界进入下标:退化为终态几何(防御)
-        assert_eq!(anim_tab_geometry(n, area, &sm, 9, 0.5), (final_w, final_w));
+        assert_eq!(
+            anim_tab_geometry(n, area, &sm, 9, 0.5),
+            (final_w, final_w, sm.tab_gap)
+        );
     }
 
     #[test]
@@ -2245,7 +2254,7 @@ mod tests {
             ..StripMetrics::default()
         };
         let caption = 700.0 - 3.0 * sm.caption_w;
-        let titles = [("one", true), ("two", false)];
+        let titles = [("one", false), ("two", true)];
         let base = |extras_new: Option<(usize, f32)>| {
             let mut router = fake8x12();
             strip_quads_with_hint(
@@ -2268,17 +2277,104 @@ mod tests {
         // 半程:进入标签的胶囊面宽度 < 终宽(横向展开中)
         let mid = base(Some((1, 0.5)));
         let w_final = tab_w_now(2, 700.0, &sm);
-        let solid_w =
-            |q: &CellInstance| q.size_uv[2] == 0.0 && q.pos_uv[1] >= sm.title_h && q.bg[3] >= 5.0;
+        let entering_x = tabs_x0(&sm) + tab_w_now(1, 700.0, &sm) + sm.tab_gap;
         let widest_mid = mid
             .iter()
-            .filter(|q| solid_w(q) && q.pos_uv[0] > 300.0)
+            .filter(|q| {
+                q.size_uv[2] == 0.0
+                    && q.pos_uv[0] == entering_x
+                    && q.pos_uv[1] > sm.title_h
+                    && q.bg[3] >= 5.0
+            })
             .map(|q| q.size_uv[0])
             .fold(0.0f32, f32::max);
         assert!(
             widest_mid > 0.0 && widest_mid < w_final,
             "进入标签宽度 {widest_mid} 应在 (0, {w_final}) 内"
         );
+    }
+
+    #[test]
+    fn middle_tab_entrance_starts_at_the_previous_layout() {
+        let sm = StripMetrics::default();
+        let width = 1000.0;
+        let render = |titles: &[(&str, bool)], new_tab| {
+            strip_quads_with_hint(
+                titles,
+                &mut fake8x12(),
+                &metrics_8x16(),
+                &Palette::DEFAULT,
+                &sm,
+                StripExtras {
+                    caption_x: Some(width - 3.0 * sm.caption_w),
+                    focus: 1.0,
+                    new_tab,
+                    ..Default::default()
+                },
+            )
+        };
+        let before = [("A", false), ("B", true), ("C", false)];
+        let after = [("A", false), ("B", false), ("new", true), ("C", false)];
+        let last_title_x = |quads: Vec<CellInstance>| {
+            quads
+                .iter()
+                .filter(|q| {
+                    q.size_uv[2] > 0.0
+                        && q.pos_uv[1] >= sm.title_h
+                        && q.pos_uv[0] < tabs_right(width, &sm)
+                })
+                .map(|q| q.pos_uv[0])
+                .max_by(f32::total_cmp)
+                .unwrap()
+        };
+        let old_x = last_title_x(render(&before, None));
+        let start_x = last_title_x(render(&after, Some((2, 0.0))));
+        assert_eq!(start_x, old_x);
+        let mid_x = last_title_x(render(&after, Some((2, 0.5))));
+        let final_x = last_title_x(render(&after, None));
+        assert!(old_x < mid_x && mid_x < final_x);
+        assert_eq!(last_title_x(render(&after, Some((2, 1.0)))), final_x);
+    }
+
+    #[test]
+    fn window_title_keeps_its_alignment_and_glyphs_during_tab_open() {
+        let sm = StripMetrics::default();
+        let title = "Mica project window title ".repeat(6);
+        let window_width = 640.0;
+        let caption = window_width - 3.0 * sm.caption_w;
+        let render_title = |sm: &StripMetrics, titles: &[(&str, bool)], new_tab| {
+            let quads = strip_quads_with_hint(
+                titles,
+                &mut fake8x12(),
+                &metrics_8x16(),
+                &Palette::DEFAULT,
+                sm,
+                StripExtras {
+                    caption_x: Some(caption),
+                    focus: 1.0,
+                    window_title: Some(title.clone()),
+                    new_tab,
+                    ..Default::default()
+                },
+            );
+            quads
+                .into_iter()
+                .filter(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h && q.pos_uv[0] < caption)
+                .collect::<Vec<_>>()
+        };
+        let single = [("one", true)];
+        let multi = [("one", false), ("two", true)];
+        let left = render_title(&sm, &single, None);
+        assert_eq!(left[0].pos_uv[0], 38.0);
+        let last = left.last().unwrap();
+        let clearance = caption - (last.pos_uv[0] + last.size_uv[0]);
+        assert!(
+            (0.0..16.0).contains(&clearance),
+            "left title uses the full width"
+        );
+        for progress in [None, Some((1, 0.0)), Some((1, 0.5)), Some((1, 1.0))] {
+            assert_eq!(render_title(&sm, &multi, progress), left);
+        }
     }
 
     #[test]
@@ -2469,7 +2565,7 @@ mod tests {
                     );
                     assert!(!plain.iter().any(|q| q.size_uv[2] == 0.0
                         && q.bg[3] > 0.0
-                        && q.pos_uv[0] >= 28.0 * sm.k
+                        && q.pos_uv[0] >= 37.0 * sm.k
                         && q.pos_uv[1] < sm.title_h));
                 }
             }
@@ -2823,10 +2919,7 @@ mod tests {
     }
 
     #[test]
-    fn single_row_hides_tab_badge_centers_title_and_keeps_multi_tab_badges() {
-        // 单会话单行(2026-12-02 定稿):状态点随第二行退场;未显式配置
-        // `strip-title-align` 时标题默认居中,显式 left 保持左对齐;显式
-        // 标题高亮胶囊保留;多标签(双行)的徽标圆点不受影响。
+    fn single_row_hides_tab_badge_aligns_title_left_and_keeps_multi_tab_badges() {
         for scale in [1.0, 1.25, 1.5, 2.0] {
             for width in [180.0, 300.0, 620.0] {
                 let mut sm = StripMetrics::from_scale(scale);
@@ -2866,11 +2959,8 @@ mod tests {
                         .any(|q| q.size_uv == [d, d, 0.0, 0.0] && q.bg[3] == d * 0.5),
                     "scale={scale} width={width}: single row must hide the tab badge"
                 );
-                // 3) 未显式对齐 → 单行标题默认居中(几何先算:窄窗居中
-                // 可用宽会塌缩为 0——基线行为,胶囊/居中只在有余量时断言)
-                let left = 28.0 * scale;
+                let left = 37.0 * scale;
                 let right = caption - 8.0 * scale;
-                let center = (total_w * 0.5).clamp(left, right);
                 let has_room = right - left > 2.0 * 8.0 * scale + 40.0 * scale;
                 // 2) 显式标题高亮胶囊保留
                 if has_room {
@@ -2888,34 +2978,11 @@ mod tests {
                     })
                     .map(|q| q.pos_uv[0])
                     .collect();
-                assert_eq!(!xs.is_empty(), has_room, "scale={scale} width={width}");
                 if has_room {
-                    let group_center = (xs.iter().cloned().fold(f32::INFINITY, f32::min)
-                        + xs.iter().cloned().fold(f32::NEG_INFINITY, f32::max))
-                        * 0.5;
-                    // 笔位采样(含字形 1px 偏移与末字 advance 尾差):
-                    // 组中心与几何中心的差在半格内即判居中
+                    let first_x = xs.into_iter().fold(f32::INFINITY, f32::min);
                     assert!(
-                        (group_center - center).abs() < 4.5 * scale,
-                        "scale={scale} width={width}: default-centered title at {group_center}, want {center}"
-                    );
-                }
-                // 4) 显式 left → 左对齐不被默认值波及
-                let mut sm_left = sm;
-                sm_left.title_align_explicit = true;
-                sm_left.title_centered = false;
-                let out = render(&mut router, &sm_left);
-                if has_room {
-                    let first_x = out
-                        .iter()
-                        .filter(|q| {
-                            q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h && q.pos_uv[0] < caption
-                        })
-                        .map(|q| q.pos_uv[0])
-                        .fold(f32::INFINITY, f32::min);
-                    assert!(
-                        (first_x - (left + 8.0 * scale)).abs() < 2.0 * scale,
-                        "scale={scale}: explicit left stays left at {first_x}"
+                        (first_x - (left + 8.0 * scale + 1.0)).abs() < 1.0,
+                        "scale={scale} width={width}: single title starts on the left at {first_x}"
                     );
                 }
                 // 5) 多标签(双行)徽标不受单行默认影响
@@ -3224,12 +3291,12 @@ mod tests {
                 && q.fg[3] == q.bg[3]),
             "inset active capsule"
         );
-        let want_bar = to_color(rgb3(Palette::DEFAULT.bg));
+        let want_bar = to_color(mix(rgb3(Palette::DEFAULT.bg), [0; 3], sm.bar_wash));
         assert!(
             out.iter().any(
                 |q| q.size_uv == [400.0 + 3.0 * sm.caption_w, sm.h, 0.0, 0.0] && q.bg == want_bar
             ),
-            "聚焦条底 = 终端背景"
+            "聚焦条底 = 终端背景按 bar_wash 加深"
         );
         // 关闭钮字形(E8BB)在:active 恒显(第二行)
         assert!(
