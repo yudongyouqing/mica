@@ -87,9 +87,23 @@ strip-title-highlight-color = auto
 strip-title-highlight-opacity = 0.06
 strip-title-highlight-radius = 4
 strip-title-height = 32
+strip-title-maximized-extra-height = 6
+strip-folder-icon-x = 13
+strip-title-left = 37
 strip-tab-height = 34
+strip-rail-top = 3
+strip-rail-vertical-trim = 6
+strip-pill-inset = 2
+strip-tabs-left = 6
+strip-tab-gap = 2
+strip-tab-padding = 10
 strip-tab-min-width = 128
 strip-tab-corner-radius = 12
+strip-plus-width = 36
+strip-plus-button-size = 28
+strip-plus-button-radius = 5
+strip-plus-icon-size = 12
+strip-shortcut-font-scale = 0.875
 # Controls scale with their containing row. Padding is the fraction on each side.
 strip-caption-width-ratio = 1.125
 strip-caption-icon-padding = 0.34
@@ -104,7 +118,15 @@ strip-dim-color = auto
 # Auto strip colors shade toward black by these amounts (0..1).
 strip-bar-wash = 0.15
 strip-bar-wash-unfocused = 0
+# Auto strip surface/text mix factors (0..1).
+strip-active-tab-mix = 0.22
+strip-rail-mix = 0.07
+strip-hover-tab-mix = 0.05
+strip-tab-border-mix = 0.21
+strip-shortcut-hint-mix = 0.33
+strip-button-hover-mix = 0.08
 strip-animation-duration = 120
+strip-new-tab-animation-duration = 200
 strip-focus-animation-duration = 150
 
 # Default bindings. Individual entries override the same trigger.

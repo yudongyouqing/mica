@@ -7,6 +7,9 @@ pub mod app; // tests 直入(UIA 集成测试要真窗口走真 WM_GETOBJECT)
 #[cfg(windows)]
 mod cli;
 
+#[cfg(windows)]
+mod config_ui;
+
 /// GUI 入口(main 无参数 / IPC 连不上时的自启动路径)。
 #[cfg(windows)]
 pub fn run() {
@@ -47,7 +50,7 @@ mica send [--pane=ID|--tab=N|--qt] [--literal] [--] TEXT...\n\
 mica read [--pane=ID|--tab=N|--qt] [--lines N] [--scrollback] [--json]\n\
 mica badge [--pane=ID|--tab=N|--qt] --state none|idle|running|attention [--text TEXT] [--sticky]\n\
 mica watch [--pane=ID] [--events exit,cwd,prompt,title,badge,lifecycle]\n\
-mica wsl [distro] | list-profiles | +show-config --default | +validate-config"
+mica wsl [distro] | list-profiles | +show-config --default | +validate-config | +config-ui"
             );
             0
         }
@@ -65,6 +68,7 @@ mica wsl [distro] | list-profiles | +show-config --default | +validate-config"
             }
             0
         }
+        Some("+config-ui") => config_ui::run(&args[1..]),
         Some("+validate-config") => {
             if args.len() != 1 {
                 eprintln!("用法: mica +validate-config");
