@@ -900,6 +900,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 None => {}
             }
+            // Ctrl+Click 打开链接/路径(D28/#58):命中 OSC 8、纯文本 URL 或路径时
+            // 优先于 TUI 鼠标捕获(开启 mouse tracking 的 CLI/TUI 不吞链接点击)。
+            if current_mods().ctrl
+                && let Some(uri) = link_at(px, py)
+            {
+                let uri = windows::core::HSTRING::from(uri);
+                // SAFETY: OS open;失败静默(scheme 异常不弹窗)
+                unsafe {
+                    ShellExecuteW(
+                        None,
+                        windows::core::w!("open"),
+                        windows::core::PCWSTR(uri.as_ptr()),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
+                }
+                return LRESULT(0);
+            }
             // 应用捕获鼠标(yazi/TUI 族,DECSET 1000 族):上报优先于
             // 本地选择;捕获按下置位,UP/MOVE 走上报分支
             if forward_mouse(px, py, 0, true, false) {
@@ -907,22 +926,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 MOUSE_CAPTURED.with(|c| c.set(true));
                 return LRESULT(0);
             }
-            // OSC 8 Ctrl+Click(D28):按住 Ctrl 不走选择;命中带链接格直接打开浏览器
             if current_mods().ctrl {
-                if let Some(uri) = link_at(px, py) {
-                    let uri = windows::core::HSTRING::from(uri);
-                    // SAFETY: OS open;失败静默(scheme 异常不弹窗)
-                    unsafe {
-                        ShellExecuteW(
-                            None,
-                            windows::core::w!("open"),
-                            windows::core::PCWSTR(uri.as_ptr()),
-                            None,
-                            None,
-                            SW_SHOWNORMAL,
-                        );
-                    }
-                }
                 return LRESULT(0);
             }
             let mods = current_mods();
@@ -2302,6 +2306,33 @@ mod tests {
         );
         assert_eq!(normalize_path_token("a/b"), None, "单斜杠无扩展名不吃");
         assert_eq!(normalize_path_token("::"), None);
+    }
+
+    #[test]
+    fn plain_http_url_detection_trims_punctuation_and_respects_parens() {
+        let text = "打开 (https://example.com/docs_(v2)?a=1), 或 http://127.0.0.1:18765/ui.html。";
+        let mut cell_of = Vec::new();
+        let mut col = 0;
+        for ch in text.chars() {
+            cell_of.push(col);
+            col += if ch.is_ascii() { 1 } else { 2 };
+        }
+        cell_of.push(col);
+        assert_eq!(
+            super::detect_url_token(text, &cell_of, 10).as_deref(),
+            Some("https://example.com/docs_(v2)?a=1")
+        );
+        assert_eq!(
+            super::detect_url_span(text, &cell_of, 10),
+            Some((6, "https://example.com/docs_(v2)?a=1".len()))
+        );
+        // 紧邻中文句号不吞入 URL
+        let second_start = col - 2 - "http://127.0.0.1:18765/ui.html".len();
+        assert_eq!(
+            super::detect_url_token(text, &cell_of, second_start + 5).as_deref(),
+            Some("http://127.0.0.1:18765/ui.html")
+        );
+        assert_eq!(super::detect_url_token(text, &cell_of, 0), None);
     }
 
     /// 合帧决策表:只武装一次(续批不顺延,旧版每批重置可无限推迟
