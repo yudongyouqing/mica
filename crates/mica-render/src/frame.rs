@@ -431,6 +431,21 @@ pub fn anim_tab_geometry(
     (final_w * p, prev_w + (final_w - prev_w) * p, sm.tab_gap * p)
 }
 
+/// Widths of the collapsing closed-tab gap and remaining tabs, followed by the
+/// collapsing gap's spacing. `n` is the post-close tab count; at `p = 0` this
+/// matches the pre-close `(n + 1)` layout, and at `p = 1` it lands on `n`.
+pub fn close_tab_geometry(n: usize, avail_w: f32, sm: &StripMetrics, p: f32) -> (f32, f32, f32) {
+    let final_w = tab_w_now(n, avail_w, sm);
+    let prev_w = tab_w_now(n.saturating_add(1), avail_w, sm);
+    let p = p.clamp(0.0, 1.0);
+    let rem = 1.0 - p;
+    (
+        prev_w * rem,
+        prev_w + (final_w - prev_w) * p,
+        sm.tab_gap * rem,
+    )
+}
+
 /// Scroll steps use tab_min_w pixels in every width policy. Half a physical
 /// pixel absorbs the round-off from equal-width division before ceil().
 pub fn tab_scroll_max(n: usize, avail_w: f32, sm: &StripMetrics) -> i32 {
@@ -518,6 +533,9 @@ pub struct StripExtras {
     /// 新增标签入场:(进入中标签下标, 缓动进度 0..1)。进入标签宽 =
     /// 进度×终宽,既有标签宽在旧/新均分宽间 lerp;命中与绘制同几何。
     pub new_tab: Option<(usize, f32)>,
+    /// 关闭标签收起:(被关标签原槽位 0..=n, 缓动进度 0..1)。被关槽位
+    /// 从旧宽平滑缩到 0,剩余标签平滑撑宽;2→1 时同步收起第二行。
+    pub close_tab: Option<(usize, f32)>,
 }
 
 /// strip 悬停命中(与 app 层 hit-test 同几何单源;命中区互斥)。
@@ -686,6 +704,7 @@ pub fn strip_quads(
         drag,
         tab_dx,
         new_tab,
+        close_tab,
     } = extras;
     let mut out = Vec::new();
     let total_w = titles.len() as f32 * sm.tab_min_w + sm.plus_w;
@@ -728,9 +747,24 @@ pub fn strip_quads(
     // 等宽格步进的字符步长:宽字形(CJK)按墨宽推进,窄字符不小于格宽
     let adv = |g: &crate::font::router::GlyphInfo| g.size_px[0].max(cw);
     // 单标签 = 无第二行(上游 hasTabBar 同款;strip-hide-single-tab = false
-    // 可恒显):条高只余标题行
-    let single = sm.hide_single && titles.len() <= 1 && drop_slot.is_none();
-    let eff_h = if single { sm.title_h } else { sm.h };
+    // 可恒显):条高只余标题行;2→1 关闭收起期间临时保留第二行以平滑收拢。
+    let close_anim =
+        close_tab.filter(|(slot, _)| *slot <= titles.len() && drag.is_none() && new_tab.is_none());
+    let closing_single = sm.hide_single && titles.len() == 1 && close_anim.is_some();
+    let single = sm.hide_single && titles.len() <= 1 && drop_slot.is_none() && !closing_single;
+    let eff_h = if single {
+        sm.title_h
+    } else if closing_single {
+        let p = close_anim.unwrap().1.clamp(0.0, 1.0);
+        sm.title_h + (sm.h - sm.title_h) * (1.0 - p)
+    } else if sm.hide_single
+        && titles.len() == 2
+        && let Some((_, p)) = new_tab.filter(|(i, _)| *i < titles.len() && drag.is_none())
+    {
+        sm.title_h + (sm.h - sm.title_h) * p.clamp(0.0, 1.0)
+    } else {
+        sm.h
+    };
     // 全条底(两行同色;发丝线退役——活跃块要与内容区无缝相接)
     let strip_w = caption_x
         .map(|cx| (cx + 3.0 * sm.caption_w).max(0.0))
@@ -926,6 +960,7 @@ pub fn strip_quads(
 
     // ---- 第二行:均分标签占满 + 右端 "+"(单标签时整行隐藏,不发射)
     if !single {
+        let row2_start = out.len();
         let tab_y = sm.title_h;
         let tab_d = sm.h - sm.title_h;
         let rail_y = tab_y + sm.rail_top;
@@ -950,11 +985,18 @@ pub fn strip_quads(
         ));
         // 拖拽槽位序(挤压式):被拖标签占目标槽,其余按原序填空——拖住的
         // 手粘光标(左缘 = drag_x),邻位实时让位;松手 app 侧提交顺序
-        // 入场动画几何(与 strip.rs 命中同源):拖拽期间取消动画,两不相扰
+        // 入场/关闭动画几何(与 strip.rs 命中同源):拖拽期间取消动画,两不相扰
         let anim = new_tab.filter(|(i, _)| *i < n && drag.is_none());
-        let (w_enter, w_rest, enter_gap) = match anim {
-            Some((entering, p)) => anim_tab_geometry(n, strip_w, sm, entering, p),
-            None => (w, w, sm.tab_gap),
+        let (w_enter, w_rest, enter_gap, close_gap_span) = match (anim, close_anim) {
+            (Some((entering, p)), _) => {
+                let (we, wr, eg) = anim_tab_geometry(n, strip_w, sm, entering, p);
+                (we, wr, eg, None)
+            }
+            (None, Some((closed_slot, p))) => {
+                let (wc, wr, cg) = close_tab_geometry(n, strip_w, sm, p);
+                (wr, wr, sm.tab_gap, Some((closed_slot, wc + cg)))
+            }
+            (None, None) => (w, w, sm.tab_gap, None),
         };
         let (drag_idx, drag_slot, drag_x) = match drag {
             Some((i, s, x)) if i < n => (i, s.min(n - 1), x),
@@ -969,6 +1011,11 @@ pub fn strip_quads(
         };
         let mut cursor = tabs_x0(sm) - shift;
         for &i in order.iter() {
+            if let Some((closed_slot, gap_span)) = close_gap_span
+                && i == closed_slot
+            {
+                cursor += gap_span;
+            }
             let &(title, active) = &titles[i];
             let slot_x = cursor;
             // 入场中的标签从零宽展开;其余标签用过渡宽(循环体内 w 被
@@ -1302,6 +1349,23 @@ pub fn strip_quads(
                 bar,
                 (d / 2.0, d / 2.0),
             ));
+        }
+        // 1→2 展开或 2→1 收起期间垂直裁切第二行图元至 eff_h,避免覆盖下方滑动中的终端。
+        if eff_h < sm.h {
+            for quad in &mut out[row2_start..] {
+                let y = quad.pos_uv[1];
+                let h = quad.size_uv[1];
+                if y >= eff_h || h <= 0.0 {
+                    quad.size_uv = [0.0; 4];
+                    continue;
+                }
+                let end = (y + h).min(eff_h);
+                if end < y + h {
+                    let uv_h = quad.size_uv[3];
+                    quad.size_uv[3] = (end - y) / h * uv_h;
+                    quad.size_uv[1] = end - y;
+                }
+            }
         }
     }
     // Glyph images were rasterized at an integer baseline. Snap UI bitmap
@@ -3566,6 +3630,186 @@ mod tests {
         );
         assert_eq!(insts[0].bg, to_color(rgb3(palette.bg)));
         assert_eq!(insts[2].fg, to_color(rgb3(palette.fg)));
+    }
+
+    #[test]
+    fn close_tab_geometry_interpolates_from_pre_close_to_final() {
+        let sm = StripMetrics::from_scale(1.0);
+        let area_w = 1000.0;
+        let n = 2;
+        let prev_w = tab_w_now(n + 1, area_w, &sm);
+        let final_w = tab_w_now(n, area_w, &sm);
+        assert!(final_w > prev_w);
+
+        let (wc0, wr0, g0) = close_tab_geometry(n, area_w, &sm, 0.0);
+        assert!((wc0 - prev_w).abs() < 1e-3);
+        assert!((wr0 - prev_w).abs() < 1e-3);
+        assert!((g0 - sm.tab_gap).abs() < 1e-3);
+
+        let (wc_mid, wr_mid, g_mid) = close_tab_geometry(n, area_w, &sm, 0.5);
+        assert!((wc_mid - prev_w * 0.5).abs() < 1e-3);
+        assert!((wr_mid - (prev_w + final_w) * 0.5).abs() < 1e-3);
+        assert!((g_mid - sm.tab_gap * 0.5).abs() < 1e-3);
+
+        let (wc1, wr1, g1) = close_tab_geometry(n, area_w, &sm, 1.0);
+        assert!(wc1.abs() < 1e-3);
+        assert!((wr1 - final_w).abs() < 1e-3);
+        assert!(g1.abs() < 1e-3);
+    }
+
+    #[test]
+    fn close_tab_quads_collapse_slot_and_converge_to_static() {
+        let mut router = FakeRouter {
+            atlas_w: 64.0,
+            atlas_h: 64.0,
+            glyph_w: 4.0,
+            glyph_h: 8.0,
+            wide: |_| false,
+        };
+        let sm = StripMetrics::from_scale(1.0);
+        let caption_x = 800.0;
+        let strip_w = caption_x + 3.0 * sm.caption_w;
+        let titles = [("alpha", false), ("beta", true)];
+        let prev_w = tab_w_now(3, strip_w, &sm);
+        let final_w = tab_w_now(2, strip_w, &sm);
+
+        let at_start = strip_quads_with_hint(
+            &titles,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                close_tab: Some((1, 0.0)),
+                ..Default::default()
+            },
+        );
+        let want_x0 = tabs_x0(&sm) + 2.0 * (prev_w + sm.tab_gap);
+        assert!(
+            at_start.iter().any(|q| (q.pos_uv[0] - want_x0).abs() < 0.01
+                && (q.size_uv[0] - prev_w).abs() < 0.01
+                && q.pos_uv[1] >= sm.title_h),
+            "p=0 时右侧残留标签停在关闭前槽位 ({want_x0}, w={prev_w})"
+        );
+
+        let at_mid = strip_quads_with_hint(
+            &titles,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                close_tab: Some((1, 0.5)),
+                ..Default::default()
+            },
+        );
+        let (wc, wr, cg) = close_tab_geometry(2, strip_w, &sm, 0.5);
+        let mid_x0 = tabs_x0(&sm) + (wr + sm.tab_gap) + (wc + cg);
+        assert!(
+            at_mid.iter().any(|q| (q.pos_uv[0] - mid_x0).abs() < 0.01
+                && (q.size_uv[0] - wr).abs() < 0.01
+                && q.pos_uv[1] >= sm.title_h),
+            "p=0.5 时右侧残留标签平滑向终态收缩"
+        );
+        assert!(wr > prev_w && wr < final_w);
+
+        let at_end = strip_quads_with_hint(
+            &titles,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                close_tab: Some((1, 1.0)),
+                ..Default::default()
+            },
+        );
+        let static_end = strip_quads_with_hint(
+            &titles,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                close_tab: None,
+                ..Default::default()
+            },
+        );
+        assert_eq!(at_end, static_end, "p=1.0 必须与静态终态完全一致");
+    }
+
+    #[test]
+    fn close_tab_two_to_one_collapses_second_row_height_and_clips_quads() {
+        let mut router = FakeRouter {
+            atlas_w: 64.0,
+            atlas_h: 64.0,
+            glyph_w: 4.0,
+            glyph_h: 8.0,
+            wide: |_| false,
+        };
+        let sm = StripMetrics {
+            hide_single: true,
+            ..StripMetrics::from_scale(1.0)
+        };
+        let titles = [("solo", true)];
+        let mid = strip_quads_with_hint(
+            &titles,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(600.0),
+                focus: 1.0,
+                close_tab: Some((1, 0.5)),
+                ..Default::default()
+            },
+        );
+        let expected_h = sm.title_h + (sm.h - sm.title_h) * 0.5;
+        assert!((mid[0].size_uv[1] - expected_h).abs() < 0.01);
+        for q in &mid {
+            if q.size_uv[1] > 0.0 {
+                assert!(
+                    q.pos_uv[1] + q.size_uv[1] <= expected_h + 0.01,
+                    "2→1 收起期间图元不得越过 eff_h={expected_h}, 得 y={} h={}",
+                    q.pos_uv[1],
+                    q.size_uv[1]
+                );
+            }
+        }
+        assert!(
+            mid.iter()
+                .any(|q| q.size_uv[1] > 0.0 && q.pos_uv[1] >= sm.title_h),
+            "2→1 中途第二行仍保留被裁切后的可见内容"
+        );
+
+        let end = strip_quads_with_hint(
+            &titles,
+            &mut router,
+            &metrics_8x16(),
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(600.0),
+                focus: 1.0,
+                close_tab: Some((1, 1.0)),
+                ..Default::default()
+            },
+        );
+        assert!((end[0].size_uv[1] - sm.title_h).abs() < 0.01);
+        assert!(
+            !end.iter()
+                .any(|q| q.size_uv[1] > 0.0 && q.pos_uv[1] >= sm.title_h),
+            "p=1.0 时第二行完全收起"
+        );
     }
 }
 

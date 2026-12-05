@@ -574,6 +574,7 @@ pub(super) fn draw_frame() {
                             }),
                             tab_dx: TAB_DX.with(|d| d.borrow().clone()),
                             new_tab: super::strip::new_tab_progress(),
+                            close_tab: super::strip::close_tab_progress(),
                         },
                         atlas_key,
                     ),
