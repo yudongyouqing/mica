@@ -86,27 +86,99 @@ pub struct PtySession {
     child: Option<Box<dyn Child + Send + Sync>>,
 }
 
-/// ConPTY 宿主消毒(1.0.6):Windows 的 CreatePseudoConsole 在系统内部
-/// 解析宿主 exe(OpenConsole/conhost),解析会扫进程 PATH——装了 WezTerm
-/// 的机器上 F:\WezTerm 的 OpenConsole 抢位成功,我们的 ConPTY 会话寄生
-/// 在第三方宿主里(与 WezTerm 版本无契约,行为不可控,实测现场)。
-/// 解法零系统侵入:只在 Mica 进程内剔除"含 OpenConsole.exe 的 PATH 目录",
-/// 解析回退系统 conhost。WezTerm 本体、用户系统 PATH 均不受影响。
-pub fn sanitize_conpty_host_path() {
-    let Some(path) = std::env::var_os("PATH") else {
-        return;
-    };
-    let kept: Vec<std::path::PathBuf> = std::env::split_paths(&path)
+/// Active Windows ConPTY host resolution mode (#189).
+///
+/// `portable-pty` attempts `LoadLibraryW("conpty.dll")` first (which Windows searches
+/// in the executable's directory before `System32`) and falls back to `kernel32.dll`.
+/// When both `conpty.dll` and `OpenConsole.exe` are placed alongside `mica.exe`,
+/// Mica uses the bundled Microsoft ConPTY runtime instead of the OS-bundled host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConptyHostMode {
+    Bundled { dir: std::path::PathBuf },
+    System,
+}
+
+/// Detect whether `exe_dir` contains a complete bundled ConPTY runtime
+/// (both `conpty.dll` and `OpenConsole.exe`).
+pub fn detect_conpty_host(exe_dir: Option<&std::path::Path>) -> ConptyHostMode {
+    if let Some(dir) = exe_dir
+        && dir.join("conpty.dll").is_file()
+        && dir.join("OpenConsole.exe").is_file()
+    {
+        return ConptyHostMode::Bundled {
+            dir: dir.to_path_buf(),
+        };
+    }
+    ConptyHostMode::System
+}
+
+/// Detect the ConPTY host mode for the running executable's directory.
+pub fn current_conpty_host() -> ConptyHostMode {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+    detect_conpty_host(exe_dir.as_deref())
+}
+
+fn same_directory(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+    }
+    #[cfg(windows)]
+    {
+        a.to_string_lossy()
+            .trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(b.to_string_lossy().trim_end_matches(['\\', '/']))
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Pure PATH filter used by [`sanitize_conpty_host_path`]: strips third-party
+/// directories containing `OpenConsole.exe` (e.g. WezTerm) while preserving
+/// Mica's own bundled ConPTY directory when `bundled_dir` is `Some` so the `mica`
+/// CLI remains reachable in child shells.
+pub fn filter_conpty_path(
+    path: &std::ffi::OsStr,
+    bundled_dir: Option<&std::path::Path>,
+) -> std::ffi::OsString {
+    let kept: Vec<std::path::PathBuf> = std::env::split_paths(path)
         .filter(|dir| {
+            if let Some(bundled) = bundled_dir
+                && same_directory(dir, bundled)
+            {
+                return true;
+            }
             // 目录下躺着 OpenConsole.exe = 第三方 ConPTY 宿主注入点,剔除
             !dir.join("OpenConsole.exe").is_file()
         })
         .collect();
-    let joined = std::env::join_paths(kept).unwrap_or(path);
-    // SAFETY: run() 早期、单线程窗口创建前调用,无并发读者(调用点契约)
-    unsafe {
-        std::env::set_var("PATH", joined);
+    std::env::join_paths(kept).unwrap_or_else(|_| path.to_os_string())
+}
+
+/// ConPTY 宿主消毒(1.0.6 + #189):Windows 的 CreatePseudoConsole 在系统内部
+/// 解析宿主 exe(OpenConsole/conhost),解析会扫进程 PATH——装了 WezTerm
+/// 的机器上 F:\WezTerm 的 OpenConsole 抢位成功,我们的 ConPTY 会话寄生
+/// 在第三方宿主里(与 WezTerm 版本无契约,行为不可控,实测现场)。
+/// 解法零系统侵入:在 Mica 进程内剔除第三方"含 OpenConsole.exe 的 PATH 目录",
+/// 同时若 Mica 自身可执行目录随包集成了 `conpty.dll` + `OpenConsole.exe` 则予以保留
+/// (既启用新版随包 ConPTY,也不把 `[Bin]` 上的 `mica.exe` 从子 shell PATH 踢掉)。
+pub fn sanitize_conpty_host_path() -> ConptyHostMode {
+    let mode = current_conpty_host();
+    let bundled_dir = match &mode {
+        ConptyHostMode::Bundled { dir } => Some(dir.as_path()),
+        ConptyHostMode::System => None,
+    };
+    if let Some(path) = std::env::var_os("PATH") {
+        let joined = filter_conpty_path(&path, bundled_dir);
+        // SAFETY: run() 早期、单线程窗口创建前调用,无并发读者(调用点契约)
+        unsafe {
+            std::env::set_var("PATH", joined);
+        }
     }
+    mode
 }
 
 pub fn command_from_str(cmd: &str) -> CommandBuilder {
@@ -518,5 +590,68 @@ mod tests {
         assert_eq!(reader.recv_block().as_deref(), Some(&b"chunk"[..]));
         drop(tx); // 读线程挂断 = 发送端消失
         assert!(reader.recv_block().is_none());
+    }
+
+    #[test]
+    fn detect_conpty_host_requires_both_dll_and_openconsole() {
+        let root = std::env::temp_dir().join(format!("mica-conpty-detect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        assert_eq!(detect_conpty_host(None), ConptyHostMode::System);
+        assert_eq!(detect_conpty_host(Some(&root)), ConptyHostMode::System);
+
+        std::fs::write(root.join("conpty.dll"), b"stub").unwrap();
+        assert_eq!(
+            detect_conpty_host(Some(&root)),
+            ConptyHostMode::System,
+            "conpty.dll alone is incomplete without OpenConsole.exe"
+        );
+
+        std::fs::write(root.join("OpenConsole.exe"), b"stub").unwrap();
+        assert_eq!(
+            detect_conpty_host(Some(&root)),
+            ConptyHostMode::Bundled { dir: root.clone() }
+        );
+
+        std::fs::remove_file(root.join("conpty.dll")).unwrap();
+        assert_eq!(
+            detect_conpty_host(Some(&root)),
+            ConptyHostMode::System,
+            "OpenConsole.exe alone without conpty.dll must fall back to system"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn filter_conpty_path_preserves_bundled_dir_and_strips_third_party_openconsole() {
+        let root = std::env::temp_dir().join(format!("mica-conpty-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let mica_bin = root.join("mica-bin");
+        let third_party = root.join("wezterm-like");
+        let normal = root.join("normal-tools");
+        std::fs::create_dir_all(&mica_bin).unwrap();
+        std::fs::create_dir_all(&third_party).unwrap();
+        std::fs::create_dir_all(&normal).unwrap();
+
+        std::fs::write(mica_bin.join("conpty.dll"), b"stub").unwrap();
+        std::fs::write(mica_bin.join("OpenConsole.exe"), b"stub").unwrap();
+        std::fs::write(third_party.join("OpenConsole.exe"), b"stub").unwrap();
+
+        let raw_path =
+            std::env::join_paths([&mica_bin, &third_party, &normal]).expect("join test PATH");
+
+        // When Mica bundles ConPTY, keep mica_bin on PATH but strip third-party OpenConsole dir.
+        let filtered = filter_conpty_path(&raw_path, Some(&mica_bin));
+        let dirs: Vec<_> = std::env::split_paths(&filtered).collect();
+        assert_eq!(dirs, vec![mica_bin.clone(), normal.clone()]);
+
+        // When Mica is in System mode (no bundled dir), strip every dir containing OpenConsole.exe.
+        let system_filtered = filter_conpty_path(&raw_path, None);
+        let system_dirs: Vec<_> = std::env::split_paths(&system_filtered).collect();
+        assert_eq!(system_dirs, vec![normal]);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
