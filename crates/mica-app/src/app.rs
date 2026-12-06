@@ -281,6 +281,53 @@ thread_local! {
     /// 上次双击的 (时刻, x, y):三击 = 同位置 450ms 内的第二次双击
     static LAST_DBLCLK: std::cell::RefCell<Option<(std::time::Instant, i32, i32)>> =
         const { std::cell::RefCell::new(None) };
+    /// Win32 原生模态拖拽缩放门控(WM_ENTERSIZEMOVE ~ WM_EXITSIZEMOVE):
+    /// 拖拽边框期间暂缓 Term::resize + ConPTY ResizePseudoConsole,避免向
+    /// agy cli / Ink 等主屏 TUI 连发几十次 resize 风暴引发框线错位与乱排;
+    /// 松手(WM_EXITSIZEMOVE)一次性提交最终尺寸。
+    static SIZE_MOVE_GATE: std::cell::RefCell<SizeMoveResizeGate> =
+        const { std::cell::RefCell::new(SizeMoveResizeGate::new()) };
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq)]
+struct SizeMoveResizeGate {
+    in_sizemove: bool,
+    pending_size: Option<(f32, f32)>,
+}
+
+impl SizeMoveResizeGate {
+    const fn new() -> Self {
+        Self {
+            in_sizemove: false,
+            pending_size: None,
+        }
+    }
+
+    fn enter(&mut self) {
+        self.in_sizemove = true;
+        self.pending_size = None;
+    }
+
+    /// 拖拽边框期间仅记录最新客户区尺寸并返回 `None`(暂缓终端/ConPTY resize);
+    /// 非拖拽缩放(最大化/还原/快捷键贴边/启动等)返回 `Some((w, h))` 立即生效。
+    fn on_size(&mut self, width: f32, height: f32) -> Option<(f32, f32)> {
+        if self.in_sizemove {
+            self.pending_size = Some((width, height));
+            None
+        } else {
+            Some((width, height))
+        }
+    }
+
+    fn is_deferred(&self) -> bool {
+        self.in_sizemove
+    }
+
+    /// 退出模态拖拽并返回最终待提交尺寸(纯移动无尺寸变化时返回 `None`)。
+    fn exit(&mut self) -> Option<(f32, f32)> {
+        self.in_sizemove = false;
+        self.pending_size.take()
+    }
 }
 
 /// device lost 纪元号(M5b/T2 + #187):静态而非 TLS——wgpu 的 lost callback 可能
@@ -507,6 +554,10 @@ fn disarm_edge_scroll(hwnd: HWND) {
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         tab_drag::PREVIEW => tab_drag::preview(hwnd, wparam.0 != 0, lparam),
+        windows::Win32::UI::WindowsAndMessaging::WM_ENTERSIZEMOVE => {
+            SIZE_MOVE_GATE.with(|g| g.borrow_mut().enter());
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         windows::Win32::UI::WindowsAndMessaging::WM_MOVING => {
             set_window_dragging(true);
             tab_drag::native_move(hwnd, false);
@@ -515,6 +566,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         windows::Win32::UI::WindowsAndMessaging::WM_EXITSIZEMOVE => {
             tab_drag::native_move(hwnd, true);
             set_window_dragging(false);
+            let pending = SIZE_MOVE_GATE.with(|g| g.borrow_mut().exit());
+            if let Some((w, h)) = pending
+                && !TABS.with(|t| t.borrow().is_empty())
+                && resize_all_grids(w, h)
+            {
+                draw_frame();
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED if DRAG_TAB.get().is_some() => {
@@ -1584,7 +1642,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let maximized =
                 wparam.0 == windows::Win32::UI::WindowsAndMessaging::SIZE_MAXIMIZED as usize;
             let mut resized = WINDOW_MAXIMIZED.replace(maximized) != maximized;
-            resized |= resize_all_grids(width as f32, height as f32);
+            if let Some((w, h)) =
+                SIZE_MOVE_GATE.with(|g| g.borrow_mut().on_size(width as f32, height as f32))
+            {
+                resized |= resize_all_grids(w, h);
+            }
             GPU.with(|g| {
                 if let Some(gpu) = g.borrow_mut().as_mut()
                     && (gpu.config.width != width || gpu.config.height != height)
@@ -2499,5 +2561,32 @@ mod tests {
             frame_sched(false, Some(Duration::from_millis(50))),
             FrameSched::DrawNow
         );
+    }
+
+    #[test]
+    fn sizemove_gate_defers_live_drag_and_commits_final_size_once() {
+        let mut gate = super::SizeMoveResizeGate::new();
+        // 非拖拽态(最大化/还原/快捷键贴边):立即下发
+        assert!(!gate.is_deferred());
+        assert_eq!(gate.on_size(1200.0, 800.0), Some((1200.0, 800.0)));
+
+        // 进入拖拽态:中间几十次 WM_SIZE 全部合并暂缓,仅保留最后一次尺寸
+        gate.enter();
+        assert!(gate.is_deferred());
+        for step in 1..=30 {
+            let w = 1200.0 - step as f32 * 10.0;
+            assert_eq!(gate.on_size(w, 800.0), None);
+        }
+        // 松手退出:仅吐出最终尺寸一次,且恢复非拖拽态
+        assert_eq!(gate.exit(), Some((900.0, 800.0)));
+        assert!(!gate.is_deferred());
+        assert_eq!(gate.exit(), None);
+
+        // 纯拖拽移动窗口(无 WM_SIZE):松手不触发多余 resize
+        gate.enter();
+        assert_eq!(gate.exit(), None);
+
+        // 退出后常规缩放恢复 0ms 立即生效
+        assert_eq!(gate.on_size(1440.0, 900.0), Some((1440.0, 900.0)));
     }
 }
