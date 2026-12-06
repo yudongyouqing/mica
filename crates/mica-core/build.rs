@@ -5,6 +5,9 @@ use std::{env, fs, path::PathBuf};
 
 fn main() {
     println!("cargo:rerun-if-changed=config/defaults");
+    if let Ok(target) = env::var("TARGET") {
+        println!("cargo:rustc-env=MICA_BUILD_TARGET={target}");
+    }
     let source = fs::read_to_string("config/defaults").expect("read default config");
     let pairs: Vec<_> = source
         .lines()
