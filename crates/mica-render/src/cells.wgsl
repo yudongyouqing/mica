@@ -1,28 +1,34 @@
-// Instanced quads, one per cell. Instance: 4 × vec4f (64B stride):
-//   (0) [x_px, y_px, u, v]  (1) [w_px, h_px, uw, uvh]
-//   (2) fg.rgb,_            (3) bg.rgb,_
-// 空白格(空格/spacer)uv 尺寸为 0:vs 输出 ink_mask=0,fragment 不采样出墨。
-// 圆角扩展(2026-10 UI 对标):无字形 quad 的 fg/bg alpha 槽复用为
-//   bg.w = 上圆角半径,fg.w = 下圆角半径(px,0=方角);fg.rgb 同时复用为
-//   底衬色——blend:None 下无 alpha 混合,圆角 AA 只能 premix 已知底色。
-// Negative bg.w opts a terminal backdrop into wallpaper sampling.
-// 字形 quad 的 fg 是墨色，fg.w < 0 表示彩色位图。
+// Instanced quads, 32-byte compact stride (pos: f32x2, size: f32x2, uv: u32x2, color: u32x2):
+//   pos   = [x_px, y_px]
+//   size  = [w_px, h_px]
+//   uv    = [u_q2 | (v_q2 << 16), uw_q2 | (vh_q2 << 16)] (1/4 texel); when uv.y == 0 (non-glyph),
+//           uv.x stores rounded radii [r_top_q4 | (r_bot_q4 << 16)] (1/16 px).
+//   color = [pack_rgba8(fg_rgb, flags), pack_rgba8(bg_rgb, 0)]
+// flags bits (color.x >> 24):
+//   1 = BG_IMAGE (terminal backdrop samples wallpaper)
+//   2 = COLOR_GLYPH (sample Rgba8Unorm color_glyphs instead of R8Unorm glyphs)
+//   4 = ROUNDED (premix SDF rounded rect)
+//   8 = HARD_ROUNDED (discard outside SDF rounded rect)
 const CORNERS = array<vec2f, 6>(
     vec2f(0.0, 0.0), vec2f(1.0, 0.0), vec2f(0.0, 1.0),
     vec2f(0.0, 1.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0),
 );
 
+const FLAG_BG_IMAGE: u32 = 1u;
+const FLAG_COLOR_GLYPH: u32 = 2u;
+const FLAG_ROUNDED: u32 = 4u;
+const FLAG_HARD_ROUNDED: u32 = 8u;
+const FLAG_IS_GLYPH: u32 = 16u;
+
 struct Globals {
     viewport: vec2f,
-    /// 图集纹理尺寸(纹素)——UV 归一在 shader 做:实例存纹素坐标,
-    /// 高度追加(页式增长)不改变既有条目的采样位置(2026-10-08)
+    /// 单色 R8 图集纹理尺寸(纹素)——UV 归一在 shader 做
     atlas_size: vec2f,
-    /// #77 背景图:alpha 1 = 启用,alpha 0 = 禁用;xy = 图像像素尺寸
-    /// (cover 平铺采样归一在 shader 做)
+    /// #77 背景图:x = alpha(0=关), yz = 图像像素尺寸
     bg_alpha_size: vec4f,
     pane_tint: vec4f,
-    /// 分屏批原点偏移 (xy = pane 左上角像素坐标, zw 保留),免 CPU 逐实例加法遍历
-    pane_offset: vec4f,
+    /// xy = 分屏批原点偏移(px), zw = 彩色 RGBA8 图集尺寸(纹素)
+    pane_offset_color_atlas: vec4f,
 };
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var glyphs: texture_2d<f32>;
@@ -30,13 +36,15 @@ struct Globals {
 // #77 背景图(binding 3/4 + 语义开关 bg_enabled;无图时 zero view 占位)
 @group(0) @binding(3) var bg_image: texture_2d<f32>;
 @group(0) @binding(4) var bg_sampler: sampler;
+// 彩色字形独立 RGBA8 图集(COLR emoji 按需分配,无彩色字形时 1x1 占位)
+@group(0) @binding(5) var color_glyphs: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4f,
     @location(0) uv: vec2f,
     @location(1) fg: vec3f,
     @location(2) bg: vec3f,
-    @location(3) ink_mask: f32,
+    @location(3) @interpolate(flat) flags: u32,
     @location(4) local: vec2f,
     @location(5) geo: vec4f,
     @location(6) @interpolate(flat) uv_bounds: vec4f,
@@ -45,28 +53,40 @@ struct VsOut {
 @vertex
 fn vs(
     @builtin(vertex_index) vi: u32,
-    @location(0) pos_uv: vec4f,
-    @location(1) size_uv: vec4f,
-    @location(2) fg: vec4f,
-    @location(3) bg: vec4f,
+    @location(0) pos: vec2f,
+    @location(1) size: vec2f,
+    @location(2) uv_packed: vec2<u32>,
+    @location(3) color_packed: vec2<u32>,
 ) -> VsOut {
     let corner = CORNERS[vi];
-    let x = pos_uv.x + globals.pane_offset.x + corner.x * size_uv.x;
-    let y = pos_uv.y + globals.pane_offset.y + corner.y * size_uv.y;
+    let x = pos.x + globals.pane_offset_color_atlas.x + corner.x * size.x;
+    let y = pos.y + globals.pane_offset_color_atlas.y + corner.y * size.y;
     var out: VsOut;
     out.pos = vec4f(x / globals.viewport.x * 2.0 - 1.0, 1.0 - y / globals.viewport.y * 2.0, 0.0, 1.0);
+    let fg_u = unpack4x8unorm(color_packed.x);
+    let bg_u = unpack4x8unorm(color_packed.y);
+    let flags = color_packed.x >> 24u;
+    let is_glyph = uv_packed.y != 0u;
+    let is_color = (flags & FLAG_COLOR_GLYPH) != 0u;
+    let atlas_sz = select(globals.atlas_size, globals.pane_offset_color_atlas.zw, is_color);
+    let u0 = f32(uv_packed.x & 0xFFFFu) * 0.25;
+    let v0 = f32(uv_packed.x >> 16u) * 0.25;
+    let uw = f32(uv_packed.y & 0xFFFFu) * 0.25;
+    let vh = f32(uv_packed.y >> 16u) * 0.25;
     // Map the full texel domain to geometry. Rasterization already evaluates
     // pixel centers; shrinking UVs here would resample and soften every glyph.
-    let texel = pos_uv.zw + corner * size_uv.zw;
-    out.uv = texel / globals.atlas_size;
-    let first_center = pos_uv.zw + vec2f(0.5);
-    let last_center = first_center + max(size_uv.zw - vec2f(1.0), vec2f(0.0));
-    out.uv_bounds = vec4f(first_center / globals.atlas_size, last_center / globals.atlas_size);
-    out.fg = fg.rgb;
-    out.bg = bg.rgb;
-    out.ink_mask = select(0.0, 1.0, size_uv.z > 0.0);
-    out.local = corner * size_uv.xy;
-    out.geo = vec4f(size_uv.x, size_uv.y, bg.w, fg.w);
+    let texel = vec2f(u0, v0) + corner * vec2f(uw, vh);
+    out.uv = texel / atlas_sz;
+    let first_center = vec2f(u0, v0) + vec2f(0.5);
+    let last_center = first_center + max(vec2f(uw, vh) - vec2f(1.0), vec2f(0.0));
+    out.uv_bounds = vec4f(first_center / atlas_sz, last_center / atlas_sz);
+    out.fg = fg_u.rgb;
+    out.bg = bg_u.rgb;
+    out.flags = flags | select(0u, FLAG_IS_GLYPH, is_glyph);
+    out.local = corner * size;
+    let r_top = f32(uv_packed.x & 0xFFFFu) * 0.0625;
+    let r_bot = f32(uv_packed.x >> 16u) * 0.0625;
+    out.geo = vec4f(size.x, size.y, r_top, r_bot);
     return out;
 }
 
@@ -100,43 +120,43 @@ fn pane_color(rgb: vec3f) -> vec4f {
 
 @fragment
 fn fs(inp: VsOut) -> @location(0) vec4f {
-    // Only marked terminal backdrops sample the image. UI and decorations
-    // keep their solid fill even when drawn in the same batch.
-    if (globals.bg_alpha_size.x > 0.0 && inp.ink_mask < 0.5 && inp.geo.z < 0.0) {
-        let bgc = textureSampleLevel(bg_image, bg_sampler, bg_uv(inp.pos.xy), 0.0);
-        return pane_color(mix(inp.bg, bgc.rgb, globals.bg_alpha_size.x));
-    }
-    if (inp.geo.z > 0.0 || inp.geo.w > 0.0) {
-        // fg.w < 0 哨兵 = 未知底衬(悬浮层):圆角外硬 discard——premix AA
-        // 无从谈起,小半径硬边可接受;半径取 bg.w(上下同值)
-        let hard = inp.geo.w < 0.0;
-        let r_bot = select(inp.geo.w, inp.geo.z, hard);
-        let cov = rounded_coverage(inp.local, inp.geo.xy, inp.geo.z, r_bot);
-        if (hard) {
-            if (cov < 0.5) { discard; }
-            return pane_color(inp.bg);
+    if ((inp.flags & FLAG_IS_GLYPH) == 0u) {
+        // Only marked terminal backdrops sample the image. UI and decorations
+        // keep their solid fill even when drawn in the same batch.
+        if (globals.bg_alpha_size.x > 0.0 && (inp.flags & FLAG_BG_IMAGE) != 0u) {
+            let bgc = textureSampleLevel(bg_image, bg_sampler, bg_uv(inp.pos.xy), 0.0);
+            return pane_color(mix(inp.bg, bgc.rgb, globals.bg_alpha_size.x));
         }
-        return pane_color(mix(inp.fg, inp.bg, cov));
-    }
-    // 空白/纯色背景格(ink_mask=0)直接返回,免去全部背景像素的图集纹理采样。
-    if (inp.ink_mask < 0.5) {
+        if ((inp.flags & FLAG_ROUNDED) != 0u) {
+            let hard = (inp.flags & FLAG_HARD_ROUNDED) != 0u;
+            let cov = rounded_coverage(inp.local, inp.geo.xy, inp.geo.z, inp.geo.w);
+            if (hard) {
+                if (cov < 0.5) { discard; }
+                return pane_color(inp.bg);
+            }
+            return pane_color(mix(inp.fg, inp.bg, cov));
+        }
         return pane_color(inp.bg);
     }
     // Clamp only outside edge centers, preserving exact 1:1 sampling inside
     // while keeping fractional/scaled sprites from sampling atlas padding.
-    // Atlas has mip_level_count=1, so explicit LOD 0 matches textureSample bit-for-bit.
-    let tex = textureSampleLevel(glyphs, glyph_sampler, clamp(inp.uv, inp.uv_bounds.xy, inp.uv_bounds.zw), 0.0);
-    let ink = tex.a;
+    let uv = clamp(inp.uv, inp.uv_bounds.xy, inp.uv_bounds.zw);
+    if ((inp.flags & FLAG_COLOR_GLYPH) != 0u) {
+        let tex = textureSampleLevel(color_glyphs, glyph_sampler, uv, 0.0);
+        if (tex.a == 0.0) {
+            return pane_color(inp.bg);
+        }
+        return pane_color(mix(inp.bg, tex.rgb * inp.fg, tex.a));
+    }
+    // 单色 R8Unorm 图集(1B/px):coverage 位于 .r 通道,抗锯齿边缘在线性光空间混合。
+    let ink = textureSampleLevel(glyphs, glyph_sampler, uv, 0.0).r;
     if (ink == 0.0) {
         return pane_color(inp.bg);
     }
-    let fg = tex.rgb * inp.fg;
-    if (ink == 1.0 || inp.geo.w < 0.0) {
-        return pane_color(mix(inp.bg, fg, ink));
+    if (ink == 1.0) {
+        return pane_color(inp.fg);
     }
-    // The swapchain stores display RGB. Only grayscale glyph edges blend
-    // in linear light before being encoded back to that same RGB space.
-    let linear = mix(srgb_to_linear(inp.bg), srgb_to_linear(fg), ink);
+    let linear = mix(srgb_to_linear(inp.bg), srgb_to_linear(inp.fg), ink);
     return pane_color(linear_to_srgb(linear));
 }
 
