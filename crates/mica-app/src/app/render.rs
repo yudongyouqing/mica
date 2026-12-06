@@ -356,14 +356,18 @@ pub(super) fn draw_frame() {
             // 1→2 入场期间 rect 是动画视觉位置:网格/PTY 按**终态**条高
             // 一次切换(不逐 15ms tick resize),绘制继续用视觉 rect——
             // 终态 = 视觉位置 + 条高差(行展开量)。
-            let delta = sh_final - sh;
-            if delta != 0.0 {
-                resize_terminal(
-                    t,
-                    Rect::new(rect.x, rect.y + delta, rect.w, (rect.h - delta).max(1.0)),
-                );
-            } else {
-                resize_terminal(t, rect);
+            // Win32 模态拖拽边框期间(WM_ENTERSIZEMOVE ~ WM_EXITSIZEMOVE)同样
+            // 暂缓网格/PTY resize,避免 ConPTY 与 TUI 在拖动中途连续重排乱位。
+            if !SIZE_MOVE_GATE.with(|g| g.borrow().is_deferred()) {
+                let delta = sh_final - sh;
+                if delta != 0.0 {
+                    resize_terminal(
+                        t,
+                        Rect::new(rect.x, rect.y + delta, rect.w, (rect.h - delta).max(1.0)),
+                    );
+                } else {
+                    resize_terminal(t, rect);
+                }
             }
             // Reclaim only before building any grid/strip/overlay instances.
             let max_dimension = GPU.with(|g| {
