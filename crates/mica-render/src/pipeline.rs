@@ -9,7 +9,8 @@ use mica_core::config::palette::Palette;
 use crate::font::atlas::GlyphAtlas;
 use crate::frame::CellInstance;
 
-/// Adapter + device + queue, created once per window.
+/// Adapter + device + queue, created once per process (shared across windows via [`SharedGpu`]).
+#[derive(Clone)]
 pub struct GpuContext {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
@@ -91,9 +92,746 @@ const GLOBALS_SLOTS: usize = 32;
 
 struct PendingDraw {
     bind_group: wgpu::BindGroup,
+    /// Keeps shared pool textures pinned until this draw batch is submitted.
+    _shared_textures: Option<std::sync::Arc<SharedAtlasTextures>>,
     globals_offset: u32,
     instances: std::ops::Range<u32>,
     scissor: Option<(u32, u32, u32, u32)>,
+}
+
+/// Immutable pipeline + sampler + placeholder bundle shared across all windows
+/// targeting the same `(Device, TextureFormat)`.
+struct SharedPipeline {
+    pipeline: wgpu::RenderPipeline,
+    bgl: wgpu::BindGroupLayout,
+    glyph_sampler: wgpu::Sampler,
+    bg_sampler: wgpu::Sampler,
+    _bg_placeholder: wgpu::Texture,
+    bg_placeholder_view: wgpu::TextureView,
+    _color_placeholder: wgpu::Texture,
+    color_placeholder_view: wgpu::TextureView,
+    globals_stride: usize,
+}
+
+impl SharedPipeline {
+    fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        // shader 不做 gamma 转换:sRGB swapchain 会把颜色二次编码
+        // (深底洗浅、全色偏色)。宁可启动即失败,不可静默偏色。
+        assert!(
+            !is_srgb(format),
+            "surface 格式必须选非 sRGB 变体(见计划 Task 7 执行者必读)"
+        );
+        let globals_align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
+        let globals_size = std::mem::size_of::<Globals>();
+        let globals_stride = globals_size.div_ceil(globals_align) * globals_align;
+
+        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cells bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(globals_size as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cells pl"),
+            bind_group_layouts: &[Some(&bgl)],
+            immediate_size: 0,
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("cells.wgsl"));
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("cells pipeline"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<CellInstance>() as u64,
+                    step_mode: wgpu::VertexStepMode::Instance,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32x2,
+                            offset: 16,
+                            shader_location: 2,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Uint32x2,
+                            offset: 24,
+                            shader_location: 3,
+                        },
+                    ],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+
+        let color_placeholder = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("color glyph placeholder"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        queue.write_texture(
+            color_placeholder.as_image_copy(),
+            &[255, 255, 255, 255],
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4),
+                rows_per_image: Some(1),
+            },
+            wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+        );
+        let color_placeholder_view =
+            color_placeholder.create_view(&wgpu::TextureViewDescriptor::default());
+        let glyph_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("glyphs"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..wgpu::SamplerDescriptor::default()
+        });
+        let bg_placeholder = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("bg placeholder"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let bg_placeholder_view =
+            bg_placeholder.create_view(&wgpu::TextureViewDescriptor::default());
+        let bg_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("bg image"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..wgpu::SamplerDescriptor::default()
+        });
+        Self {
+            pipeline,
+            bgl,
+            glyph_sampler,
+            bg_sampler,
+            _bg_placeholder: bg_placeholder,
+            bg_placeholder_view,
+            _color_placeholder: color_placeholder,
+            color_placeholder_view,
+            globals_stride,
+        }
+    }
+}
+
+/// Ref-counted handle to a shared atlas's GPU textures. Any `Renderer` with an
+/// active bind or unsubmitted `PendingDraw` holds a clone, preventing concurrent
+/// LRU eviction from destroying a texture before another window's frame submits.
+struct SharedAtlasTextures {
+    mono: wgpu::Texture,
+    color: Option<wgpu::Texture>,
+    epoch: u64,
+}
+
+struct SharedAtlasEntry {
+    textures: std::sync::Arc<SharedAtlasTextures>,
+    revision: u64,
+    color_revision: u64,
+    generation: u64,
+    touched: u64,
+    life: std::sync::Weak<()>,
+    _process_permit: crate::font::atlas::BytePermit,
+    _color_process_permit: Option<crate::font::atlas::BytePermit>,
+}
+
+struct SharedAtlasPool {
+    entries: std::collections::HashMap<u64, SharedAtlasEntry>,
+    tick: u64,
+    next_epoch: u64,
+    budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
+    upload_scratch: Vec<u8>,
+    dirty_rects: Vec<crate::font::atlas::Rect>,
+    stats: AtlasStats,
+}
+
+impl SharedAtlasPool {
+    fn new(budget: std::sync::Arc<crate::font::atlas::ByteBudget>) -> Self {
+        Self {
+            entries: std::collections::HashMap::new(),
+            tick: 0,
+            next_epoch: 1,
+            budget,
+            upload_scratch: Vec::new(),
+            dirty_rects: Vec::with_capacity(8),
+            stats: AtlasStats::default(),
+        }
+    }
+
+    fn retire_entry(queue: &wgpu::Queue, entry: SharedAtlasEntry) {
+        queue.submit([]);
+        queue.on_submitted_work_done(move || {
+            if let Ok(textures) = std::sync::Arc::try_unwrap(entry.textures) {
+                textures.mono.destroy();
+                if let Some(ct) = textures.color {
+                    ct.destroy();
+                }
+            }
+            drop(entry._process_permit);
+            drop(entry._color_process_permit);
+        });
+    }
+
+    fn sweep_dead(&mut self, queue: &wgpu::Queue) {
+        let dead: Vec<u64> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| {
+                e.life.strong_count() == 0 && std::sync::Arc::strong_count(&e.textures) == 1
+            })
+            .map(|(&id, _)| id)
+            .collect();
+        for id in dead {
+            if let Some(entry) = self.entries.remove(&id) {
+                Self::retire_entry(queue, entry);
+            }
+        }
+    }
+
+    fn evict_lru(&mut self, queue: &wgpu::Queue) -> bool {
+        let oldest = self
+            .entries
+            .iter()
+            .filter(|(_, e)| std::sync::Arc::strong_count(&e.textures) == 1)
+            .min_by_key(|(_, e)| e.touched)
+            .map(|(&id, _)| id);
+        if let Some(entry) = oldest.and_then(|id| self.entries.remove(&id)) {
+            Self::retire_entry(queue, entry);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn sync(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        atlas: &GlyphAtlas,
+    ) -> Option<(std::sync::Arc<SharedAtlasTextures>, AtlasStats)> {
+        let _ = device.poll(wgpu::PollType::Poll);
+        self.tick += 1;
+        self.sweep_dead(queue);
+        let id = atlas.identity();
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let mut delta = AtlasStats::default();
+
+        let mut old = self.entries.remove(&id);
+        let size = wgpu::Extent3d {
+            width: atlas.width(),
+            height: atlas.height(),
+            depth_or_array_layers: 1,
+        };
+        let same_size = old
+            .as_ref()
+            .is_some_and(|e| e.textures.mono.size() == size && e.generation == atlas.version());
+
+        let mut entry = if same_size {
+            old.take().expect("same size requires entry")
+        } else {
+            let bytes = atlas.texture().len();
+            let valid_size = atlas.width() <= max_dim && atlas.height() <= max_dim;
+            let mut permit = valid_size.then(|| self.budget.reserve(bytes)).flatten();
+            while permit.is_none() {
+                if !self.evict_lru(queue) {
+                    break;
+                }
+                permit = valid_size.then(|| self.budget.reserve(bytes)).flatten();
+            }
+            if permit.is_none() {
+                let _ = device.poll(wgpu::PollType::Poll);
+                permit = valid_size.then(|| self.budget.reserve(bytes)).flatten();
+            }
+            if permit.is_none()
+                && let Some(prev) = old.take()
+            {
+                Self::retire_entry(queue, prev);
+                let _ = device.poll(wgpu::PollType::Poll);
+                permit = valid_size.then(|| self.budget.reserve(bytes)).flatten();
+            }
+            let permit = permit?;
+            let mono = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shared glyph atlas (R8)"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::COPY_DST
+                    | wgpu::TextureUsages::COPY_SRC
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            delta.texture_creations += 1;
+            let mut revision = 0;
+            if let Some(prev) = old.as_ref().filter(|e| {
+                e.generation == atlas.version()
+                    && e.textures.mono.width() == atlas.width()
+                    && e.textures.mono.height() <= atlas.height()
+            }) {
+                let mut encoder =
+                    device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                encoder.copy_texture_to_texture(
+                    prev.textures.mono.as_image_copy(),
+                    mono.as_image_copy(),
+                    prev.textures.mono.size(),
+                );
+                queue.submit([encoder.finish()]);
+                revision = prev.revision;
+            }
+            if revision == 0 {
+                let uploaded = upload_plane_rect_raw(
+                    queue,
+                    &mut self.upload_scratch,
+                    &mono,
+                    atlas.texture(),
+                    atlas.width(),
+                    1,
+                    crate::font::atlas::Rect {
+                        u: 0,
+                        v: 0,
+                        w: atlas.width(),
+                        h: atlas.height(),
+                    },
+                );
+                if uploaded > 0 {
+                    delta.uploads += 1;
+                    delta.upload_bytes += uploaded;
+                }
+                revision = atlas.revision();
+            }
+            let (color, color_revision, color_pp) =
+                if let Some(prev) = old.as_mut().filter(|e| e.generation == atlas.version()) {
+                    (
+                        prev.textures.color.clone(),
+                        prev.color_revision,
+                        prev._color_process_permit.take(),
+                    )
+                } else {
+                    (None, 0, None)
+                };
+            let epoch = self.next_epoch;
+            self.next_epoch += 1;
+            SharedAtlasEntry {
+                textures: std::sync::Arc::new(SharedAtlasTextures { mono, color, epoch }),
+                revision,
+                color_revision,
+                generation: atlas.version(),
+                touched: self.tick,
+                life: atlas.lifetime(),
+                _process_permit: permit,
+                _color_process_permit: color_pp,
+            }
+        };
+        if let Some(prev) = old.take() {
+            Self::retire_entry(queue, prev);
+        }
+
+        let mut mono_hit = true;
+        if entry.revision != atlas.revision() {
+            mono_hit = false;
+            self.dirty_rects.clear();
+            atlas.dirty_rects_since(entry.revision, &mut self.dirty_rects);
+            for idx in 0..self.dirty_rects.len() {
+                let rect = self.dirty_rects[idx];
+                let uploaded = upload_plane_rect_raw(
+                    queue,
+                    &mut self.upload_scratch,
+                    &entry.textures.mono,
+                    atlas.texture(),
+                    atlas.width(),
+                    1,
+                    rect,
+                );
+                if uploaded > 0 {
+                    delta.uploads += 1;
+                    delta.upload_bytes += uploaded;
+                }
+            }
+            self.dirty_rects.clear();
+            entry.revision = atlas.revision();
+        }
+
+        let mut color_hit = true;
+        if atlas.color_height() > 0 {
+            let color_size = wgpu::Extent3d {
+                width: atlas.color_width(),
+                height: atlas.color_height(),
+                depth_or_array_layers: 1,
+            };
+            let color_same = entry
+                .textures
+                .color
+                .as_ref()
+                .is_some_and(|t| t.size() == color_size);
+            if !color_same {
+                color_hit = false;
+                let color_bytes = atlas.color_texture().len();
+                let valid = atlas.color_width() <= max_dim && atlas.color_height() <= max_dim;
+                if let Some(cp) = valid.then(|| self.budget.reserve(color_bytes)).flatten() {
+                    let new_ct = device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("shared color glyph atlas (RGBA8)"),
+                        size: color_size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: wgpu::TextureFormat::Rgba8Unorm,
+                        usage: wgpu::TextureUsages::COPY_DST
+                            | wgpu::TextureUsages::COPY_SRC
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    });
+                    delta.texture_creations += 1;
+                    let mut crev = 0;
+                    if let Some(prev_ct) = entry.textures.color.as_ref().filter(|t| {
+                        t.width() == atlas.color_width() && t.height() <= atlas.color_height()
+                    }) {
+                        let mut encoder = device
+                            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+                        encoder.copy_texture_to_texture(
+                            prev_ct.as_image_copy(),
+                            new_ct.as_image_copy(),
+                            prev_ct.size(),
+                        );
+                        queue.submit([encoder.finish()]);
+                        crev = entry.color_revision;
+                    }
+                    if crev == 0 {
+                        let uploaded = upload_plane_rect_raw(
+                            queue,
+                            &mut self.upload_scratch,
+                            &new_ct,
+                            atlas.color_texture(),
+                            atlas.color_width(),
+                            4,
+                            crate::font::atlas::Rect {
+                                u: 0,
+                                v: 0,
+                                w: atlas.color_width(),
+                                h: atlas.color_height(),
+                            },
+                        );
+                        if uploaded > 0 {
+                            delta.uploads += 1;
+                            delta.upload_bytes += uploaded;
+                        }
+                        crev = atlas.color_revision();
+                    }
+                    let mono = entry.textures.mono.clone();
+                    let next_epoch = self.next_epoch;
+                    self.next_epoch += 1;
+                    let old_textures = std::mem::replace(
+                        &mut entry.textures,
+                        std::sync::Arc::new(SharedAtlasTextures {
+                            mono,
+                            color: Some(new_ct),
+                            epoch: next_epoch,
+                        }),
+                    );
+                    let old_cp = entry._color_process_permit.replace(cp);
+                    queue.submit([]);
+                    queue.on_submitted_work_done(move || {
+                        if let Ok(t) = std::sync::Arc::try_unwrap(old_textures)
+                            && let Some(ct) = t.color
+                        {
+                            ct.destroy();
+                        }
+                        drop(old_cp);
+                    });
+                    entry.color_revision = crev;
+                }
+            }
+            if entry.color_revision != atlas.color_revision()
+                && let Some(ct) = entry.textures.color.clone()
+            {
+                color_hit = false;
+                self.dirty_rects.clear();
+                atlas.color_dirty_rects_since(entry.color_revision, &mut self.dirty_rects);
+                for idx in 0..self.dirty_rects.len() {
+                    let rect = self.dirty_rects[idx];
+                    let uploaded = upload_plane_rect_raw(
+                        queue,
+                        &mut self.upload_scratch,
+                        &ct,
+                        atlas.color_texture(),
+                        atlas.color_width(),
+                        4,
+                        rect,
+                    );
+                    if uploaded > 0 {
+                        delta.uploads += 1;
+                        delta.upload_bytes += uploaded;
+                    }
+                }
+                self.dirty_rects.clear();
+                entry.color_revision = atlas.color_revision();
+            }
+        }
+
+        if mono_hit && color_hit {
+            delta.cache_hits += usize::from(same_size);
+        }
+        entry.touched = self.tick;
+        let out = std::sync::Arc::clone(&entry.textures);
+        self.entries.insert(id, entry);
+
+        self.stats.uploads += delta.uploads;
+        self.stats.upload_bytes += delta.upload_bytes;
+        self.stats.texture_creations += delta.texture_creations;
+        self.stats.cache_hits += delta.cache_hits;
+        Some((out, delta))
+    }
+}
+
+/// Process-wide shared GPU backend (`wgpu::Instance`, `Adapter`, `Device`, `Queue`),
+/// cached per-format `RenderPipeline` / `BindGroupLayout` / samplers, and shared GPU
+/// glyph atlas texture pool across all windows and QuickTerminal (#187).
+pub struct SharedGpu {
+    instance: wgpu::Instance,
+    ctx: GpuContext,
+    pipelines: std::sync::Mutex<
+        std::collections::HashMap<wgpu::TextureFormat, std::sync::Arc<SharedPipeline>>,
+    >,
+    atlas_pool: std::sync::Arc<std::sync::Mutex<SharedAtlasPool>>,
+    atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
+    /// Coordinates multi-window `Queue` submissions (read lock, concurrent) with
+    /// `Surface::configure` (write lock, exclusive). `wgpu-core` requires the shared
+    /// device queue to drain to `QueueEmpty` during `Surface::configure`; without this
+    /// gate a sibling window submitting concurrently triggers `GpuWaitTimeout`.
+    queue_gate: std::sync::Arc<std::sync::RwLock<()>>,
+}
+
+impl SharedGpu {
+    pub fn new(instance: wgpu::Instance, ctx: GpuContext) -> Self {
+        Self::with_atlas_budget(instance, ctx, crate::font::atlas::gpu_atlas_budget())
+    }
+
+    pub fn with_atlas_budget(
+        instance: wgpu::Instance,
+        ctx: GpuContext,
+        atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
+    ) -> Self {
+        Self {
+            instance,
+            ctx,
+            pipelines: std::sync::Mutex::new(std::collections::HashMap::new()),
+            atlas_pool: std::sync::Arc::new(std::sync::Mutex::new(SharedAtlasPool::new(
+                atlas_budget.clone(),
+            ))),
+            atlas_budget,
+            queue_gate: std::sync::Arc::new(std::sync::RwLock::new(())),
+        }
+    }
+
+    /// Configure a window's swapchain surface exclusively against concurrent sibling-window
+    /// queue submissions so `wgpu-core`'s wait-for-idle never races into `GpuWaitTimeout`.
+    pub fn configure_surface(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+    ) {
+        let _exclusive = self.queue_gate.write().unwrap_or_else(|e| e.into_inner());
+        surface.configure(&self.ctx.device, config);
+    }
+
+    pub fn instance(&self) -> &wgpu::Instance {
+        &self.instance
+    }
+
+    pub fn context(&self) -> &GpuContext {
+        &self.ctx
+    }
+
+    /// Number of compiled per-format pipelines currently cached on this shared device.
+    pub fn pipeline_count(&self) -> usize {
+        self.pipelines
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len()
+    }
+
+    /// Number of resident GPU atlases currently held in the shared pool.
+    pub fn shared_atlas_count(&self) -> usize {
+        self.atlas_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    /// Cumulative statistics from the shared GPU atlas pool.
+    pub fn shared_pool_stats(&self) -> AtlasStats {
+        self.atlas_pool
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .stats
+    }
+
+    fn pipeline_for(&self, format: wgpu::TextureFormat) -> std::sync::Arc<SharedPipeline> {
+        let _shared_q = self.queue_gate.read().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(format)
+            .or_insert_with(|| {
+                std::sync::Arc::new(SharedPipeline::new(
+                    &self.ctx.device,
+                    &self.ctx.queue,
+                    format,
+                ))
+            })
+            .clone()
+    }
+}
+
+fn upload_plane_rect_raw(
+    queue: &wgpu::Queue,
+    scratch: &mut Vec<u8>,
+    texture: &wgpu::Texture,
+    src: &[u8],
+    atlas_w: u32,
+    bpp: u32,
+    rect: crate::font::atlas::Rect,
+) -> u64 {
+    if rect.w == 0 || rect.h == 0 {
+        return 0;
+    }
+    let bpp = bpp as usize;
+    let full_row = atlas_w as usize * bpp;
+    let tight_row = rect.w as usize * bpp;
+    let offset = (rect.v as usize * atlas_w as usize + rect.u as usize) * bpp;
+    let data: &[u8] = if tight_row == full_row {
+        &src[offset..]
+    } else {
+        scratch.clear();
+        scratch.reserve(tight_row * rect.h as usize);
+        for y in 0..rect.h as usize {
+            let row = offset + y * full_row;
+            scratch.extend_from_slice(&src[row..row + tight_row]);
+        }
+        scratch.as_slice()
+    };
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture,
+            mip_level: 0,
+            origin: wgpu::Origin3d {
+                x: rect.u,
+                y: rect.v,
+                z: 0,
+            },
+            aspect: wgpu::TextureAspect::All,
+        },
+        data,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(tight_row as u32),
+            rows_per_image: Some(rect.h),
+        },
+        wgpu::Extent3d {
+            width: rect.w,
+            height: rect.h,
+            depth_or_array_layers: 1,
+        },
+    );
+    u64::from(rect.w) * u64::from(rect.h) * bpp as u64
 }
 
 /// 清屏色 = 调色板背景:客户区非 8/16 整数倍时,右/下残余的
@@ -136,12 +874,20 @@ type BoundAtlasKey = (u64, u64, u64, u32, u32, u64, u32, u32);
 pub struct Renderer {
     device: wgpu::Device,
     queue: wgpu::Queue,
-    pipeline: wgpu::RenderPipeline,
-    bgl: wgpu::BindGroupLayout,
+    shared_pipeline: std::sync::Arc<SharedPipeline>,
+    /// Optional process-wide GPU atlas pool (`Some` for [`Renderer::new_shared`],
+    /// `None` for standalone [`Renderer::new`]).
+    shared_pool: Option<std::sync::Arc<std::sync::Mutex<SharedAtlasPool>>>,
+    /// Shared queue/configure coordinator (`Some` for [`Renderer::new_shared`]).
+    queue_gate: Option<std::sync::Arc<std::sync::RwLock<()>>>,
+    /// Per-window bind groups referencing textures owned by `shared_pool`,
+    /// keyed by `atlas.identity()` and validated against `SharedAtlasTextures::epoch`.
+    shared_bind_groups: std::collections::HashMap<u64, (u64, wgpu::BindGroup)>,
+    /// Keeps the currently bound shared textures pinned until the frame submits.
+    active_shared_textures: Option<std::sync::Arc<SharedAtlasTextures>>,
     /// `set_atlas` 首次调用前为 None;draw 遇到它视为接线错误
     bind_group: Option<wgpu::BindGroup>,
     globals_buf: wgpu::Buffer,
-    globals_stride: usize,
     instance_buf: wgpu::Buffer,
     instance_capacity: usize,
     /// 已绑定图集的快速短路键 `(id, ver, mono_rev, w, h, color_rev, cw, ch)`。
@@ -162,10 +908,7 @@ pub struct Renderer {
     dirty_rects: Vec<crate::font::atlas::Rect>,
     atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
     atlas_window_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
-    glyph_sampler: wgpu::Sampler,
     fallback_texture: wgpu::Texture,
-    _color_placeholder: wgpu::Texture,
-    color_placeholder_view: wgpu::TextureView,
     _fallback_permit: Option<crate::font::atlas::BytePermit>,
     _fallback_window_permit: Option<crate::font::atlas::BytePermit>,
     retirement_slot: Option<crate::font::atlas::BytePermit>,
@@ -175,9 +918,6 @@ pub struct Renderer {
     /// #77 背景图纹理(持有供 bind group;None = 无图)
     bg_texture: Option<wgpu::Texture>,
     bg_view: Option<wgpu::TextureView>,
-    _bg_placeholder: wgpu::Texture,
-    bg_placeholder_view: wgpu::TextureView,
-    bg_sampler: wgpu::Sampler,
     /// #77 当前背景参数(写 globals 的缓存)
     bg_param: [f32; 4],
     /// 帧目标(单 Pass 合批绘制):begin_frame 建立,draw_batch 记录到暂存缓冲,
@@ -295,6 +1035,24 @@ impl Renderer {
             crate::font::atlas::WINDOW_GPU_ATLAS_BYTES,
         )
     }
+
+    /// Create a window renderer backed by a process-wide [`SharedGpu`]: reuses the
+    /// shared `Device`, `Queue`, compiled `RenderPipeline`/`BindGroupLayout`/samplers,
+    /// and GPU glyph atlas texture pool while keeping per-window `globals_buf` and
+    /// `instance_buf` lock-free (#187).
+    pub fn new_shared(shared: &SharedGpu, format: wgpu::TextureFormat) -> anyhow::Result<Self> {
+        let shared_pipeline = shared.pipeline_for(format);
+        Self::from_parts(
+            shared.context(),
+            shared_pipeline,
+            Some(shared.atlas_pool.clone()),
+            Some(shared.queue_gate.clone()),
+            shared.atlas_budget.clone(),
+            crate::font::atlas::WINDOW_GPU_ATLAS_BYTES,
+            retirement_slots(),
+        )
+    }
+
     fn with_atlas_budgets(
         ctx: &GpuContext,
         format: wgpu::TextureFormat,
@@ -311,21 +1069,34 @@ impl Renderer {
         window_limit: usize,
         slots: std::sync::Arc<crate::font::atlas::ByteBudget>,
     ) -> anyhow::Result<Self> {
+        let shared_pipeline =
+            std::sync::Arc::new(SharedPipeline::new(&ctx.device, &ctx.queue, format));
+        Self::from_parts(
+            ctx,
+            shared_pipeline,
+            None,
+            None,
+            atlas_budget,
+            window_limit,
+            slots,
+        )
+    }
+
+    fn from_parts(
+        ctx: &GpuContext,
+        shared_pipeline: std::sync::Arc<SharedPipeline>,
+        shared_pool: Option<std::sync::Arc<std::sync::Mutex<SharedAtlasPool>>>,
+        queue_gate: Option<std::sync::Arc<std::sync::RwLock<()>>>,
+        atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
+        window_limit: usize,
+        slots: std::sync::Arc<crate::font::atlas::ByteBudget>,
+    ) -> anyhow::Result<Self> {
         retirement_sender()?;
         let retirement_slot = slots
             .reserve(1)
             .ok_or_else(|| anyhow::anyhow!("active/retiring GPU context limit reached"))?;
-        // shader 不做 gamma 转换:sRGB swapchain 会把颜色二次编码
-        // (深底洗浅、全色偏色)。宁可启动即失败,不可静默偏色。
-        assert!(
-            !is_srgb(format),
-            "surface 格式必须选非 sRGB 变体(见计划 Task 7 执行者必读)"
-        );
         let device = &ctx.device;
-
-        let globals_align = device.limits().min_uniform_buffer_offset_alignment.max(1) as usize;
-        let globals_size = std::mem::size_of::<Globals>();
-        let globals_stride = globals_size.div_ceil(globals_align) * globals_align;
+        let globals_stride = shared_pipeline.globals_stride;
         let globals_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("globals"),
             size: (globals_stride * GLOBALS_SLOTS) as u64,
@@ -337,121 +1108,6 @@ impl Renderer {
             label: Some("instances"),
             contents: &vec![0u8; instance_capacity * std::mem::size_of::<CellInstance>()],
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
-        });
-
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("cells bgl"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: true,
-                        min_binding_size: std::num::NonZeroU64::new(globals_size as u64),
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 4,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 5,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-            ],
-        });
-
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("cells pl"),
-            bind_group_layouts: &[Some(&bgl)],
-            immediate_size: 0,
-        });
-        let shader = device.create_shader_module(wgpu::include_wgsl!("cells.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("cells pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                compilation_options: Default::default(),
-                buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<CellInstance>() as u64,
-                    step_mode: wgpu::VertexStepMode::Instance,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Uint32x2,
-                            offset: 16,
-                            shader_location: 2,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Uint32x2,
-                            offset: 24,
-                            shader_location: 3,
-                        },
-                    ],
-                })],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: None,
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
         });
 
         let atlas_window_budget = crate::font::atlas::ByteBudget::new(window_limit);
@@ -475,86 +1131,35 @@ impl Renderer {
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        ctx.queue.write_texture(
-            fallback_texture.as_image_copy(),
-            &[255u8],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(1),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let color_placeholder = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("color glyph placeholder"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        ctx.queue.write_texture(
-            color_placeholder.as_image_copy(),
-            &[255, 255, 255, 255],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(4),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
-        let color_placeholder_view =
-            color_placeholder.create_view(&wgpu::TextureViewDescriptor::default());
-        let glyph_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("glyphs"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..wgpu::SamplerDescriptor::default()
-        });
-        let bg_placeholder = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("bg placeholder"),
-            size: wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        let bg_placeholder_view =
-            bg_placeholder.create_view(&wgpu::TextureViewDescriptor::default());
-        let bg_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
-            label: Some("bg image"),
-            mag_filter: wgpu::FilterMode::Linear,
-            min_filter: wgpu::FilterMode::Linear,
-            ..wgpu::SamplerDescriptor::default()
-        });
+        {
+            let _shared_q = queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+            ctx.queue.write_texture(
+                fallback_texture.as_image_copy(),
+                &[255u8],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         Ok(Self {
             device: ctx.device.clone(),
             queue: ctx.queue.clone(),
-            pipeline,
-            bgl,
+            shared_pipeline,
+            shared_pool,
+            queue_gate,
+            shared_bind_groups: std::collections::HashMap::new(),
+            active_shared_textures: None,
             bind_group: None,
             globals_buf,
-            globals_stride,
             instance_buf,
             instance_capacity,
             bound_atlas_key: None,
@@ -569,10 +1174,7 @@ impl Renderer {
             dirty_rects: Vec::with_capacity(8),
             atlas_budget,
             atlas_window_budget,
-            glyph_sampler,
             fallback_texture,
-            _color_placeholder: color_placeholder,
-            color_placeholder_view,
             _fallback_permit: Some(fallback_permit),
             _fallback_window_permit: Some(fallback_window_permit),
             retirement_slot: Some(retirement_slot),
@@ -581,9 +1183,6 @@ impl Renderer {
             clear_color: bg_clear_color(&Palette::DEFAULT),
             bg_texture: None,
             bg_view: None,
-            _bg_placeholder: bg_placeholder,
-            bg_placeholder_view,
-            bg_sampler,
             bg_param: [0.0, 1.0, 1.0, 0.0],
             frame: None,
             frame_extent: (0, 0),
@@ -605,14 +1204,29 @@ impl Renderer {
         self.flush_pending_draws();
         self.atlas_texture = None;
         self.atlas_color_texture = None;
+        self.active_shared_textures = None;
+        self.shared_bind_groups.clear();
         self.bind_group = None;
         self.bound_atlas_key = None;
+        if let Some(pool) = self.shared_pool.as_ref() {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+            pool.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sweep_dead(&self.queue);
+        }
         for (_, resource) in std::mem::take(&mut self.atlas_cache) {
             self.retire_atlas(resource);
         }
         if let Some(permit) = self._fallback_permit.take() {
             let window_permit = self._fallback_window_permit.take();
             let texture = self.fallback_texture.clone();
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             self.queue.submit([]);
             self.queue.on_submitted_work_done(move || {
                 texture.destroy();
@@ -700,13 +1314,18 @@ impl Renderer {
         if !self.atlas_degraded
             && self.bind_group.is_some()
             && self.bound_atlas_key == Some(key)
-            && self.atlas_cache.values().all(|r| r.life.strong_count() > 0)
+            && (self.shared_pool.is_some()
+                || self.atlas_cache.values().all(|r| r.life.strong_count() > 0))
         {
             self.atlas_tick += 1;
             if let Some(res) = self.atlas_cache.get_mut(&id) {
                 res.touched = self.atlas_tick;
             }
             self.atlas_stats.cache_hits += 1;
+            return;
+        }
+        if let Some(pool) = self.shared_pool.clone() {
+            self.set_atlas_shared(atlas, key, &pool);
             return;
         }
         let _ = self.device.poll(wgpu::PollType::Poll);
@@ -783,7 +1402,8 @@ impl Renderer {
                 let view = self
                     .fallback_texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
-                self.bind_group = Some(self.rebuild_bind_group(&view, None, &self.glyph_sampler));
+                self.bind_group =
+                    Some(self.rebuild_bind_group(&view, None, &self.shared_pipeline.glyph_sampler));
                 self.atlas_texture = Some(self.fallback_texture.clone());
                 self.atlas_color_texture = None;
                 return;
@@ -987,8 +1607,11 @@ impl Renderer {
                 .color_texture
                 .as_ref()
                 .map(|ct| ct.create_view(&wgpu::TextureViewDescriptor::default()));
-            resource.bind_group =
-                Some(self.rebuild_bind_group(&view, color_view.as_ref(), &self.glyph_sampler));
+            resource.bind_group = Some(self.rebuild_bind_group(
+                &view,
+                color_view.as_ref(),
+                &self.shared_pipeline.glyph_sampler,
+            ));
             self.atlas_stats.bind_group_creations += 1;
         }
         resource.touched = self.atlas_tick;
@@ -998,6 +1621,90 @@ impl Renderer {
         self.bound_atlas_key = Some(key);
         self.atlas_cache.insert(id, resource);
     }
+
+    fn set_atlas_shared(
+        &mut self,
+        atlas: &GlyphAtlas,
+        key: BoundAtlasKey,
+        pool: &std::sync::Arc<std::sync::Mutex<SharedAtlasPool>>,
+    ) {
+        let id = atlas.identity();
+        self.atlas_tick += 1;
+        self.atlas_revision = atlas.revision();
+        self.atlas_texture = None;
+        self.atlas_color_texture = None;
+        self.active_shared_textures = None;
+        self.bind_group = None;
+        self.bound_atlas_key = None;
+
+        let synced = {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+            pool.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .sync(&self.device, &self.queue, atlas)
+        };
+        let Some((textures, delta)) = synced else {
+            if !self.atlas_degraded
+                && self
+                    .last_limit_log
+                    .is_none_or(|last| last.elapsed() >= std::time::Duration::from_secs(5))
+            {
+                self.last_limit_log = Some(std::time::Instant::now());
+                eprintln!(
+                    "Mica: GPU atlas resource limit; visible foreground replacement blocks until quota is released"
+                );
+            }
+            self.atlas_degraded = true;
+            let view = self
+                .fallback_texture
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            self.bind_group =
+                Some(self.rebuild_bind_group(&view, None, &self.shared_pipeline.glyph_sampler));
+            self.atlas_texture = Some(self.fallback_texture.clone());
+            self.atlas_color_texture = None;
+            return;
+        };
+
+        self.atlas_degraded = false;
+        self.atlas_uploads += delta.uploads;
+        self.atlas_stats.uploads += delta.uploads;
+        self.atlas_stats.upload_bytes += delta.upload_bytes;
+        self.atlas_stats.texture_creations += delta.texture_creations;
+        self.atlas_stats.cache_hits += delta.cache_hits;
+
+        let bg = if let Some((epoch, cached)) = self.shared_bind_groups.get(&id)
+            && *epoch == textures.epoch
+        {
+            cached.clone()
+        } else {
+            let view = textures
+                .mono
+                .create_view(&wgpu::TextureViewDescriptor::default());
+            let color_view = textures
+                .color
+                .as_ref()
+                .map(|ct| ct.create_view(&wgpu::TextureViewDescriptor::default()));
+            let created = self.rebuild_bind_group(
+                &view,
+                color_view.as_ref(),
+                &self.shared_pipeline.glyph_sampler,
+            );
+            self.atlas_stats.bind_group_creations += 1;
+            self.shared_bind_groups
+                .insert(id, (textures.epoch, created.clone()));
+            created
+        };
+
+        self.atlas_texture = Some(textures.mono.clone());
+        self.atlas_color_texture = textures.color.clone();
+        self.active_shared_textures = Some(textures);
+        self.bind_group = Some(bg);
+        self.bound_atlas_key = Some(key);
+    }
+
     fn upload_plane_rect(
         &mut self,
         texture: &wgpu::Texture,
@@ -1006,54 +1713,20 @@ impl Renderer {
         bpp: u32,
         rect: crate::font::atlas::Rect,
     ) {
-        if rect.w == 0 || rect.h == 0 {
-            return;
-        }
-        let bpp = bpp as usize;
-        let full_row = atlas_w as usize * bpp;
-        let tight_row = rect.w as usize * bpp;
-        let offset = (rect.v as usize * atlas_w as usize + rect.u as usize) * bpp;
-        // Queue::write_texture permits an unaligned row stride (wgpu 30); unlike
-        // encoder buffer copies it does not require 256-byte row alignment.
-        // 窄脏矩形用紧步长(P2-3):整宽矩形保持零拷贝直传。
-        let data: &[u8] = if tight_row == full_row {
-            &src[offset..]
-        } else {
-            self.upload_scratch.clear();
-            self.upload_scratch.reserve(tight_row * rect.h as usize);
-            for y in 0..rect.h as usize {
-                let row = offset + y * full_row;
-                self.upload_scratch
-                    .extend_from_slice(&src[row..row + tight_row]);
-            }
-            &self.upload_scratch
-        };
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d {
-                    x: rect.u,
-                    y: rect.v,
-                    z: 0,
-                },
-                aspect: wgpu::TextureAspect::All,
-            },
-            data,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(tight_row as u32),
-                rows_per_image: Some(rect.h),
-            },
-            wgpu::Extent3d {
-                width: rect.w,
-                height: rect.h,
-                depth_or_array_layers: 1,
-            },
+        let uploaded = upload_plane_rect_raw(
+            &self.queue,
+            &mut self.upload_scratch,
+            texture,
+            src,
+            atlas_w,
+            bpp,
+            rect,
         );
-        self.atlas_uploads += 1;
-        self.atlas_stats.uploads += 1;
-        self.atlas_stats.upload_bytes += u64::from(rect.w) * u64::from(rect.h) * bpp as u64;
+        if uploaded > 0 {
+            self.atlas_uploads += 1;
+            self.atlas_stats.uploads += 1;
+            self.atlas_stats.upload_bytes += uploaded;
+        }
     }
 
     /// 用当前 globals 槽 + 给定的单色/彩色图集 view 重建 bind group。
@@ -1065,10 +1738,10 @@ impl Renderer {
         sampler: &wgpu::Sampler,
     ) -> wgpu::BindGroup {
         let (bg_view, bg_sampler) = self.bg_resources();
-        let color_view = color_view.unwrap_or(&self.color_placeholder_view);
+        let color_view = color_view.unwrap_or(&self.shared_pipeline.color_placeholder_view);
         self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("cells bg"),
-            layout: &self.bgl,
+            layout: &self.shared_pipeline.bgl,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
@@ -1105,8 +1778,10 @@ impl Renderer {
     /// #77 背景 (view, sampler) 句柄:有图取真源,无图复用预建 1x1 占位
     fn bg_resources(&self) -> (&wgpu::TextureView, &wgpu::Sampler) {
         (
-            self.bg_view.as_ref().unwrap_or(&self.bg_placeholder_view),
-            &self.bg_sampler,
+            self.bg_view
+                .as_ref()
+                .unwrap_or(&self.shared_pipeline.bg_placeholder_view),
+            &self.shared_pipeline.bg_sampler,
         )
     }
 
@@ -1142,16 +1817,22 @@ impl Renderer {
             view_formats: &[],
         });
         // wgpu::Queue::write_texture 接受紧凑行步长,无需额外复制补齐
-        self.queue.write_texture(
-            texture.as_image_copy(),
-            rgba.as_raw(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            size,
-        );
+        {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+            self.queue.write_texture(
+                texture.as_image_copy(),
+                rgba.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                size,
+            );
+        }
         self.bg_texture = Some(texture.clone());
         self.bg_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
         self.bg_param = [opacity.clamp(0.0, 1.0), w as f32, h as f32, 0.0];
@@ -1163,6 +1844,7 @@ impl Renderer {
     fn rebind_after_bg(&mut self) {
         self.flush_pending_draws();
         self.bound_atlas_key = None;
+        self.shared_bind_groups.clear();
         for resource in self.atlas_cache.values_mut() {
             resource.bind_group = None;
         }
@@ -1174,7 +1856,7 @@ impl Renderer {
             .atlas_color_texture
             .as_ref()
             .map(|ct| ct.create_view(&wgpu::TextureViewDescriptor::default()));
-        let sampler = self.glyph_sampler.clone();
+        let sampler = self.shared_pipeline.glyph_sampler.clone();
         self.bind_group = Some(self.rebuild_bind_group(&view, color_view.as_ref(), &sampler));
     }
 
@@ -1211,6 +1893,10 @@ impl Renderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             // 表面过期/丢失:重新 configure,下一帧恢复
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let _exclusive = self
+                    .queue_gate
+                    .as_ref()
+                    .map(|g| g.write().unwrap_or_else(|e| e.into_inner()));
                 surface.configure(&self.device, config);
                 return false;
             }
@@ -1319,15 +2005,17 @@ impl Renderer {
         let globals_offset = self.frame_globals.len() as u32;
         let g_bytes = cast_slice(std::slice::from_ref(&globals));
         self.frame_globals.extend_from_slice(g_bytes);
-        if self.globals_stride > g_bytes.len() {
+        let globals_stride = self.shared_pipeline.globals_stride;
+        if globals_stride > g_bytes.len() {
             self.frame_globals
-                .resize(globals_offset as usize + self.globals_stride, 0);
+                .resize(globals_offset as usize + globals_stride, 0);
         }
         let start = self.frame_instances.len() as u32;
         self.frame_instances.extend_from_slice(instances);
         let end = self.frame_instances.len() as u32;
         self.frame_draws.push(PendingDraw {
             bind_group,
+            _shared_textures: self.active_shared_textures.clone(),
             globals_offset,
             instances: start..end,
             scissor,
@@ -1340,6 +2028,10 @@ impl Renderer {
             return;
         }
         let (vp_w, vp_h) = self.frame_extent;
+        let _shared_q = self
+            .queue_gate
+            .as_ref()
+            .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
         self.queue
             .write_buffer(&self.globals_buf, 0, &self.frame_globals);
         if !self.frame_instances.is_empty() {
@@ -1385,7 +2077,7 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.pipeline);
+            pass.set_pipeline(&self.shared_pipeline.pipeline);
             pass.set_vertex_buffer(0, self.instance_buf.slice(..));
             for draw in &self.frame_draws {
                 pass.set_bind_group(0, &draw.bind_group, &[draw.globals_offset]);
@@ -1423,6 +2115,10 @@ impl Renderer {
             return;
         };
         if !target.cleared {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1450,6 +2146,10 @@ impl Renderer {
         }
         if let Some(frame) = target.present.take() {
             // wgpu 30:present 移到了 Queue 上
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             self.queue.present(frame);
         }
     }
@@ -2141,5 +2841,122 @@ mod tests {
         themed.apply_pair("background", "#abcdef").unwrap();
         renderer.set_clear_color(&themed);
         assert_eq!(renderer.clear_color, bg_clear_color(&themed));
+    }
+
+    /// #187 多窗口共享单 `wgpu::Instance` / `Device` / `RenderPipeline` 与 `SharedAtlasPool`:
+    /// 两个共享 Renderer 只编译一次管线;图集在 A 上传后,B 直接复用 GPU 纹理(零纹理创建、零上传);
+    /// 关闭 A 后 B 仍可正常渲染;彻底释放图集并关闭 B 后共享显存池精确归零。
+    #[test]
+    fn shared_gpu_reuses_device_pipeline_and_atlas_pool_across_renderers() {
+        use super::SharedGpu;
+        use crate::font::atlas::ByteBudget;
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: if cfg!(windows) {
+                wgpu::Backends::DX12
+            } else {
+                wgpu::Backends::all()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(ctx) = pollster::block_on(super::create_context(&instance, None)) else {
+            return;
+        };
+        let budget = ByteBudget::new(4 * 1024 * 1024);
+        let shared = SharedGpu::with_atlas_budget(instance, ctx.clone(), budget.clone());
+
+        let mut win_a = Renderer::new_shared(&shared, TextureFormat::Bgra8Unorm).unwrap();
+        let mut win_b = Renderer::new_shared(&shared, TextureFormat::Bgra8Unorm).unwrap();
+        assert_eq!(
+            shared.pipeline_count(),
+            1,
+            "two renderers with same format must share a single compiled RenderPipeline"
+        );
+
+        let mut atlas = GlyphAtlas::new(256, 256);
+        let rect = atlas.insert(&GlyphBitmap::from_coverage(8, 12, vec![255; 8 * 12]));
+
+        win_a.set_atlas(&atlas);
+        assert_eq!(shared.shared_atlas_count(), 1);
+        assert_eq!(win_a.atlas_stats().texture_creations, 1);
+        assert_eq!(win_a.atlas_stats().uploads, 1);
+
+        // Window B binds the exact same atlas: zero texture creations, zero uploads!
+        win_b.set_atlas(&atlas);
+        assert_eq!(
+            win_b.atlas_stats().texture_creations,
+            0,
+            "second window must reuse GPU texture from SharedAtlasPool"
+        );
+        assert_eq!(
+            win_b.atlas_stats().uploads,
+            0,
+            "second window must not re-upload already synced atlas"
+        );
+        assert_eq!(win_b.atlas_stats().cache_hits, 1);
+
+        // Render offscreen on both windows using the shared atlas and verify pixels.
+        let size = wgpu::Extent3d {
+            width: 256,
+            height: 64,
+            depth_or_array_layers: 1,
+        };
+        let mk_target = || {
+            ctx.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("shared-gpu-offscreen"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            })
+        };
+        let target_a = mk_target();
+        let target_b = mk_target();
+        let view_a = target_a.create_view(&wgpu::TextureViewDescriptor::default());
+        let view_b = target_b.create_view(&wgpu::TextureViewDescriptor::default());
+        let glyph = CellInstance::glyph(
+            12.0,
+            26.0,
+            8.0,
+            12.0,
+            [rect.u as f32, rect.v as f32, rect.w as f32, rect.h as f32],
+            CellInstance::pack_rgb([0, 255, 0]),
+            0,
+            false,
+        );
+
+        win_a.begin_frame_offscreen(&view_a, (256, 64));
+        win_a.draw_batch(&[glyph], None);
+        win_a.end_frame();
+
+        // Release window A while window B is still alive: shared atlas stays intact!
+        win_a.release_atlas_resources();
+        drop(win_a);
+        assert_eq!(
+            shared.shared_atlas_count(),
+            1,
+            "live atlas must remain resident after sibling window closes"
+        );
+
+        win_b.begin_frame_offscreen(&view_b, (256, 64));
+        win_b.draw_batch(&[glyph], None);
+        win_b.end_frame();
+
+        let px_b = read_pixels(&ctx.device, &ctx.queue, &target_b, size);
+        let center = (32 * 256 + 16) * 4;
+        assert_eq!(
+            &px_b[center..center + 3],
+            &[0, 255, 0],
+            "window B must render cleanly with shared atlas after window A closed"
+        );
+
+        // Drop the CPU atlas and release window B: shared pool sweeps to 0 bytes.
+        drop(atlas);
+        win_b.release_atlas_resources();
+        drop(win_b);
+        assert_eq!(shared.shared_atlas_count(), 0);
+        wait_quota(&ctx.device, &budget, 0);
     }
 }

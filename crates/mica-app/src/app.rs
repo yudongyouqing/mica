@@ -27,7 +27,7 @@ use mica_core::surface::{
 use mica_render::font::dwrite::DwriteRouter;
 use mica_render::font::metrics::FontMetrics;
 use mica_render::frame::{RowInst, build_rows, repack_into};
-use mica_render::pipeline::{Renderer, create_context};
+use mica_render::pipeline::{Renderer, SharedGpu, create_context};
 use windows::Win32::Foundation::{GetLastError, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute};
 use windows::Win32::Graphics::Gdi::HBRUSH;
@@ -283,9 +283,13 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// device lost 标志(M5b/T2):静态而非 TLS——wgpu 的 lost callback 可能
-/// 从内部线程触发,主线程在 draw_frame 入口轮询消费。
-static GPU_LOST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// device lost 纪元号(M5b/T2 + #187):静态而非 TLS——wgpu 的 lost callback 可能
+/// 从内部线程触发,且多窗口共享单 Device,递增纪元号让每个存活窗口都能独立检测到
+/// 设备丢失并重建各自的 Surface + Renderer(避免单 AtomicBool::swap 只唤醒第一个窗口)。
+static GPU_LOST_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 进程级共享 GPU 后端(#187):多窗口与 QuickTerminal 共享单一 `wgpu::Instance` /
+/// `Adapter` / `Device` / `Queue` / `RenderPipeline` 与 `SharedAtlasPool`。
+static SHARED_GPU: Mutex<Option<(u64, Arc<SharedGpu>)>> = Mutex::new(None);
 /// IPC 服务端消息队列(T06):**进程级**而非 TLS——窗口表会把
 /// WM_APP_IPC 投给任意存活窗口(主窗先关时副窗接管),任意窗口线程
 /// 都必须能排空;请求带单槽回复通道,处理完必须应答。
@@ -301,10 +305,11 @@ static CONFIG_WATCHER: Mutex<Option<ReloadHandle>> = Mutex::new(None);
 /// 主窗退出序后按此数等剩余窗口,归零才进程退出
 static WINDOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-/// 窗口级 GPU 资源(T7 标签架构):surface/renderer 全标签共享,
-/// 切标签只换绑"喂给渲染器的数据",不动 GPU。
+/// 窗口级 GPU 资源(T7 + #187):`shared` 为进程级共享 Device/Pipeline/图集池;
+/// 每窗仅持有轻量级 `wgpu_surface` + `config` + `renderer`(独立 globals/instance 缓冲)。
 struct WindowGpu {
-    ctx: mica_render::pipeline::GpuContext,
+    shared: Arc<SharedGpu>,
+    epoch: u64,
     renderer: Renderer,
     wgpu_surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -1586,7 +1591,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 {
                     gpu.config.width = width;
                     gpu.config.height = height;
-                    gpu.wgpu_surface.configure(&gpu.ctx.device, &gpu.config);
+                    gpu.shared.configure_surface(&gpu.wgpu_surface, &gpu.config);
                     resized = true;
                 }
             });
