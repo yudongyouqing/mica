@@ -214,7 +214,7 @@ flowchart LR
 | [`crates/mica-render`](crates/mica-render) | 纯逻辑排版与着色（`frame` / `color` / `strip_cache`）+ 字形图集预算管理 + DirectWrite + `wgpu` D3D12 管线 |
 | [`crates/mica-app`](crates/mica-app) | 最薄 Win32 壳：消息循环、DWM Mica、标签交互与跨窗迁移、Quick Terminal、IPC 服务与崩溃转储 |
 
-详细设计文档、决策记录与实施计划位于 [`docs/superpowers/`](docs/superpowers/)。
+架构预研与演进决策记录（ADR）位于 [`docs/superpowers/research/`](docs/superpowers/research/)。
 
 ---
 
