@@ -1612,4 +1612,107 @@ mod tests {
             "jump_prompt 必须精准落位 PROMPT_B"
         );
     }
+
+    /// #188 VT 引擎演进基线剖面(可复现 Release 基准):
+    /// 实测当前 `alacritty_terminal` + `SidecarParser` 在 5 类典型负载下的吞吐、
+    /// reflow 延迟与单元格内存占用,为 `alacritty_terminal` vs `libghostty-vt` vs
+    /// 自研 VT Grid 的 ADR 决策提供真实硬件数据。
+    /// 运行:`cargo test --release -p mica-core bench_vt_engine_profile -- --ignored --nocapture`
+    #[test]
+    #[ignore = "VT engine evolution profiling benchmark (#188)"]
+    fn bench_vt_engine_profile() {
+        use std::time::Instant;
+
+        let cell_bytes = std::mem::size_of::<Cell>();
+        let surface_bytes = std::mem::size_of::<Surface>();
+        let grid_10k_120_mib =
+            (SCROLLBACK_LIMIT as f64 * 120.0 * cell_bytes as f64) / (1024.0 * 1024.0);
+        println!(
+            "VT_MEM cell_bytes={cell_bytes} surface_stack_bytes={surface_bytes} scrollback_10k_x_120_mib={grid_10k_120_mib:.2} sessions_100_mib={:.1}",
+            grid_10k_120_mib * 100.0
+        );
+
+        let measure_mb_s = |name: &str, payload: &[u8]| {
+            let mut best = std::time::Duration::MAX;
+            for _ in 0..3 {
+                let mut s = Surface::new(ScreenSize::new(120, 40));
+                let t0 = Instant::now();
+                for chunk in payload.chunks(8192) {
+                    s.feed(chunk);
+                }
+                let _ = s.take_damage();
+                best = best.min(t0.elapsed());
+            }
+            let mb = payload.len() as f64 / (1024.0 * 1024.0);
+            let mb_s = mb / best.as_secs_f64();
+            println!(
+                "VT_BENCH workload={name} bytes={} elapsed_ms={:.2} throughput_mbs={mb_s:.1}",
+                payload.len(),
+                best.as_secs_f64() * 1000.0
+            );
+        };
+
+        // 1. Plain ASCII log stream (~16 MiB)
+        let ascii_line =
+            b"2026-12-06T04:15:00.123Z INFO worker=04 req_id=9f8a7b6c status=200 latency=1.2ms\r\n";
+        let ascii_payload: Vec<u8> = ascii_line
+            .iter()
+            .copied()
+            .cycle()
+            .take(16 * 1024 * 1024)
+            .collect();
+        measure_mb_s("plain_ascii", &ascii_payload);
+
+        // 2. TrueColor SGR-dense stream (~8 MiB)
+        let sgr_line = b"\x1b[38;2;152;195;121;1mINFO\x1b[0m \x1b[38;2;97;175;239msrc/main.rs:42\x1b[0m \x1b[38;2;229;192;123mfn\x1b[0m \x1b[38;2;224;108;117mrender_frame\x1b[0m(x: u32) -> Result<()>\r\n";
+        let sgr_payload: Vec<u8> = sgr_line
+            .iter()
+            .copied()
+            .cycle()
+            .take(8 * 1024 * 1024)
+            .collect();
+        measure_mb_s("sgr_dense", &sgr_payload);
+
+        // 3. DECSET-2026 synchronized TUI frames (1,000 frames)
+        let mut tui_frame = Vec::with_capacity(4096);
+        tui_frame.extend_from_slice(b"\x1b[?2026h\x1b[H");
+        for row in 1..=35 {
+            tui_frame.extend_from_slice(
+                format!("\x1b[{row};1H\x1b[38;2;180;190;254m[{row:02}]\x1b[0m Processing task batch #{row:04} [===================>     ] 78%\x1b[K").as_bytes()
+            );
+        }
+        tui_frame.extend_from_slice(b"\x1b[?2026l");
+        let mut tui_payload = Vec::with_capacity(tui_frame.len() * 1000);
+        for _ in 0..1000 {
+            tui_payload.extend_from_slice(&tui_frame);
+        }
+        measure_mb_s("decset2026_tui_1000f", &tui_payload);
+
+        // 4. CJK UTF-8 wide-char stream (~8 MiB)
+        let cjk_line = "2026-12-06 [构建日志] 正在编译核心渲染管线与终端状态机模块，当前进度 88.5%，耗时 124ms。\r\n".as_bytes();
+        let cjk_payload: Vec<u8> = cjk_line
+            .iter()
+            .copied()
+            .cycle()
+            .take(8 * 1024 * 1024)
+            .collect();
+        measure_mb_s("cjk_utf8", &cjk_payload);
+
+        // 5. Resize / Reflow latency on full 10,000-row scrollback history
+        let mut s = Surface::new(ScreenSize::new(120, 40));
+        let wrap_line = "abcdefghij".repeat(15) + "\r\n"; // 150 cols → wraps across 120-col screen
+        for _ in 0..6000 {
+            s.feed(wrap_line.as_bytes());
+        }
+        let history_before = s.grid().history_size();
+        let t0 = Instant::now();
+        s.resize(ScreenSize::new(80, 40));
+        let shrink_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let t1 = Instant::now();
+        s.resize(ScreenSize::new(120, 40));
+        let expand_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        println!(
+            "VT_REFLOW history_rows={history_before} shrink_120_to_80_ms={shrink_ms:.2} expand_80_to_120_ms={expand_ms:.2}"
+        );
+    }
 }

@@ -556,10 +556,16 @@ pub fn run() {
         }
     }
 
-    // ConPTY 宿主消毒(1.0.6):进程内剔除第三方 OpenConsole 目录,
-    // 见 pty.rs 的 sanitize_conpty_host_path 文档——必须在一切 spawn
-    // 之前(profile 扫描/QT/主窗 pty 全部受益)
-    mica_core::pty::sanitize_conpty_host_path();
+    // ConPTY 宿主消毒(1.0.6 + #189):剔除第三方 OpenConsole 目录,保留随包集成的
+    // conpty.dll + OpenConsole.exe 目录——必须在一切 spawn 之前执行。
+    match mica_core::pty::sanitize_conpty_host_path() {
+        mica_core::pty::ConptyHostMode::Bundled { dir } => {
+            eprintln!("[pty] ConPTY host: bundled ({})", dir.display());
+        }
+        mica_core::pty::ConptyHostMode::System => {
+            eprintln!("[pty] ConPTY host: system (kernel32.dll)");
+        }
+    }
     // A fresh child has its own profile cache. Resolve explicit WSL profiles
     // before creating a UI thread; cache-only lookup would race its discovery.
     let profile_error = INITIAL_REQUEST.with(|request| {

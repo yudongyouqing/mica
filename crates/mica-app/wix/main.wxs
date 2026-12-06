@@ -136,6 +136,27 @@
                                 Source='$(var.CargoTargetBinDir)\mica.exe'
                                 KeyPath='yes'/>
                         </Component>
+                        <!-- #189 随包集成新版 Microsoft ConPTY (conpty.dll + OpenConsole.exe):
+                             由 scripts/fetch-conpty.ps1 拉取并通过 MICA_CONPTY_DIR 注入;
+                             未设置环境变量时自动回退无随包模式,不影响本地离线 cargo wix。 -->
+                        <?ifdef env.MICA_CONPTY_DIR?>
+                        <Component Id='ConptyDll' Guid='*'>
+                            <File
+                                Id='conpty_dll'
+                                Name='conpty.dll'
+                                DiskId='1'
+                                Source='$(env.MICA_CONPTY_DIR)\conpty.dll'
+                                KeyPath='yes'/>
+                        </Component>
+                        <Component Id='OpenConsoleExe' Guid='*'>
+                            <File
+                                Id='openconsole_exe'
+                                Name='OpenConsole.exe'
+                                DiskId='1'
+                                Source='$(env.MICA_CONPTY_DIR)\OpenConsole.exe'
+                                KeyPath='yes'/>
+                        </Component>
+                        <?endif ?>
                         <!-- 快捷方式独立组件(1.0.2):perUser 安装下 File 不能
                              与 Shortcut 同组件(File KeyPath 触发 ICE 验证红,
                              light 退出码 204 CI 实证)——HKCU 注册表值作
@@ -177,6 +198,10 @@
             <!--<ComponentRef Id='License'/>-->
 
             <ComponentRef Id='binary0'/>
+            <?ifdef env.MICA_CONPTY_DIR?>
+            <ComponentRef Id='ConptyDll'/>
+            <ComponentRef Id='OpenConsoleExe'/>
+            <?endif ?>
             <ComponentRef Id='Shortcuts'/>
 
             <Feature

@@ -36,34 +36,75 @@ fn return_inst_buf(mut buf: Vec<mica_render::frame::CellInstance>) {
     });
 }
 
-/// 窗口级 GPU 一次建:TAB_SEED 供 NewTab 复用启动设置。
-pub(super) unsafe fn init_window_gpu(hwnd: HWND) -> anyhow::Result<WindowGpu> {
-    // wgpu 30:display handle 挂在 Instance 上,窗口路线用无显示构造
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    // SAFETY: hwnd 活到进程结束,长于 wgpu_surface
-    let wgpu_surface: wgpu::Surface<'static> = instance
+unsafe fn create_surface_for_hwnd(
+    instance: &wgpu::Instance,
+    hwnd: HWND,
+) -> anyhow::Result<wgpu::Surface<'static>> {
+    // SAFETY: hwnd 活到窗口退出序,长于 wgpu_surface
+    instance
         .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Windows(
                 raw_window_handle::WindowsDisplayHandle::new(),
             )),
             raw_window_handle: raw_window_handle::RawWindowHandle::Win32(
                 raw_window_handle::Win32WindowHandle::new(
-                    NonZeroIsize::new(hwnd.0 as isize).expect("hwnd is not null"),
+                    NonZeroIsize::new(hwnd.0 as isize)
+                        .ok_or_else(|| anyhow::anyhow!("hwnd is null"))?,
                 ),
             ),
         })
-        .expect("create wgpu surface from HWND");
+        .map_err(|e| anyhow::anyhow!("create wgpu surface from HWND: {e}"))
+}
 
+/// 获取或懒初始化进程级共享 `SharedGpu`(#187),并为指定 `hwnd` 创建独立 `Surface`。
+/// 首个窗口创建唯一 `Instance` / `Adapter` / `Device` / `Queue` 并挂载 device-lost 回调;
+/// 后续窗口与 QuickTerminal 直接复用该 `SharedGpu`,仅创建各自 swapchain Surface。
+pub(super) unsafe fn init_window_gpu(hwnd: HWND) -> anyhow::Result<WindowGpu> {
     let mut rect = RECT::default();
-    GetClientRect(hwnd, &mut rect).expect("GetClientRect");
+    GetClientRect(hwnd, &mut rect).map_err(|e| anyhow::anyhow!("GetClientRect failed: {e}"))?;
     let width = rect.right.max(1) as u32;
     let height = rect.bottom.max(1) as u32;
+    init_window_gpu_with_size(hwnd, width, height)
+}
 
-    let ctx = pollster::block_on(create_context(&instance, Some(&wgpu_surface)))
-        .expect("no usable GPU adapter (need DX12/WARP)");
+pub(super) unsafe fn init_window_gpu_with_size(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+) -> anyhow::Result<WindowGpu> {
+    let mut shared_guard = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_epoch = GPU_LOST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let (shared, wgpu_surface) = if let Some((epoch, existing)) = shared_guard.as_ref()
+        && *epoch == cur_epoch
+    {
+        let shared = Arc::clone(existing);
+        drop(shared_guard);
+        let surface = create_surface_for_hwnd(shared.instance(), hwnd)?;
+        (shared, surface)
+    } else {
+        // 首次启动或 device-lost 后由首个到达窗口重建进程级 SharedGpu
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = create_surface_for_hwnd(&instance, hwnd)?;
+        let ctx = pollster::block_on(create_context(&instance, Some(&surface)))?;
+        // device lost 回调(M5b/T2 + #187):无锁递增纪元号,不碰互斥量,避免回调线程死锁;
+        // 每个存活窗口在下次 draw_frame 时对比 epoch 独立重建各自 Surface + Renderer。
+        ctx.device.set_device_lost_callback(|reason, msg| {
+            GPU_LOST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("[gpu] device lost: {reason:?} {msg}");
+        });
+        let err_handler: std::sync::Arc<dyn wgpu::UncapturedErrorHandler> =
+            std::sync::Arc::new(|e: wgpu::Error| eprintln!("[wgpu] uncaptured error: {e}"));
+        ctx.device.on_uncaptured_error(err_handler);
+        let shared = Arc::new(SharedGpu::new(instance, ctx));
+        *shared_guard = Some((cur_epoch, Arc::clone(&shared)));
+        drop(shared_guard);
+        (shared, surface)
+    };
+
+    let ctx = shared.context().clone();
     let mut config = wgpu_surface
-        .get_default_config(&ctx.adapter, width, height)
-        .expect("surface unsupported by adapter");
+        .get_default_config(&ctx.adapter, width.max(1), height.max(1))
+        .ok_or_else(|| anyhow::anyhow!("surface unsupported by adapter"))?;
     if config.format.is_srgb() {
         let caps = wgpu_surface.get_capabilities(&ctx.adapter);
         config.format = caps
@@ -71,30 +112,21 @@ pub(super) unsafe fn init_window_gpu(hwnd: HWND) -> anyhow::Result<WindowGpu> {
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
-            .expect("no non-srgb surface format");
+            .ok_or_else(|| anyhow::anyhow!("no non-srgb surface format"))?;
     }
-    wgpu_surface.configure(&ctx.device, &config);
-    // device lost 双钩子(M5b/T2):丢失置静态标志(回调可能在 wgpu 内部
-    // 线程),draw_frame 入口重建;未捕获错误记档(验证层报错有日志可查)
-    ctx.device.set_device_lost_callback(|reason, msg| {
-        GPU_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
-        eprintln!("[gpu] device lost: {reason:?} {msg}");
-    });
-    let err_handler: std::sync::Arc<dyn wgpu::UncapturedErrorHandler> =
-        std::sync::Arc::new(|e: wgpu::Error| eprintln!("[wgpu] uncaptured error: {e}"));
-    ctx.device.on_uncaptured_error(err_handler);
-    let renderer = Renderer::new(&ctx, config.format)?;
+    shared.configure_surface(&wgpu_surface, &config);
+    let renderer = Renderer::new_shared(&shared, config.format)?;
     Ok(WindowGpu {
-        ctx,
+        shared,
+        epoch: cur_epoch,
         renderer,
         wgpu_surface,
         config,
     })
 }
 
-/// device lost 后整套重建 GPU 资源(M5b/T2)。旧 WindowGpu 先 drop(旧
-/// surface 归旧设备);新链按当前客户区尺寸重配。tab 侧不动——图集重传
-/// 由 renderer_atlas_revision 重置驱动(与热重载同机制)。
+/// device lost 后重建当前窗口的 GPU 渲染链(M5b/T2 + #187)。
+/// 首个检测到 epoch 变化的窗口重建共享 Device,其余窗口自动复用新共享 Device。
 fn rebuild_gpu_after_loss() {
     eprintln!("[gpu] device lost —— 重建渲染链");
     let Some(hwnd_raw) = SHARED_HWND.with(|s| s.borrow().clone()) else {
@@ -109,7 +141,6 @@ fn rebuild_gpu_after_loss() {
             Ok(gpu) => gpu,
             Err(error) => {
                 eprintln!("GPU atlas rebuild deferred: {error}");
-                GPU_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         };
@@ -192,9 +223,14 @@ pub(super) fn frame_sched(
 pub(super) fn draw_frame() {
     // 帧节拍锚点:合帧兜底与 PerfDebug 都以"上次绘帧"为基准
     LAST_FRAME.with(|f| f.set(Some(std::time::Instant::now())));
-    // device lost 重建(M5b/T2):下一帧发现丢失即整套重造(实例、适配
-    // 器、surface、renderer),全部 tab 图集修订重置强制重传 + force_full。
-    if GPU_LOST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    // device lost 重建(M5b/T2 + #187):对比共享纪元号,每个存活窗口独立发现并重建。
+    let cur_epoch = GPU_LOST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let needs_rebuild = GPU.with(|g| {
+        g.borrow()
+            .as_ref()
+            .is_some_and(|gpu| gpu.epoch != cur_epoch)
+    });
+    if needs_rebuild {
         rebuild_gpu_after_loss();
     }
     // 条高先取(动态:单标签隐藏第二行;取值含 TABS 借用,须在 guard 外)
@@ -414,19 +450,16 @@ pub(super) fn draw_frame() {
                 )
             {
                 let c = t.palette.colors[12];
-                let color = [
-                    c.r as f32 / 255.0,
-                    c.g as f32 / 255.0,
-                    c.b as f32 / 255.0,
-                    0.0,
-                ];
+                let color = mica_render::frame::CellInstance::pack_rgb([c.r, c.g, c.b]);
                 let h = hl.h.min(2.0);
-                insts.push(mica_render::frame::CellInstance {
-                    pos_uv: [hl.x - rect.x, hl.y - rect.y + hl.h - h, 0.0, 0.0],
-                    size_uv: [hl.w, h, 0.0, 0.0],
-                    fg: color,
-                    bg: color,
-                });
+                insts.push(mica_render::frame::CellInstance::solid(
+                    hl.x - rect.x,
+                    hl.y - rect.y + hl.h - h,
+                    hl.w,
+                    h,
+                    color,
+                    color,
+                ));
             }
             let (sx, sy, sw, sh_r) = pane_scissor(rect, (area_w, area_h), sh);
             pane_batches.push(PaneBatch {
@@ -497,45 +530,31 @@ pub(super) fn draw_frame() {
             return; // 惰性建失败:本帧放弃,下帧重试
         };
         let ui_m = strip_r.metrics();
-        let channel = |bg: u8, fg: u8| (f32::from(bg) * 0.86 + f32::from(fg) * 0.14) / 255.0;
+        let channel = |bg: u8, fg: u8| ((u16::from(bg) * 86 + u16::from(fg) * 14 + 50) / 100) as u8;
         let (bg, fg) = (t.palette.bg, t.palette.fg);
-        let line = [
+        let line = mica_render::frame::CellInstance::pack_rgb([
             channel(bg.r, fg.r),
             channel(bg.g, fg.g),
             channel(bg.b, fg.b),
-            0.0,
-        ];
+        ]);
         strip_buf.clear();
         strip_buf.extend(
             dividers
                 .into_iter()
-                .map(|r| mica_render::frame::CellInstance {
-                    pos_uv: [r.x, r.y, 0.0, 0.0],
-                    size_uv: [r.w, r.h, 0.0, 0.0],
-                    fg: line,
-                    bg: line,
-                }),
+                .map(|r| mica_render::frame::CellInstance::solid(r.x, r.y, r.w, r.h, line, line)),
         );
         if rects.len() > 1
             && let Some((_, rect)) = rects.iter().find(|(id, _)| *id == focused_pane_id)
         {
-            let ink = [
-                f32::from(fg.r) / 255.0,
-                f32::from(fg.g) / 255.0,
-                f32::from(fg.b) / 255.0,
-                0.0,
-            ];
-            strip_buf.push(mica_render::frame::CellInstance {
-                pos_uv: [rect.x, rect.y, 0.0, 0.0],
-                size_uv: [
-                    (2.0 * sm.k).min(rect.w),
-                    t.metrics.line_height.min(rect.h),
-                    0.0,
-                    0.0,
-                ],
-                fg: ink,
-                bg: ink,
-            });
+            let ink = mica_render::frame::CellInstance::pack_rgb([fg.r, fg.g, fg.b]);
+            strip_buf.push(mica_render::frame::CellInstance::solid(
+                rect.x,
+                rect.y,
+                (2.0 * sm.k).min(rect.w),
+                t.metrics.line_height.min(rect.h),
+                ink,
+                ink,
+            ));
         }
         let atlas_key = {
             let a = strip_r.atlas();
@@ -647,23 +666,10 @@ pub(super) fn draw_frame() {
                 t.palette.colors[3].g,
                 t.palette.colors[3].b,
             ];
-            let mk_quad =
-                |x: f32, y: f32, w: f32, h: f32, c: [u8; 3]| mica_render::frame::CellInstance {
-                    pos_uv: [x, y, 0.0, 0.0],
-                    size_uv: [w, h, 0.0, 0.0],
-                    fg: [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        0.0,
-                    ],
-                    bg: [
-                        c[0] as f32 / 255.0,
-                        c[1] as f32 / 255.0,
-                        c[2] as f32 / 255.0,
-                        0.0,
-                    ],
-                };
+            let mk_quad = |x: f32, y: f32, w: f32, h: f32, c: [u8; 3]| {
+                let p = mica_render::frame::CellInstance::pack_rgb(c);
+                mica_render::frame::CellInstance::solid(x, y, w, h, p, p)
+            };
             let pane_rect = rects
                 .iter()
                 .find(|(id, _)| *id == focused_pane_id)
@@ -700,13 +706,8 @@ pub(super) fn draw_frame() {
                         }
                     });
                     if let Some((hx, hy, hw, hh)) = cur_rect {
-                        let hl_cur = [
-                            yellow[0] as f32 / 255.0,
-                            yellow[1] as f32 / 255.0,
-                            yellow[2] as f32 / 255.0,
-                            0.0,
-                        ];
-                        let ink_dark = [0.05, 0.05, 0.05, 0.0];
+                        let hl_cur = mica_render::frame::CellInstance::pack_rgb(yellow);
+                        let ink_dark = mica_render::frame::CellInstance::pack_rgb([13, 13, 13]);
                         // RLE 背景兼容:不原地改写合并后的 row.bg,在 overlay 层画精准黄色底块
                         // 并重绘命中区间内的字形(黑墨黄底),仅扫描焦点 pane 的字形段。
                         search_overlay.push(mk_quad(hx, hy, hw, hh, yellow));
@@ -716,17 +717,22 @@ pub(super) fn draw_frame() {
                             let [ox, oy] = batch.offset;
                             for inst in &batch.insts[batch.glyph_start..] {
                                 let (ix, iy, iw, ih) = (
-                                    inst.pos_uv[0] + ox,
-                                    inst.pos_uv[1] + oy,
-                                    inst.size_uv[0],
-                                    inst.size_uv[1],
+                                    inst.pos[0] + ox,
+                                    inst.pos[1] + oy,
+                                    inst.size[0],
+                                    inst.size[1],
                                 );
                                 if ix < hx + hw && ix + iw > hx && iy < hy + hh && iy + ih > hy {
                                     let mut copy = *inst;
-                                    copy.pos_uv[0] = ix;
-                                    copy.pos_uv[1] = iy;
-                                    if copy.size_uv[2] > 0.0 {
-                                        copy.fg = ink_dark;
+                                    copy.pos[0] = ix;
+                                    copy.pos[1] = iy;
+                                    if copy.is_glyph() {
+                                        copy.fg = mica_render::frame::glyph_tint(
+                                            ink_dark,
+                                            (copy.flags()
+                                                & mica_render::frame::INST_FLAG_COLOR_GLYPH)
+                                                != 0,
+                                        );
                                         copy.bg = hl_cur;
                                         search_overlay.push(copy);
                                     } else if ih <= 3.0 {
@@ -788,30 +794,20 @@ pub(super) fn draw_frame() {
                             break;
                         }
                         if g.size_px[0] > 0.0 {
-                            search_overlay.push(mica_render::frame::CellInstance {
-                                pos_uv: [
-                                    tx + g.offset_px[0],
-                                    ty + g.offset_px[1],
-                                    g.uv[0],
-                                    g.uv[1],
-                                ],
-                                size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                                fg: mica_render::frame::glyph_tint(
-                                    [
-                                        t.palette.fg.r as f32 / 255.0,
-                                        t.palette.fg.g as f32 / 255.0,
-                                        t.palette.fg.b as f32 / 255.0,
-                                        0.0,
-                                    ],
-                                    g.color,
-                                ),
-                                bg: [
-                                    bar_bg[0] as f32 / 255.0,
-                                    bar_bg[1] as f32 / 255.0,
-                                    bar_bg[2] as f32 / 255.0,
-                                    0.0,
-                                ],
-                            });
+                            search_overlay.push(mica_render::frame::CellInstance::glyph(
+                                tx + g.offset_px[0],
+                                ty + g.offset_px[1],
+                                g.size_px[0],
+                                g.size_px[1],
+                                g.uv,
+                                mica_render::frame::CellInstance::pack_rgb([
+                                    t.palette.fg.r,
+                                    t.palette.fg.g,
+                                    t.palette.fg.b,
+                                ]),
+                                mica_render::frame::CellInstance::pack_rgb(bar_bg),
+                                g.color,
+                            ));
                         }
                         tx += g.size_px[0].max(t.metrics.cell_width);
                     }

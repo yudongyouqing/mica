@@ -806,13 +806,13 @@ impl DwriteRouter {
                 dst[3] = (a * 255.0).round() as u8;
             }
         }
-        let bmp = GlyphBitmap {
-            width: uw as u32,
-            height: uh as u32,
-            pixels,
-            format: GlyphFormat::ColorRgba,
+        let Some(rect) = self
+            .atlas
+            .borrow_mut()
+            .insert_color(uw as u32, uh as u32, &pixels)
+        else {
+            return Some(self.replacement());
         };
-        let rect = self.atlas.borrow_mut().insert(&bmp);
         Some(GlyphInfo {
             uv: [rect.u as f32, rect.v as f32, rect.w as f32, rect.h as f32],
             size_px: [uw as f32, uh as f32],
@@ -1301,9 +1301,9 @@ mod tests {
 
     #[test]
     fn shared_grid_strip_generation_clears_character_and_shaping_caches() {
-        let budget = super::super::atlas::ByteBudget::new(512 * 512 * 4);
+        let budget = super::super::atlas::ByteBudget::new(512 * 512);
         let atlas = std::rc::Rc::new(std::cell::RefCell::new(
-            super::GlyphAtlas::with_budget(512, 512, 512 * 512 * 4, budget).unwrap(),
+            super::GlyphAtlas::with_budget(512, 512, 512 * 512, budget).unwrap(),
         ));
         let mut grid =
             super::DwriteRouter::new_with_atlas(12.0, &["Consolas"], atlas.clone()).unwrap();

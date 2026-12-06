@@ -138,7 +138,7 @@ fn main() -> anyhow::Result<()> {
             },
         );
         for quad in &mut row {
-            quad.pos_uv[1] += index as f32 * if comparison { 80.0 } else { 150.0 };
+            quad.pos[1] += index as f32 * if comparison { 80.0 } else { 150.0 };
         }
         quads.extend(row);
     }

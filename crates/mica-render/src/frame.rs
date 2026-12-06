@@ -41,24 +41,209 @@ pub fn resource_fingerprint(surface: &Surface, shared_ui: &impl std::hash::Hash)
     hash.finish()
 }
 
-/// One drawable quad. `pos_uv = [x_px, y_px, u, v]` (u/v are atlas pixel coordinates),
-/// `size_uv = [w_px, h_px, uw, uvh]` (screen pixels + atlas pixel extent).
-/// 背景 quad 与空白格均用 `blank` 形态:uv 尺寸 0,shader 墨恒 0。
-/// For non-glyph quads, negative bg.w opts into wallpaper sampling.
+/// 32-byte compact drawable quad (`pos: f32x2`, `size: f32x2`, `uv: u32x2`, `color: u32x2`).
+/// - For glyphs (`uv_size != 0`): `uv_origin`/`uv_size` pack 1/4-texel Q14.2 coordinates (`u, v, uw, uvh`).
+/// - For rounded solids (`uv_size == 0` & `INST_FLAG_ROUNDED`): `uv_origin` packs 1/16-px Q12.4 `(r_top, r_bot)`.
+/// - `fg` packs `[fg_r, fg_g, fg_b, flags]`, `bg` packs `[bg_r, bg_g, bg_b, 0]`.
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CellInstance {
-    pub pos_uv: [f32; 4],
-    pub size_uv: [f32; 4],
-    pub fg: [f32; 4],
-    pub bg: [f32; 4],
+    pub pos: [f32; 2],
+    pub size: [f32; 2],
+    pub uv_origin: u32,
+    pub uv_size: u32,
+    pub fg: u32,
+    pub bg: u32,
 }
 
-pub(crate) const BACKGROUND_IMAGE_FILL: f32 = -1.0;
+pub const INST_FLAG_BG_IMAGE: u8 = 1 << 0;
+pub const INST_FLAG_COLOR_GLYPH: u8 = 1 << 1;
+pub const INST_FLAG_ROUNDED: u8 = 1 << 2;
+pub const INST_FLAG_HARD_ROUNDED: u8 = 1 << 3;
+
+impl CellInstance {
+    #[inline]
+    pub const fn pack_rgba(r: u8, g: u8, b: u8, a: u8) -> u32 {
+        (r as u32) | ((g as u32) << 8) | ((b as u32) << 16) | ((a as u32) << 24)
+    }
+
+    #[inline]
+    pub const fn pack_rgb(rgb: [u8; 3]) -> u32 {
+        Self::pack_rgba(rgb[0], rgb[1], rgb[2], 0)
+    }
+
+    #[inline]
+    pub const fn pack_rgb_flags(rgb: [u8; 3], flags: u8) -> u32 {
+        Self::pack_rgba(rgb[0], rgb[1], rgb[2], flags)
+    }
+
+    #[inline]
+    pub fn pack_uv(a: f32, b: f32) -> u32 {
+        let lo = (a * 4.0).round().clamp(0.0, 65535.0) as u16;
+        let hi = (b * 4.0).round().clamp(0.0, 65535.0) as u16;
+        u32::from(lo) | (u32::from(hi) << 16)
+    }
+
+    #[inline]
+    pub fn pack_radii(r_top: f32, r_bot: f32) -> u32 {
+        let lo = (r_top * 16.0).round().clamp(0.0, 65535.0) as u16;
+        let hi = (r_bot * 16.0).round().clamp(0.0, 65535.0) as u16;
+        u32::from(lo) | (u32::from(hi) << 16)
+    }
+
+    #[inline]
+    pub const fn solid(x: f32, y: f32, w: f32, h: f32, fg: u32, bg: u32) -> Self {
+        Self {
+            pos: [x, y],
+            size: [w, h],
+            uv_origin: 0,
+            uv_size: 0,
+            fg,
+            bg,
+        }
+    }
+
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub fn glyph(
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        fg: u32,
+        bg: u32,
+        color: bool,
+    ) -> Self {
+        let fg = if color {
+            Self::pack_rgba(255, 255, 255, INST_FLAG_COLOR_GLYPH)
+        } else {
+            fg & 0x00FF_FFFF
+        };
+        Self {
+            pos: [x, y],
+            size: [w, h],
+            uv_origin: Self::pack_uv(uv[0], uv[1]),
+            uv_size: Self::pack_uv(uv[2], uv[3]),
+            fg,
+            bg: bg & 0x00FF_FFFF,
+        }
+    }
+
+    #[inline]
+    pub const fn is_glyph(&self) -> bool {
+        self.uv_size != 0
+    }
+
+    #[inline]
+    pub const fn flags(&self) -> u8 {
+        (self.fg >> 24) as u8
+    }
+
+    #[inline]
+    pub const fn is_rounded(&self) -> bool {
+        (self.flags() & INST_FLAG_ROUNDED) != 0
+    }
+
+    #[inline]
+    pub const fn fg_rgb(&self) -> [u8; 3] {
+        [self.fg as u8, (self.fg >> 8) as u8, (self.fg >> 16) as u8]
+    }
+
+    #[inline]
+    pub const fn bg_rgb(&self) -> [u8; 3] {
+        [self.bg as u8, (self.bg >> 8) as u8, (self.bg >> 16) as u8]
+    }
+
+    #[inline]
+    pub fn uv_x(&self) -> f32 {
+        f32::from(self.uv_origin as u16) * 0.25
+    }
+
+    #[inline]
+    pub fn uv_w(&self) -> f32 {
+        f32::from(self.uv_size as u16) * 0.25
+    }
+
+    #[inline]
+    pub fn uv_h(&self) -> f32 {
+        f32::from((self.uv_size >> 16) as u16) * 0.25
+    }
+
+    #[inline]
+    pub fn radius_top(&self) -> f32 {
+        if self.is_rounded() {
+            f32::from(self.uv_origin as u16) * 0.0625
+        } else {
+            0.0
+        }
+    }
+
+    #[inline]
+    pub fn radius_bot(&self) -> f32 {
+        if self.is_rounded() {
+            f32::from((self.uv_origin >> 16) as u16) * 0.0625
+        } else {
+            0.0
+        }
+    }
+
+    /// Clip horizontally to `[min_x, max_x]`, updating glyph UV proportionally.
+    #[inline]
+    pub fn clip_x(&mut self, min_x: f32, max_x: f32) {
+        let x = self.pos[0];
+        let width = self.size[0];
+        let left = x.max(min_x);
+        let end = (x + width).min(max_x);
+        if end <= left || width <= 0.0 {
+            self.size = [0.0, 0.0];
+            self.uv_size = 0;
+            return;
+        }
+        if self.is_glyph() {
+            let u0 = self.uv_x();
+            let v0 = f32::from((self.uv_origin >> 16) as u16) * 0.25;
+            let uw = self.uv_w();
+            let vh = self.uv_h();
+            let new_u0 = u0 + (left - x) / width * uw;
+            let new_uw = (end - left) / width * uw;
+            self.uv_origin = Self::pack_uv(new_u0, v0);
+            self.uv_size = Self::pack_uv(new_uw, vh);
+        }
+        self.pos[0] = left;
+        self.size[0] = end - left;
+    }
+
+    /// Clip bottom edge to `max_y`, updating glyph UV height proportionally.
+    #[inline]
+    pub fn clip_y_max(&mut self, max_y: f32) {
+        let y = self.pos[1];
+        let h = self.size[1];
+        if y >= max_y || h <= 0.0 {
+            self.size = [0.0, 0.0];
+            self.uv_size = 0;
+            return;
+        }
+        let end = (y + h).min(max_y);
+        if end < y + h {
+            if self.is_glyph() {
+                let uw = self.uv_w();
+                let vh = self.uv_h();
+                self.uv_size = Self::pack_uv(uw, (end - y) / h * vh);
+            }
+            self.size[1] = end - y;
+        }
+    }
+}
 
 /// Preserve original colors and native blending for a colored atlas entry.
-pub fn glyph_tint(fg: [f32; 4], colored: bool) -> [f32; 4] {
-    if colored { [1.0, 1.0, 1.0, -1.0] } else { fg }
+#[inline]
+pub const fn glyph_tint(fg: u32, colored: bool) -> u32 {
+    if colored {
+        CellInstance::pack_rgba(255, 255, 255, INST_FLAG_COLOR_GLYPH)
+    } else {
+        fg & 0x00FF_FFFF
+    }
 }
 
 /// #90 最小对比度强制:对比低于 min 时把 fg 推向白或黑(朝更远的极端
@@ -94,33 +279,15 @@ pub fn enforce_contrast(fg: [u8; 3], bg: [u8; 3], min: f32) -> [u8; 3] {
     out
 }
 
-/// 预计算 `0..=255 → f32 / 255.0` 查表,消除每格 6 次浮点除法。
-const U8_NORM: [f32; 256] = {
-    let mut t = [0.0; 256];
-    let mut i = 0usize;
-    while i < 256 {
-        t[i] = i as f32 / 255.0;
-        i += 1;
-    }
-    t
-};
-
-/// `[u8;3]` 终端色 → shader 的 `[f32;4]`(沿用 M0 的 u8/255 换算,alpha 恒 0)。
+/// `[u8; 3]` 终端色 → 紧凑打包 RGBA8 `u32` (flags = 0)。
 #[inline]
-fn to_color(rgb: [u8; 3]) -> [f32; 4] {
-    [
-        U8_NORM[rgb[0] as usize],
-        U8_NORM[rgb[1] as usize],
-        U8_NORM[rgb[2] as usize],
-        0.0,
-    ]
+const fn to_color(rgb: [u8; 3]) -> u32 {
+    CellInstance::pack_rgb(rgb)
 }
 
 /// 圆角 blank quad(2026-10 UI 对标):blend:None 下没有 alpha 混合,圆角
 /// 抗锯齿的唯一途径是 per-fragment 把**已知底衬色**与面色按 SDF 覆盖率
-/// premix(见 cells.wgsl 的 rounded_coverage)。槽位语义仅对无字形 quad
-/// 合法:fg.rgb=底衬色、bg.w=上圆角半径、fg.w=下圆角半径(px,0=方角);
-/// 字形 quad 的 fg 是墨色,不得走圆角路径。
+/// premix(见 cells.wgsl 的 rounded_coverage)。
 fn rounded(
     x: f32,
     y: f32,
@@ -130,18 +297,13 @@ fn rounded(
     under: [u8; 3],
     radii: (f32, f32), // (上, 下)
 ) -> CellInstance {
-    let c = |rgb: [u8; 3]| {
-        [
-            rgb[0] as f32 / 255.0,
-            rgb[1] as f32 / 255.0,
-            rgb[2] as f32 / 255.0,
-        ]
-    };
     CellInstance {
-        pos_uv: [x, y, 0.0, 0.0],
-        size_uv: [w, h, 0.0, 0.0],
-        fg: [c(under)[0], c(under)[1], c(under)[2], radii.1],
-        bg: [c(face)[0], c(face)[1], c(face)[2], radii.0],
+        pos: [x, y],
+        size: [w, h],
+        uv_origin: CellInstance::pack_radii(radii.0, radii.1),
+        uv_size: 0,
+        fg: CellInstance::pack_rgb_flags(under, INST_FLAG_ROUNDED),
+        bg: CellInstance::pack_rgb(face),
     }
 }
 
@@ -825,12 +987,14 @@ pub fn strip_quads_into(
     let strip_w = caption_x
         .map(|cx| (cx + 3.0 * sm.caption_w).max(0.0))
         .unwrap_or(total_w);
-    out.push(CellInstance {
-        pos_uv: [0.0, 0.0, 0.0, 0.0],
-        size_uv: [strip_w, eff_h, 0.0, 0.0],
-        fg: bg_of(bar),
-        bg: bg_of(bar),
-    });
+    out.push(CellInstance::solid(
+        0.0,
+        0.0,
+        strip_w,
+        eff_h,
+        bg_of(bar),
+        bg_of(bar),
+    ));
 
     // ---- 第一行:窗口标题(caption 左界内,超宽省略号)
     let mut title_y = (sm.title_h - metrics.line_height).max(0.0) / 2.0;
@@ -938,32 +1102,30 @@ pub fn strip_quads_into(
     let title_ink = mix(ink2, white, 0.3 * focus);
     for (g, advance) in routed.iter().take(n_take) {
         if g.size_px[0] > 0.0 {
-            out.push(CellInstance {
-                pos_uv: [
-                    tx + g.offset_px[0],
-                    title_y + g.offset_px[1],
-                    g.uv[0],
-                    g.uv[1],
-                ],
-                size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                fg: glyph_tint(bg_of(title_ink), g.color),
-                bg: bg_of(title_face),
-            });
+            out.push(CellInstance::glyph(
+                tx + g.offset_px[0],
+                title_y + g.offset_px[1],
+                g.size_px[0],
+                g.size_px[1],
+                g.uv,
+                bg_of(title_ink),
+                bg_of(title_face),
+                g.color,
+            ));
         }
         tx += advance;
     }
     if with_ell && ell.size_px[0] > 0.0 {
-        out.push(CellInstance {
-            pos_uv: [
-                tx + ell.offset_px[0],
-                title_y + ell.offset_px[1],
-                ell.uv[0],
-                ell.uv[1],
-            ],
-            size_uv: [ell.size_px[0], ell.size_px[1], ell.uv[2], ell.uv[3]],
-            fg: glyph_tint(bg_of(title_ink), ell.color),
-            bg: bg_of(title_face),
-        });
+        out.push(CellInstance::glyph(
+            tx + ell.offset_px[0],
+            title_y + ell.offset_px[1],
+            ell.size_px[0],
+            ell.size_px[1],
+            ell.uv,
+            bg_of(title_ink),
+            bg_of(title_face),
+            ell.color,
+        ));
     }
 
     // ---- caption 三键(第一行右端;hit-test 同几何在 NCHITTEST):
@@ -994,12 +1156,14 @@ pub fn strip_quads_into(
                 (false, _) => (bar, ink2),
             };
             if hovered {
-                out.push(CellInstance {
-                    pos_uv: [bx, 0.0, 0.0, 0.0],
-                    size_uv: [sm.caption_w, sm.title_h, 0.0, 0.0],
-                    fg: bg_of(face),
-                    bg: bg_of(face),
-                });
+                out.push(CellInstance::solid(
+                    bx,
+                    0.0,
+                    sm.caption_w,
+                    sm.title_h,
+                    bg_of(face),
+                    bg_of(face),
+                ));
             }
             let g = router.route(*glyph, GlyphStyle::PLAIN);
             if g.size_px[0] > 0.0 {
@@ -1139,12 +1303,14 @@ pub fn strip_quads_into(
                 let width = (x0 + w).min(right) - left;
                 if width > 0.0 {
                     let color = bg_of(color);
-                    out.push(CellInstance {
-                        pos_uv: [left, tab_y + 2.0 * k, 0.0, 0.0],
-                        size_uv: [width, 2.0, 0.0, 0.0],
-                        fg: color,
-                        bg: color,
-                    });
+                    out.push(CellInstance::solid(
+                        left,
+                        tab_y + 2.0 * k,
+                        width,
+                        2.0,
+                        color,
+                        color,
+                    ));
                 }
             }
             let close_x = x0;
@@ -1273,19 +1439,7 @@ pub fn strip_quads_into(
             // Clip every tab to the same visible domain used by hit testing.
             // Texture coordinates track geometry clipping so glyphs stay sharp.
             for quad in &mut out[tab_start..] {
-                let x = quad.pos_uv[0];
-                let width = quad.size_uv[0];
-                let left = x.max(tabs_x0(sm));
-                let end = (x + width).min(right);
-                if end <= left || width <= 0.0 {
-                    quad.size_uv = [0.0; 4];
-                    continue;
-                }
-                let uv_width = quad.size_uv[2];
-                quad.pos_uv[2] += (left - x) / width * uv_width;
-                quad.size_uv[2] = (end - left) / width * uv_width;
-                quad.pos_uv[0] = left;
-                quad.size_uv[0] = end - left;
+                quad.clip_x(tabs_x0(sm), right);
             }
         }
         // New-tab icon and hover face are independent of the full-width hit target.
@@ -1327,26 +1481,27 @@ pub fn strip_quads_into(
                 ('\u{E76B}', 2.0 * k, hover.arrow_l),
                 ('\u{E76C}', right - sm.arrow_w, hover.arrow_r),
             ] {
-                out.push(CellInstance {
-                    pos_uv: [ax, tab_y, 0.0, 0.0],
-                    size_uv: [sm.arrow_w, tab_d, 0.0, 0.0],
-                    fg: bg_of(bar),
-                    bg: bg_of(bar),
-                });
+                out.push(CellInstance::solid(
+                    ax,
+                    tab_y,
+                    sm.arrow_w,
+                    tab_d,
+                    bg_of(bar),
+                    bg_of(bar),
+                ));
                 let g = router.route(glyph, GlyphStyle::PLAIN);
                 if g.size_px[0] > 0.0 {
                     let ink = if hov { white } else { ink2 };
-                    out.push(CellInstance {
-                        pos_uv: [
-                            ax + (sm.arrow_w - g.size_px[0]) / 2.0,
-                            tab_y + (tab_d - g.size_px[1]) / 2.0,
-                            g.uv[0],
-                            g.uv[1],
-                        ],
-                        size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                        fg: glyph_tint(bg_of(ink), g.color),
-                        bg: bg_of(bar),
-                    });
+                    out.push(CellInstance::glyph(
+                        ax + (sm.arrow_w - g.size_px[0]) / 2.0,
+                        tab_y + (tab_d - g.size_px[1]) / 2.0,
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv,
+                        bg_of(ink),
+                        bg_of(bar),
+                        g.color,
+                    ));
                 }
             }
         }
@@ -1355,12 +1510,7 @@ pub fn strip_quads_into(
             let x = (tabs_x0(sm) + slot.min(n) as f32 * span - shift)
                 .clamp(0.0, (right - width).max(0.0));
             let ink = bg_of(white);
-            out.push(CellInstance {
-                pos_uv: [x, tab_y, 0.0, 0.0],
-                size_uv: [width, tab_d, 0.0, 0.0],
-                fg: ink,
-                bg: ink,
-            });
+            out.push(CellInstance::solid(x, tab_y, width, tab_d, ink, ink));
         }
         // pane 退出态(M5b/T3):第二行右端、"+" 左邻(标签标题截断吃不到);
         // 0 绿/非 0 红,文本止于状态点左
@@ -1378,17 +1528,16 @@ pub fn strip_quads_into(
                 if g.size_px[0] <= 0.0 {
                     continue;
                 }
-                out.push(CellInstance {
-                    pos_uv: [
-                        start + ci as f32 * cw + g.offset_px[0],
-                        text_y + g.offset_px[1],
-                        g.uv[0],
-                        g.uv[1],
-                    ],
-                    size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                    fg: glyph_tint(bg_of([slot.r, slot.g, slot.b]), g.color),
-                    bg: bg_of(bar),
-                });
+                out.push(CellInstance::glyph(
+                    start + ci as f32 * cw + g.offset_px[0],
+                    text_y + g.offset_px[1],
+                    g.size_px[0],
+                    g.size_px[1],
+                    g.uv,
+                    bg_of([slot.r, slot.g, slot.b]),
+                    bg_of(bar),
+                    g.color,
+                ));
             }
         }
         // D37 exit 状态点:第二行右端、"+" 左邻(固定锚),真圆(半径 = 半宽)
@@ -1414,41 +1563,30 @@ pub fn strip_quads_into(
         // 1→2 展开或 2→1 收起期间垂直裁切第二行图元至 eff_h,避免覆盖下方滑动中的终端。
         if eff_h < sm.h {
             for quad in &mut out[row2_start..] {
-                let y = quad.pos_uv[1];
-                let h = quad.size_uv[1];
-                if y >= eff_h || h <= 0.0 {
-                    quad.size_uv = [0.0; 4];
-                    continue;
-                }
-                let end = (y + h).min(eff_h);
-                if end < y + h {
-                    let uv_h = quad.size_uv[3];
-                    quad.size_uv[3] = (end - y) / h * uv_h;
-                    quad.size_uv[1] = end - y;
-                }
+                quad.clip_y_max(eff_h);
             }
         }
     }
     // Glyph images were rasterized at an integer baseline. Snap UI bitmap
     // placement in physical pixels without rounding the proportional pen.
     for quad in out.iter_mut() {
-        if quad.size_uv[2] > 0.0 {
-            quad.pos_uv[0] = quad.pos_uv[0].round();
-            quad.pos_uv[1] = quad.pos_uv[1].round();
+        if quad.is_glyph() {
+            quad.pos[0] = quad.pos[0].round();
+            quad.pos[1] = quad.pos[1].round();
         }
     }
 }
 
 /// 圆角硬边 quad(悬浮层用):底衬是任意终端内容、不可预知,premix AA
-/// 无从谈起——blend:None 下正解是圆角外硬 discard(fg.w<0 哨兵,
-/// cells.wgsl 判定)。小半径硬边肉眼可接受。
+/// 无从谈起——blend:None 下正解是圆角外硬 discard(HARD_ROUNDED 标志位)。
 fn rounded_hard(x: f32, y: f32, w: f32, h: f32, face: [u8; 3], r: f32) -> CellInstance {
-    let c = |v: u8| v as f32 / 255.0;
     CellInstance {
-        pos_uv: [x, y, 0.0, 0.0],
-        size_uv: [w, h, 0.0, 0.0],
-        fg: [c(face[0]), c(face[1]), c(face[2]), -1.0],
-        bg: [c(face[0]), c(face[1]), c(face[2]), r],
+        pos: [x, y],
+        size: [w, h],
+        uv_origin: CellInstance::pack_radii(r, r),
+        uv_size: 0,
+        fg: CellInstance::pack_rgb_flags(face, INST_FLAG_ROUNDED | INST_FLAG_HARD_ROUNDED),
+        bg: CellInstance::pack_rgb(face),
     }
 }
 
@@ -1529,17 +1667,16 @@ pub fn tooltip_quads(
     let mut pen = x + pad;
     for (g, adv) in &kept {
         if g.size_px[0] > 0.0 {
-            out.push(CellInstance {
-                pos_uv: [
-                    pen + g.offset_px[0],
-                    y + text_y + g.offset_px[1],
-                    g.uv[0],
-                    g.uv[1],
-                ],
-                size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-                fg: glyph_tint(bg_of(rgb3(palette.fg)), g.color),
-                bg: bg_of(face),
-            });
+            out.push(CellInstance::glyph(
+                pen + g.offset_px[0],
+                y + text_y + g.offset_px[1],
+                g.size_px[0],
+                g.size_px[1],
+                g.uv,
+                bg_of(rgb3(palette.fg)),
+                bg_of(face),
+                g.color,
+            ));
         }
         pen += *adv;
     }
@@ -1625,8 +1762,8 @@ pub fn build_rows(
 struct RowScratch {
     run_chars: Vec<char>,
     decorations: Vec<CellInstance>,
-    col_fg: Vec<[f32; 4]>,
-    col_bg: Vec<[f32; 4]>,
+    col_fg: Vec<u32>,
+    col_bg: Vec<u32>,
 }
 
 /// 编程连字常见符号集合:仅当连续段内存在相邻符号、`0x`/`2x`、`www` 或非 CJK
@@ -1764,12 +1901,15 @@ fn cell_colors(cell: &Cell, selected: bool, palette: &Palette) -> ([u8; 3], [u8;
 
 /// OSC 8 链接下划线(D28):底部 1px,色 = fg(fg 即 cell fg,随选区反色自然反)
 fn link_underline(x: f32, y: f32, metrics: &FontMetrics, fg: [u8; 3]) -> CellInstance {
-    CellInstance {
-        pos_uv: [x, y + metrics.line_height - 1.0, 0.0, 0.0],
-        size_uv: [metrics.cell_width, 1.0, 0.0, 0.0],
-        fg: to_color(fg),
-        bg: to_color(fg),
-    }
+    let c = to_color(fg);
+    CellInstance::solid(
+        x,
+        y + metrics.line_height - 1.0,
+        metrics.cell_width,
+        1.0,
+        c,
+        c,
+    )
 }
 
 /// SGR 删除线与下划线族:UNDERLINE 直线、DOUBLE 双线、UNDERCURL 波浪、
@@ -1786,12 +1926,7 @@ fn push_decoration_quads(
     let w = metrics.cell_width;
     let bottom = y + metrics.line_height;
     let color = to_color(fg);
-    let q = |qx: f32, qy: f32, qw: f32| CellInstance {
-        pos_uv: [qx, qy, 0.0, 0.0],
-        size_uv: [qw, 1.0, 0.0, 0.0],
-        fg: color,
-        bg: color,
-    };
+    let q = |qx: f32, qy: f32, qw: f32| CellInstance::solid(qx, qy, qw, 1.0, color, color);
     if flags.contains(Flags::STRIKEOUT) && !flags.contains(Flags::WIDE_CHAR_SPACER) {
         let width = if flags.contains(Flags::WIDE_CHAR) {
             2.0 * w
@@ -1841,17 +1976,16 @@ fn centered_icon(
     let visual_edge = rect[3] * (1.0 - 2.0 * vertical_padding);
     let scale = visual_edge.min(rect[2]).max(0.0) / edge;
     let (w, h) = (g.size_px[0] * scale, g.size_px[1] * scale);
-    CellInstance {
-        pos_uv: [
-            rect[0] + (rect[2] - w) * 0.5,
-            rect[1] + (rect[3] - h) * 0.5,
-            g.uv[0],
-            g.uv[1],
-        ],
-        size_uv: [w, h, g.uv[2], g.uv[3]],
-        fg: glyph_tint(to_color(ink), g.color),
-        bg: to_color(backdrop),
-    }
+    CellInstance::glyph(
+        rect[0] + (rect[2] - w) * 0.5,
+        rect[1] + (rect[3] - h) * 0.5,
+        w,
+        h,
+        g.uv,
+        to_color(ink),
+        to_color(backdrop),
+        g.color,
+    )
 }
 
 /// 光标条实例(D20):Underline=底部 2px、Beam=左侧 1.2px;色 = palette.cursor。
@@ -1871,29 +2005,29 @@ fn cursor_bar(
         CursorShape::Underline => y + metrics.line_height - 2.0,
         _ => y,
     };
-    let ink = [palette.cursor.r, palette.cursor.g, palette.cursor.b];
-    CellInstance {
-        pos_uv: [x, cy, 0.0, 0.0],
-        size_uv: [w, h, 0.0, 0.0],
-        fg: to_color(ink),
-        bg: to_color(ink),
-    }
+    let ink = to_color([palette.cursor.r, palette.cursor.g, palette.cursor.b]);
+    CellInstance::solid(x, cy, w, h, ink, ink)
 }
 
-/// Colored atlas entries use white tint and fg.w < 0 to keep their blend mode.
+/// Colored atlas entries use white tint and INST_FLAG_COLOR_GLYPH to sample color_glyphs.
+#[inline]
 fn glyph_instance_rgba(
     x: f32,
     y: f32,
     g: &crate::font::router::GlyphInfo,
-    fg: [f32; 4],
-    bg: [f32; 4],
+    fg: u32,
+    bg: u32,
 ) -> CellInstance {
-    CellInstance {
-        pos_uv: [x + g.offset_px[0], y + g.offset_px[1], g.uv[0], g.uv[1]],
-        size_uv: [g.size_px[0], g.size_px[1], g.uv[2], g.uv[3]],
-        fg: glyph_tint(fg, g.color),
+    CellInstance::glyph(
+        x + g.offset_px[0],
+        y + g.offset_px[1],
+        g.size_px[0],
+        g.size_px[1],
+        g.uv,
+        fg,
         bg,
-    }
+        g.color,
+    )
 }
 
 /// 格是否在选区内(buffer 坐标)。宽字符前瞻一格:选到宽字尾部时
@@ -1961,8 +2095,8 @@ fn build_row_into(
         selected: bool,
         fg_rgb: [u8; 3],
         bg_rgb: [u8; 3],
-        fg_rgba: [f32; 4],
-        bg_rgba: [f32; 4],
+        fg_u32: u32,
+        bg_u32: u32,
     }
     let mut color_cache: Option<RowColorCache> = None;
     scratch.decorations.clear();
@@ -1972,13 +2106,13 @@ fn build_row_into(
         let cursor_here = cursor_on_row && col == cursor_col;
         let selected = selection.is_some() && cell_selected(selection, cell, buffer_line, col);
         let cflags = flags & color_flags_mask;
-        let (mut fg, mut bg, mut fg_rgba, mut bg_rgba) = if let Some(c) = color_cache
+        let (mut fg, mut bg, mut fg_u32, mut bg_u32) = if let Some(c) = color_cache
             && c.fg_key == cell.fg
             && c.bg_key == cell.bg
             && c.flags == cflags
             && c.selected == selected
         {
-            (c.fg_rgb, c.bg_rgb, c.fg_rgba, c.bg_rgba)
+            (c.fg_rgb, c.bg_rgb, c.fg_u32, c.bg_u32)
         } else {
             let (rfg, rbg) = cell_colors_cached(cell, selected, palette, &mut contrast_cache);
             let ffg = to_color(rfg);
@@ -1990,8 +2124,8 @@ fn build_row_into(
                 selected,
                 fg_rgb: rfg,
                 bg_rgb: rbg,
-                fg_rgba: ffg,
-                bg_rgba: fbg,
+                fg_u32: ffg,
+                bg_u32: fbg,
             });
             (rfg, rbg, ffg, fbg)
         };
@@ -2003,12 +2137,12 @@ fn build_row_into(
                     let cursor_bg = rgb3(palette.cursor);
                     if bg == cursor_bg && (flags.contains(Flags::INVERSE) || selected) {
                         std::mem::swap(&mut fg, &mut bg);
-                        std::mem::swap(&mut fg_rgba, &mut bg_rgba);
+                        std::mem::swap(&mut fg_u32, &mut bg_u32);
                     } else {
                         fg = rgb3(palette.cursor_text);
                         bg = cursor_bg;
-                        fg_rgba = to_color(fg);
-                        bg_rgba = to_color(bg);
+                        fg_u32 = to_color(fg);
+                        bg_u32 = to_color(bg);
                     }
                 }
                 Some(shape) => {
@@ -2026,35 +2160,40 @@ fn build_row_into(
                 push_decoration_quads(flags, x, y, metrics, fg, &mut scratch.decorations);
             }
         } else {
-            fg_rgba = bg_rgba;
+            fg_u32 = bg_u32;
         }
-        let mut bg_inst_bg = bg_rgba;
-        if bg == terminal_bg && !selected && !block_cursor && !flags.contains(Flags::INVERSE) {
-            bg_inst_bg[3] = BACKGROUND_IMAGE_FILL;
-        }
+        let bg_flags =
+            if bg == terminal_bg && !selected && !block_cursor && !flags.contains(Flags::INVERSE) {
+                INST_FLAG_BG_IMAGE
+            } else {
+                0
+            };
         if has_ligatures {
-            scratch.col_fg.push(fg_rgba);
-            scratch.col_bg.push(bg_inst_bg);
+            scratch.col_fg.push(fg_u32);
+            scratch.col_bg.push(bg_u32);
         }
-        // 同色相邻背景水平 RLE 合并:纯背景 quad 在 cells.wgsl 中仅读取 bg 与几何,
+        // 同色相邻背景水平 RLE 合并:纯背景 quad 在 cells.wgsl 中仅读取 bg 与 BG_IMAGE 标志,
         // 合并后右缘直接按 `(col + 1) * cw - x0` 计算,无浮点累加误差且整行背景压成 1~4 个实例。
         if let Some(prev) = row.bg.last_mut()
-            && prev.bg == bg_inst_bg
+            && prev.bg == bg_u32
+            && prev.flags() == bg_flags
         {
-            prev.size_uv[0] = (col + 1) as f32 * cw - prev.pos_uv[0];
+            prev.size[0] = (col + 1) as f32 * cw - prev.pos[0];
         } else {
-            row.bg.push(CellInstance {
-                pos_uv: [x, y, 0.0, 0.0],
-                size_uv: [cw, metrics.line_height, 0.0, 0.0],
-                fg: fg_rgba,
-                bg: bg_inst_bg,
-            });
+            row.bg.push(CellInstance::solid(
+                x,
+                y,
+                cw,
+                metrics.line_height,
+                fg_u32 | (u32::from(bg_flags) << 24),
+                bg_u32,
+            ));
         }
         if !has_ligatures && !hidden && cell.c != ' ' && !flags.contains(Flags::WIDE_CHAR_SPACER) {
             let style = GlyphStyle::from_flags(flags);
             let g = router.route(cell.c, style);
             row.glyphs
-                .push(glyph_instance_rgba(x, y, &g, fg_rgba, bg_inst_bg));
+                .push(glyph_instance_rgba(x, y, &g, fg_u32, bg_u32));
         }
     }
     if let Some((shape, x, y)) = bar {
@@ -2178,10 +2317,12 @@ mod tests {
     #[test]
     fn repack_into_matches_repack_and_reuses_capacity() {
         let zero = || CellInstance {
-            pos_uv: [0.0; 4],
-            size_uv: [0.0; 4],
-            fg: [0.0; 4],
-            bg: [0.0; 4],
+            pos: [0.0; 2],
+            size: [0.0; 2],
+            uv_origin: 0,
+            uv_size: 0,
+            fg: 0,
+            bg: 0,
         };
         let rows = vec![
             RowInst {
@@ -2208,8 +2349,7 @@ mod tests {
         use crate::font::atlas::{ByteBudget, GlyphAtlas, GlyphBitmap};
         use mica_core::surface::{ScreenSize, Surface};
         let surface = Surface::new(ScreenSize::new(2, 2));
-        let mut atlas =
-            GlyphAtlas::with_budget(64, 64, 64 * 64 * 4, ByteBudget::new(64 * 64 * 4)).unwrap();
+        let mut atlas = GlyphAtlas::with_budget(64, 64, 64 * 64, ByteBudget::new(64 * 64)).unwrap();
         let large = GlyphBitmap::from_coverage(40, 40, vec![255; 40 * 40]);
         let other = GlyphBitmap::from_coverage(40, 40, vec![200; 40 * 40]);
         let key = |hover: &str, rename: &str, exited: Option<u32>| {
@@ -2259,7 +2399,7 @@ mod tests {
                 (self.glyph_w, self.glyph_h)
             };
             crate::font::router::GlyphInfo {
-                uv: [0.25, 0.25, w / self.atlas_w, h / self.atlas_h],
+                uv: [1.0, 1.0, w, h],
                 size_px: [w, h],
                 offset_px: [1.0, 2.0],
                 color: false,
@@ -2338,15 +2478,10 @@ mod tests {
         );
         let title: Vec<_> = quads
             .iter()
-            .filter(|q| {
-                q.size_uv[2] > 0.0 && q.pos_uv[1] < metrics.title_h && q.pos_uv[0] < caption
-            })
+            .filter(|q| q.is_glyph() && q.pos[1] < metrics.title_h && q.pos[0] < caption)
             .collect();
         assert_eq!(title.len(), 4);
-        let left = title
-            .iter()
-            .map(|q| q.pos_uv[0])
-            .fold(f32::INFINITY, f32::min);
+        let left = title.iter().map(|q| q.pos[0]).fold(f32::INFINITY, f32::min);
         assert_eq!(left, 38.0);
         let many: Vec<_> = (0..20).map(|i| ("Mica", i == 0)).collect();
         let quads = strip_quads_with_hint(
@@ -2362,7 +2497,7 @@ mod tests {
             },
         );
         assert_eq!(
-            quads[0].size_uv[0], width,
+            quads[0].size[0], width,
             "overflow tabs must not expand the header"
         );
     }
@@ -2401,8 +2536,8 @@ mod tests {
             // "ab" 的两个字形(次标签居中在更右侧)
             let mut xs: Vec<f32> = quads
                 .iter()
-                .filter(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h)
-                .map(|q| q.pos_uv[0])
+                .filter(|q| q.is_glyph() && q.pos[1] >= sm.title_h)
+                .map(|q| q.pos[0])
                 .collect();
             xs.sort_by(f32::total_cmp);
             xs
@@ -2444,22 +2579,22 @@ mod tests {
                     },
                 )
                 .into_iter()
-                .filter(|q| q.pos_uv[0] >= x && q.pos_uv[1] >= sm.title_h)
+                .filter(|q| q.pos[0] >= x && q.pos[1] >= sm.title_h)
                 .collect::<Vec<_>>()
             };
             let idle = render(false);
             assert_eq!(idle.len(), 1);
             let icon = &idle[0];
-            assert_eq!(icon.size_uv[1], 12.0 * scale);
-            assert!((icon.pos_uv[0] + icon.size_uv[0] * 0.5 - (x + sm.plus_w * 0.5)).abs() <= 0.5);
+            assert_eq!(icon.size[1], 12.0 * scale);
+            assert!((icon.pos[0] + icon.size[0] * 0.5 - (x + sm.plus_w * 0.5)).abs() <= 0.5);
             assert!(
-                (icon.pos_uv[1] + icon.size_uv[1] * 0.5 - (sm.title_h + sm.tab_h * 0.5)).abs()
-                    <= 0.5
+                (icon.pos[1] + icon.size[1] * 0.5 - (sm.title_h + sm.tab_h * 0.5)).abs() <= 0.5
             );
             let hovered = render(true);
             assert_eq!(hovered.len(), 2);
-            assert_eq!(hovered[0].size_uv[..2], [28.0 * scale, 28.0 * scale]);
-            assert_eq!(hovered[1].pos_uv, icon.pos_uv);
+            assert_eq!(hovered[0].size, [28.0 * scale, 28.0 * scale]);
+            assert_eq!(hovered[1].pos, icon.pos);
+            assert_eq!(hovered[1].uv_origin, icon.uv_origin);
         }
     }
 
@@ -2489,9 +2624,9 @@ mod tests {
                 },
             )
         };
-        let row_glyphs = |q: &CellInstance| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h;
+        let row_glyphs = |q: &CellInstance| q.is_glyph() && q.pos[1] >= sm.title_h;
         let row_solids =
-            |q: &CellInstance| q.size_uv[2] == 0.0 && q.pos_uv[1] >= sm.title_h && q.bg[3] > 0.0;
+            |q: &CellInstance| !q.is_glyph() && q.pos[1] >= sm.title_h && q.radius_top() > 0.0;
         let mut r_a = fake8x12();
         let without = render(&mut r_a, vec![None, None], sm.tab_min_w);
         let mut r_b = fake8x12();
@@ -2638,12 +2773,12 @@ mod tests {
         let widest_mid = mid
             .iter()
             .filter(|q| {
-                q.size_uv[2] == 0.0
-                    && q.pos_uv[0] == entering_x
-                    && q.pos_uv[1] > sm.title_h
-                    && q.bg[3] >= 5.0
+                !q.is_glyph()
+                    && q.pos[0] == entering_x
+                    && q.pos[1] > sm.title_h
+                    && q.radius_top() >= 5.0
             })
-            .map(|q| q.size_uv[0])
+            .map(|q| q.size[0])
             .fold(0.0f32, f32::max);
         assert!(
             widest_mid > 0.0 && widest_mid < w_final,
@@ -2676,11 +2811,9 @@ mod tests {
             quads
                 .iter()
                 .filter(|q| {
-                    q.size_uv[2] > 0.0
-                        && q.pos_uv[1] >= sm.title_h
-                        && q.pos_uv[0] < tabs_right(width, &sm)
+                    q.is_glyph() && q.pos[1] >= sm.title_h && q.pos[0] < tabs_right(width, &sm)
                 })
-                .map(|q| q.pos_uv[0])
+                .map(|q| q.pos[0])
                 .max_by(f32::total_cmp)
                 .unwrap()
         };
@@ -2716,15 +2849,15 @@ mod tests {
             );
             quads
                 .into_iter()
-                .filter(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h && q.pos_uv[0] < caption)
+                .filter(|q| q.is_glyph() && q.pos[1] < sm.title_h && q.pos[0] < caption)
                 .collect::<Vec<_>>()
         };
         let single = [("one", true)];
         let multi = [("one", false), ("two", true)];
         let left = render_title(&sm, &single, None);
-        assert_eq!(left[0].pos_uv[0], 38.0);
+        assert_eq!(left[0].pos[0], 38.0);
         let last = left.last().unwrap();
-        let clearance = caption - (last.pos_uv[0] + last.size_uv[0]);
+        let clearance = caption - (last.pos[0] + last.size[0]);
         assert!(
             (0.0..16.0).contains(&clearance),
             "left title uses the full width"
@@ -2755,8 +2888,8 @@ mod tests {
         );
         // 首四边形 = 圆角底片,其后每字形一枚
         assert_eq!(quads.len(), 3, "底片 + 两个字形");
-        assert!((quads[0].size_uv[0] - (2.0 * 16.0 + 12.0)).abs() < 1e-3);
-        let dx = quads[2].pos_uv[0] - quads[1].pos_uv[0];
+        assert!((quads[0].size[0] - (2.0 * 16.0 + 12.0)).abs() < 1e-3);
+        let dx = quads[2].pos[0] - quads[1].pos[0];
         assert!((dx - 16.0).abs() < 1e-3, "宽字形按 16px 步进,得 {dx}");
         // 窄字形回退格宽(8px):ASCII 混排时长度的组成不变
         let mut narrow = FakeRouter {
@@ -2774,7 +2907,7 @@ mod tests {
             &metrics_8x16(),
             &Palette::DEFAULT,
         );
-        let dx = quads[2].pos_uv[0] - quads[1].pos_uv[0];
+        let dx = quads[2].pos[0] - quads[1].pos[0];
         assert!((dx - 8.0).abs() < 1e-3, "窄字形按格宽步进,得 {dx}");
     }
 
@@ -2799,8 +2932,8 @@ mod tests {
         );
         // 640px 预算:79 个 a(632px)+ 省略号(8px)= 640 → 80 枚字形
         assert_eq!(quads.len(), 81, "底片 + 79 字 + 省略号");
-        assert!((quads[0].size_uv[0] - (640.0 + 12.0)).abs() < 1e-3);
-        let last_dx = quads[80].pos_uv[0] - quads[79].pos_uv[0];
+        assert!((quads[0].size[0] - (640.0 + 12.0)).abs() < 1e-3);
+        let last_dx = quads[80].pos[0] - quads[79].pos[0];
         assert!((last_dx - 8.0).abs() < 1e-3, "省略号照常步进");
         // 短文本:不截断、无省略号
         let mut fresh = FakeRouter {
@@ -2819,7 +2952,7 @@ mod tests {
             &Palette::DEFAULT,
         );
         assert_eq!(quads.len(), 6, "底片 + 5 字,无省略号");
-        assert!((quads[0].size_uv[0] - (5.0 * 8.0 + 12.0)).abs() < 1e-3);
+        assert!((quads[0].size[0] - (5.0 * 8.0 + 12.0)).abs() < 1e-3);
     }
 
     #[test]
@@ -2844,13 +2977,13 @@ mod tests {
                 ..Default::default()
             },
         );
-        for glyph in quads.iter().filter(|q| q.size_uv[2] > 0.0) {
+        for glyph in quads.iter().filter(|q| q.is_glyph()) {
             assert_eq!(
-                glyph.pos_uv[0].fract(),
+                glyph.pos[0].fract(),
                 0.0,
                 "fractional bitmap x blurs the rasterized glyph"
             );
-            assert_eq!(glyph.pos_uv[1].fract(), 0.0);
+            assert_eq!(glyph.pos[1].fract(), 0.0);
         }
     }
 
@@ -2891,15 +3024,15 @@ mod tests {
                             ..Default::default()
                         },
                     );
-                    assert_eq!(quads[0].size_uv[0], width);
+                    assert_eq!(quads[0].size[0], width);
                     let glyphs: Vec<_> = quads
                         .iter()
-                        .filter(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h)
+                        .filter(|q| q.is_glyph() && q.pos[1] < sm.title_h)
                         .collect();
                     assert!(glyphs.len() >= 3);
                     for glyph in &glyphs[..glyphs.len() - 3] {
                         assert!(
-                            glyph.pos_uv[0] >= 0.0 && glyph.pos_uv[0] + glyph.size_uv[0] < caption,
+                            glyph.pos[0] >= 0.0 && glyph.pos[0] + glyph.size[0] < caption,
                             "title must not cover caption buttons"
                         );
                     }
@@ -2920,10 +3053,10 @@ mod tests {
                             ..Default::default()
                         },
                     );
-                    assert!(!plain.iter().any(|q| q.size_uv[2] == 0.0
-                        && q.bg[3] > 0.0
-                        && q.pos_uv[0] >= 37.0 * sm.k
-                        && q.pos_uv[1] < sm.title_h));
+                    assert!(!plain.iter().any(|q| !q.is_glyph()
+                        && q.radius_top() > 0.0
+                        && q.pos[0] >= 37.0 * sm.k
+                        && q.pos[1] < sm.title_h));
                 }
             }
         }
@@ -2954,12 +3087,14 @@ mod tests {
     }
 
     #[test]
-    fn instance_layout_is_pod_64() {
-        assert_eq!(std::mem::size_of::<CellInstance>(), 64);
-        assert_eq!(std::mem::offset_of!(CellInstance, pos_uv), 0);
-        assert_eq!(std::mem::offset_of!(CellInstance, size_uv), 16);
-        assert_eq!(std::mem::offset_of!(CellInstance, fg), 32);
-        assert_eq!(std::mem::offset_of!(CellInstance, bg), 48);
+    fn instance_layout_is_pod_32() {
+        assert_eq!(std::mem::size_of::<CellInstance>(), 32);
+        assert_eq!(std::mem::offset_of!(CellInstance, pos), 0);
+        assert_eq!(std::mem::offset_of!(CellInstance, size), 8);
+        assert_eq!(std::mem::offset_of!(CellInstance, uv_origin), 16);
+        assert_eq!(std::mem::offset_of!(CellInstance, uv_size), 20);
+        assert_eq!(std::mem::offset_of!(CellInstance, fg), 24);
+        assert_eq!(std::mem::offset_of!(CellInstance, bg), 28);
     }
 
     #[test]
@@ -3097,12 +3232,12 @@ mod tests {
         );
         assert_eq!(dot.len() - none_len, 1, "真圆 = 1 圆角 quad;None 不画");
         let q = &dot[none_len];
-        assert_eq!(q.size_uv, [7.0, 7.0, 0.0, 0.0]);
-        assert_eq!(q.bg[3], 3.5, "上圆角半径在 bg.w");
-        assert_eq!(q.fg[3], 3.5, "下圆角半径在 fg.w");
-        let to_u8 = |c: f32| (c * 255.0 + 0.5) as u8;
+        assert_eq!(q.size, [7.0, 7.0]);
+        assert!(!q.is_glyph());
+        assert_eq!(q.radius_top(), 3.5, "上圆角半径打包在 uv_origin 低 16 位");
+        assert_eq!(q.radius_bot(), 3.5, "下圆角半径打包在 uv_origin 高 16 位");
         assert_eq!(
-            [to_u8(q.bg[0]), to_u8(q.bg[1]), to_u8(q.bg[2])],
+            q.bg_rgb(),
             [
                 palette.colors[2].r,
                 palette.colors[2].g,
@@ -3165,31 +3300,27 @@ mod tests {
                 let controls = out
                     .iter()
                     .filter(|q| {
-                        q.size_uv[2] > 0.0
-                            && q.pos_uv[0] >= caption
-                            && q.pos_uv[1] >= 0.0
-                            && q.pos_uv[1] + q.size_uv[1] <= sm.title_h
+                        q.is_glyph()
+                            && q.pos[0] >= caption
+                            && q.pos[1] >= 0.0
+                            && q.pos[1] + q.size[1] <= sm.title_h
                     })
                     .collect::<Vec<_>>();
                 assert_eq!(controls.len(), 3);
                 for q in controls {
-                    let icon = q.size_uv[0].max(q.size_uv[1]);
+                    let icon = q.size[0].max(q.size[1]);
                     assert!((icon / sm.title_h - 0.32).abs() < 0.001);
-                    assert!((q.pos_uv[1] - (sm.title_h - q.size_uv[1]) * 0.5).abs() <= 0.5);
+                    assert!((q.pos[1] - (sm.title_h - q.size[1]) * 0.5).abs() <= 0.5);
                 }
                 let x = tabs_x0(&sm);
                 let pill_height = (sm.tab_h - 10.0 * scale).max(1.0);
                 let close = out
                     .iter()
                     .find(|q| {
-                        q.size_uv[2] > 0.0
-                            && q.pos_uv[1] >= sm.title_h
-                            && q.pos_uv[0] < x + sm.tab_close_w
+                        q.is_glyph() && q.pos[1] >= sm.title_h && q.pos[0] < x + sm.tab_close_w
                     })
                     .expect("hover close icon");
-                assert!(
-                    (close.size_uv[0].max(close.size_uv[1]) / pill_height - 0.34).abs() < 0.001
-                );
+                assert!((close.size[0].max(close.size[1]) / pill_height - 0.34).abs() < 0.001);
             }
         }
     }
@@ -3239,34 +3370,35 @@ mod tests {
                     let dots = output
                         .iter()
                         .filter(|q| {
-                            q.size_uv == [d, d, 0.0, 0.0]
-                                && q.bg[3] == d * 0.5
-                                && q.fg[3] == d * 0.5
+                            !q.is_glyph()
+                                && q.size == [d, d]
+                                && q.radius_top() == d * 0.5
+                                && q.radius_bot() == d * 0.5
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(dots.len(), 1, "scale={scale} tabs={count} hover={hovered}");
                     let dot = dots[0];
-                    let left = dot.pos_uv[0];
+                    let left = dot.pos[0];
                     let end = left + d;
                     assert!(left >= tabs_x0(&sm) + sm.tab_close_w);
                     let glyphs = output
                         .iter()
                         .filter(|q| {
-                            q.size_uv[2] > 0.0
-                                && q.pos_uv[1] < dot.pos_uv[1] + d
-                                && q.pos_uv[1] + q.size_uv[1] > dot.pos_uv[1]
+                            q.is_glyph()
+                                && q.pos[1] < dot.pos[1] + d
+                                && q.pos[1] + q.size[1] > dot.pos[1]
                         })
                         .collect::<Vec<_>>();
                     for glyph in &glyphs {
                         assert!(
-                            glyph.pos_uv[0] + glyph.size_uv[0] <= left || glyph.pos_uv[0] >= end,
+                            glyph.pos[0] + glyph.size[0] <= left || glyph.pos[0] >= end,
                             "dot overlaps title/close/shortcut"
                         );
                     }
                     let next = glyphs
                         .iter()
-                        .filter(|q| q.pos_uv[0] >= end)
-                        .map(|q| q.pos_uv[0])
+                        .filter(|q| q.pos[0] >= end)
+                        .map(|q| q.pos[0])
                         .min_by(f32::total_cmp)
                         .expect("title after badge");
                     assert!(next >= end + gap - 0.01);
@@ -3313,7 +3445,7 @@ mod tests {
                 // 1) 单行:没有任何徽标圆点(旧 single_badge 行为退役)
                 assert!(
                     !out.iter()
-                        .any(|q| q.size_uv == [d, d, 0.0, 0.0] && q.bg[3] == d * 0.5),
+                        .any(|q| !q.is_glyph() && q.size == [d, d] && q.radius_top() == d * 0.5),
                     "scale={scale} width={width}: single row must hide the tab badge"
                 );
                 let left = 37.0 * scale;
@@ -3322,18 +3454,16 @@ mod tests {
                 // 2) 显式标题高亮胶囊保留
                 if has_room {
                     assert!(
-                        out.iter().any(|q| q.size_uv[2] == 0.0
-                            && (q.size_uv[1] - h).abs() < 0.01
-                            && (q.pos_uv[1] - (sm.title_h - h) * 0.5).abs() < 0.01),
+                        out.iter().any(|q| !q.is_glyph()
+                            && (q.size[1] - h).abs() < 0.01
+                            && (q.pos[1] - (sm.title_h - h) * 0.5).abs() < 0.01),
                         "scale={scale} width={width}: highlight capsule stays"
                     );
                 }
                 let xs: Vec<f32> = out
                     .iter()
-                    .filter(|q| {
-                        q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h && q.pos_uv[0] < caption
-                    })
-                    .map(|q| q.pos_uv[0])
+                    .filter(|q| q.is_glyph() && q.pos[1] < sm.title_h && q.pos[0] < caption)
+                    .map(|q| q.pos[0])
                     .collect();
                 if has_room {
                     let first_x = xs.into_iter().fold(f32::INFINITY, f32::min);
@@ -3360,7 +3490,7 @@ mod tests {
                 );
                 assert!(
                     out.iter()
-                        .any(|q| q.size_uv == [d, d, 0.0, 0.0] && q.bg[3] == d * 0.5),
+                        .any(|q| !q.is_glyph() && q.size == [d, d] && q.radius_top() == d * 0.5),
                     "scale={scale}: multi-tab badge dots survive"
                 );
             }
@@ -3400,13 +3530,11 @@ mod tests {
             );
             let dot = output
                 .iter()
-                .find(|q| q.size_uv == [6.0, 6.0, 0.0, 0.0] && q.bg[3] == 3.0)
+                .find(|q| !q.is_glyph() && q.size == [6.0, 6.0] && q.radius_top() == 3.0)
                 .expect("badge dot");
-            let background =
-                [dot.fg[0], dot.fg[1], dot.fg[2]].map(|channel| (channel * 255.0).round() as u8);
+            let background = dot.fg_rgb();
             let expected = enforce_contrast(rgb3(palette.colors[index]), background, 0.6);
-            let actual =
-                [dot.bg[0], dot.bg[1], dot.bg[2]].map(|channel| (channel * 255.0).round() as u8);
+            let actual = dot.bg_rgb();
             assert_eq!(actual, expected);
         }
     }
@@ -3512,28 +3640,22 @@ mod tests {
             );
             let ink = out
                 .iter()
-                .filter(|q| q.size_uv[2] > 0.0 && q.pos_uv[0] < 400.0 && q.pos_uv[1] < sm.title_h)
+                .filter(|q| q.is_glyph() && q.pos[0] < 400.0 && q.pos[1] < sm.title_h)
                 .collect::<Vec<_>>();
-            let top = ink
-                .iter()
-                .map(|q| q.pos_uv[1])
-                .fold(f32::INFINITY, f32::min);
+            let top = ink.iter().map(|q| q.pos[1]).fold(f32::INFINITY, f32::min);
             let bottom = ink
                 .iter()
-                .map(|q| q.pos_uv[1] + q.size_uv[1])
+                .map(|q| q.pos[1] + q.size[1])
                 .fold(f32::NEG_INFINITY, f32::max);
-            let blue = to_color(rgb3(p.colors[4]));
+            let blue = rgb3(p.colors[4]);
             let icon = out
                 .iter()
-                .filter(|q| q.size_uv[2] == 0.0 && q.bg[..3] == blue[..3])
+                .filter(|q| !q.is_glyph() && q.bg_rgb() == blue)
                 .collect::<Vec<_>>();
-            let icon_top = icon
-                .iter()
-                .map(|q| q.pos_uv[1])
-                .fold(f32::INFINITY, f32::min);
+            let icon_top = icon.iter().map(|q| q.pos[1]).fold(f32::INFINITY, f32::min);
             let icon_bottom = icon
                 .iter()
-                .map(|q| q.pos_uv[1] + q.size_uv[1])
+                .map(|q| q.pos[1] + q.size[1])
                 .fold(f32::NEG_INFINITY, f32::max);
             assert!(
                 ((top + bottom) - (icon_top + icon_bottom)).abs() <= 1.0,
@@ -3571,11 +3693,12 @@ mod tests {
             },
         );
         let right = tabs_right(width, &sm);
-        for q in out.iter().filter(|q| {
-            q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h && q.pos_uv[0] < right - sm.arrow_w
-        }) {
-            assert!(q.pos_uv[0] >= tabs_x0(&sm));
-            assert!(q.pos_uv[0] + q.size_uv[0] <= right + 1.0);
+        for q in out
+            .iter()
+            .filter(|q| q.is_glyph() && q.pos[1] >= sm.title_h && q.pos[0] < right - sm.arrow_w)
+        {
+            assert!(q.pos[0] >= tabs_x0(&sm));
+            assert!(q.pos[0] + q.size[0] <= right + 1.0);
         }
     }
 
@@ -3602,16 +3725,17 @@ mod tests {
             },
         );
         assert!(
-            out.iter()
-                .any(|q| q.size_uv[0] > 300.0 && q.bg[3] > 0.0 && q.fg[3] == q.bg[3]),
+            out.iter().any(|q| q.size[0] > 300.0
+                && q.radius_top() > 0.0
+                && q.radius_bot() == q.radius_top()),
             "all tabs share a rounded rail"
         );
         let w = tab_w_now(2, 400.0 + 3.0 * sm.caption_w, &sm);
         assert!(
-            out.iter().any(|q| q.size_uv[0] == w
-                && q.size_uv[1] < sm.tab_h
-                && q.bg[3] > 0.0
-                && q.fg[3] == q.bg[3]),
+            out.iter().any(|q| q.size[0] == w
+                && q.size[1] < sm.tab_h
+                && q.radius_top() > 0.0
+                && q.radius_bot() == q.radius_top()),
             "active capsule is inset with four rounded corners"
         );
     }
@@ -3641,24 +3765,23 @@ mod tests {
         let sm = StripMetrics::default();
         let want_w = equal_tab_w(2, 400.0 + 3.0 * sm.caption_w, &sm);
         assert!(
-            out.iter().any(|q| q.size_uv[0] == want_w
-                && q.pos_uv[1] > sm.title_h
-                && q.size_uv[1] < sm.tab_h
-                && q.bg[3] > 0.0
-                && q.fg[3] == q.bg[3]),
+            out.iter().any(|q| q.size[0] == want_w
+                && q.pos[1] > sm.title_h
+                && q.size[1] < sm.tab_h
+                && q.radius_top() > 0.0
+                && q.radius_bot() == q.radius_top()),
             "inset active capsule"
         );
         let want_bar = to_color(mix(rgb3(Palette::DEFAULT.bg), [0; 3], sm.bar_wash));
         assert!(
-            out.iter().any(
-                |q| q.size_uv == [400.0 + 3.0 * sm.caption_w, sm.h, 0.0, 0.0] && q.bg == want_bar
-            ),
+            out.iter().any(|q| !q.is_glyph()
+                && q.size == [400.0 + 3.0 * sm.caption_w, sm.h]
+                && q.bg == want_bar),
             "聚焦条底 = 终端背景按 bar_wash 加深"
         );
         // 关闭钮字形(E8BB)在:active 恒显(第二行)
         assert!(
-            out.iter()
-                .any(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h),
+            out.iter().any(|q| q.is_glyph() && q.pos[1] >= sm.title_h),
             "× 字形存在(第二行)"
         );
     }
@@ -3698,22 +3821,20 @@ mod tests {
         // 条底只到标题行底
         assert!(
             out.iter()
-                .any(|q| q.size_uv == [400.0 + 3.0 * sm.caption_w, sm.title_h, 0.0, 0.0]),
+                .any(|q| !q.is_glyph() && q.size == [400.0 + 3.0 * sm.caption_w, sm.title_h]),
             "单标签:条高 = 标题行"
         );
         assert!(
             !out.iter()
-                .any(|q| q.bg[3] > 0.0 && q.size_uv[1] > 1.0 && q.pos_uv[1] >= sm.title_h),
+                .any(|q| q.radius_top() > 0.0 && q.size[1] > 1.0 && q.pos[1] >= sm.title_h),
             "隐藏的第二行没有标签块；第一行允许标题高亮"
         );
         assert!(
-            out.iter()
-                .any(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] < sm.title_h),
+            out.iter().any(|q| q.is_glyph() && q.pos[1] < sm.title_h),
             "标题字形在第一行"
         );
         assert!(
-            !out.iter()
-                .any(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h),
+            !out.iter().any(|q| q.is_glyph() && q.pos[1] >= sm.title_h),
             "第二行无任何字形(隐藏)"
         );
         assert!(!out.iter().any(|q| q.bg == to_color([1, 2, 3])));
@@ -3731,8 +3852,9 @@ mod tests {
             },
         );
         assert!(
-            preview.iter().any(|q| q.pos_uv[1] == sm.title_h
-                && q.size_uv == [3.0 * sm.k, sm.h - sm.title_h, 0.0, 0.0]),
+            preview.iter().any(|q| !q.is_glyph()
+                && q.pos[1] == sm.title_h
+                && q.size == [3.0 * sm.k, sm.h - sm.title_h]),
             "external drag exposes the insertion marker even for a single tab"
         );
         // 显式双行(strip-hide-single-tab = false):单标签也画第二行
@@ -3753,8 +3875,7 @@ mod tests {
             },
         );
         assert!(
-            out.iter()
-                .any(|q| q.size_uv[2] > 0.0 && q.pos_uv[1] >= sm.title_h),
+            out.iter().any(|q| q.is_glyph() && q.pos[1] >= sm.title_h),
             "显式双行:单标签第二行照常"
         );
         // 配置默认经 from_scale_cfg 流入:单标签即单行
@@ -3790,8 +3911,9 @@ mod tests {
             },
         );
         let rule = quads.iter().find(|q| q.bg == to_color(accent)).unwrap();
-        assert_eq!(rule.pos_uv, [150.0, sm.title_h + 2.0, 0.0, 0.0]);
-        assert_eq!(rule.size_uv, [sm.tab_min_w, 2.0, 0.0, 0.0]);
+        assert_eq!(rule.pos, [150.0, sm.title_h + 2.0]);
+        assert_eq!(rule.size, [sm.tab_min_w, 2.0]);
+        assert!(!rule.is_glyph());
     }
 
     #[test]
@@ -3852,12 +3974,13 @@ mod tests {
         let bg = to_color([40, 20, 10]);
         assert_eq!((insts[0].fg, insts[0].bg), (faint, bg));
         assert_eq!((insts[1].fg, insts[1].bg), (bg, faint));
-        assert_eq!(insts[2].fg[..3], insts[2].bg[..3]);
+        assert_eq!(insts[2].fg_rgb(), insts[2].bg_rgb());
         // cols 2..5 share default terminal bg and RLE-merge into insts[2]
-        assert!(!insts[3..].iter().any(|q| q.pos_uv[0] == 16.0));
+        assert!(!insts[3..].iter().any(|q| q.pos[0] == 16.0));
         let strike = insts.last().unwrap();
-        assert_eq!(strike.pos_uv, [24.0, 8.0, 0.0, 0.0]);
-        assert_eq!(strike.size_uv, [8.0, 1.0, 0.0, 0.0]);
+        assert_eq!(strike.pos, [24.0, 8.0]);
+        assert_eq!(strike.size, [8.0, 1.0]);
+        assert!(!strike.is_glyph());
         let p = Palette {
             faint_opacity: 0.0,
             minimum_contrast: 1.0,
@@ -3949,9 +4072,9 @@ mod tests {
         );
         let want_x0 = tabs_x0(&sm) + 2.0 * (prev_w + sm.tab_gap);
         assert!(
-            at_start.iter().any(|q| (q.pos_uv[0] - want_x0).abs() < 0.01
-                && (q.size_uv[0] - prev_w).abs() < 0.01
-                && q.pos_uv[1] >= sm.title_h),
+            at_start.iter().any(|q| (q.pos[0] - want_x0).abs() < 0.01
+                && (q.size[0] - prev_w).abs() < 0.01
+                && q.pos[1] >= sm.title_h),
             "p=0 时右侧残留标签停在关闭前槽位 ({want_x0}, w={prev_w})"
         );
 
@@ -3971,9 +4094,9 @@ mod tests {
         let (wc, wr, cg) = close_tab_geometry(2, strip_w, &sm, 0.5);
         let mid_x0 = tabs_x0(&sm) + (wr + sm.tab_gap) + (wc + cg);
         assert!(
-            at_mid.iter().any(|q| (q.pos_uv[0] - mid_x0).abs() < 0.01
-                && (q.size_uv[0] - wr).abs() < 0.01
-                && q.pos_uv[1] >= sm.title_h),
+            at_mid.iter().any(|q| (q.pos[0] - mid_x0).abs() < 0.01
+                && (q.size[0] - wr).abs() < 0.01
+                && q.pos[1] >= sm.title_h),
             "p=0.5 时右侧残留标签平滑向终态收缩"
         );
         assert!(wr > prev_w && wr < final_w);
@@ -4035,20 +4158,20 @@ mod tests {
             },
         );
         let expected_h = sm.title_h + (sm.h - sm.title_h) * 0.5;
-        assert!((mid[0].size_uv[1] - expected_h).abs() < 0.01);
+        assert!((mid[0].size[1] - expected_h).abs() < 0.01);
         for q in &mid {
-            if q.size_uv[1] > 0.0 {
+            if q.size[1] > 0.0 {
                 assert!(
-                    q.pos_uv[1] + q.size_uv[1] <= expected_h + 0.01,
+                    q.pos[1] + q.size[1] <= expected_h + 0.01,
                     "2→1 收起期间图元不得越过 eff_h={expected_h}, 得 y={} h={}",
-                    q.pos_uv[1],
-                    q.size_uv[1]
+                    q.pos[1],
+                    q.size[1]
                 );
             }
         }
         assert!(
             mid.iter()
-                .any(|q| q.size_uv[1] > 0.0 && q.pos_uv[1] >= sm.title_h),
+                .any(|q| q.size[1] > 0.0 && q.pos[1] >= sm.title_h),
             "2→1 中途第二行仍保留被裁切后的可见内容"
         );
 
@@ -4065,10 +4188,10 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert!((end[0].size_uv[1] - sm.title_h).abs() < 0.01);
+        assert!((end[0].size[1] - sm.title_h).abs() < 0.01);
         assert!(
             !end.iter()
-                .any(|q| q.size_uv[1] > 0.0 && q.pos_uv[1] >= sm.title_h),
+                .any(|q| q.size[1] > 0.0 && q.pos[1] >= sm.title_h),
             "p=1.0 时第二行完全收起"
         );
     }
@@ -4195,21 +4318,12 @@ mod tests {
             &mut rows,
         );
         assert_eq!(rows[0].bg.len(), 1, "uniform row collapses to 1 bg quad");
-        assert_eq!(rows[0].bg[0].pos_uv[0], 0.0);
-        assert_eq!(rows[0].bg[0].size_uv[0], 20.0 * 8.0);
+        assert_eq!(rows[0].bg[0].pos[0], 0.0);
+        assert_eq!(rows[0].bg[0].size[0], 20.0 * 8.0);
         assert_eq!(rows[1].bg.len(), 3, "default + red + default = 3 bg runs");
-        assert_eq!(
-            (rows[1].bg[0].pos_uv[0], rows[1].bg[0].size_uv[0]),
-            (0.0, 24.0)
-        );
-        assert_eq!(
-            (rows[1].bg[1].pos_uv[0], rows[1].bg[1].size_uv[0]),
-            (24.0, 32.0)
-        );
-        assert_eq!(
-            (rows[1].bg[2].pos_uv[0], rows[1].bg[2].size_uv[0]),
-            (56.0, 104.0)
-        );
+        assert_eq!((rows[1].bg[0].pos[0], rows[1].bg[0].size[0]), (0.0, 24.0));
+        assert_eq!((rows[1].bg[1].pos[0], rows[1].bg[1].size[0]), (24.0, 32.0));
+        assert_eq!((rows[1].bg[2].pos[0], rows[1].bg[2].size[0]), (56.0, 104.0));
     }
 }
 
@@ -4233,7 +4347,7 @@ mod bench {
         fn route(&mut self, ch: char, _style: crate::font::GlyphStyle) -> GlyphInfo {
             GlyphInfo {
                 // 4×8 定形:uv/尺寸稳定,图集无关(不测上传,测 CPU 组装)
-                uv: [0.25, 0.25, 4.0 / 256.0, 8.0 / 256.0],
+                uv: [1.0, 1.0, 4.0, 8.0],
                 size_px: [4.0, 8.0],
                 offset_px: [1.0, 2.0],
                 color: ch as u32 & 0xff == 1, // 极少彩色
