@@ -36,34 +36,75 @@ fn return_inst_buf(mut buf: Vec<mica_render::frame::CellInstance>) {
     });
 }
 
-/// 窗口级 GPU 一次建:TAB_SEED 供 NewTab 复用启动设置。
-pub(super) unsafe fn init_window_gpu(hwnd: HWND) -> anyhow::Result<WindowGpu> {
-    // wgpu 30:display handle 挂在 Instance 上,窗口路线用无显示构造
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    // SAFETY: hwnd 活到进程结束,长于 wgpu_surface
-    let wgpu_surface: wgpu::Surface<'static> = instance
+unsafe fn create_surface_for_hwnd(
+    instance: &wgpu::Instance,
+    hwnd: HWND,
+) -> anyhow::Result<wgpu::Surface<'static>> {
+    // SAFETY: hwnd 活到窗口退出序,长于 wgpu_surface
+    instance
         .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
             raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Windows(
                 raw_window_handle::WindowsDisplayHandle::new(),
             )),
             raw_window_handle: raw_window_handle::RawWindowHandle::Win32(
                 raw_window_handle::Win32WindowHandle::new(
-                    NonZeroIsize::new(hwnd.0 as isize).expect("hwnd is not null"),
+                    NonZeroIsize::new(hwnd.0 as isize)
+                        .ok_or_else(|| anyhow::anyhow!("hwnd is null"))?,
                 ),
             ),
         })
-        .expect("create wgpu surface from HWND");
+        .map_err(|e| anyhow::anyhow!("create wgpu surface from HWND: {e}"))
+}
 
+/// 获取或懒初始化进程级共享 `SharedGpu`(#187),并为指定 `hwnd` 创建独立 `Surface`。
+/// 首个窗口创建唯一 `Instance` / `Adapter` / `Device` / `Queue` 并挂载 device-lost 回调;
+/// 后续窗口与 QuickTerminal 直接复用该 `SharedGpu`,仅创建各自 swapchain Surface。
+pub(super) unsafe fn init_window_gpu(hwnd: HWND) -> anyhow::Result<WindowGpu> {
     let mut rect = RECT::default();
-    GetClientRect(hwnd, &mut rect).expect("GetClientRect");
+    GetClientRect(hwnd, &mut rect).map_err(|e| anyhow::anyhow!("GetClientRect failed: {e}"))?;
     let width = rect.right.max(1) as u32;
     let height = rect.bottom.max(1) as u32;
+    init_window_gpu_with_size(hwnd, width, height)
+}
 
-    let ctx = pollster::block_on(create_context(&instance, Some(&wgpu_surface)))
-        .expect("no usable GPU adapter (need DX12/WARP)");
+pub(super) unsafe fn init_window_gpu_with_size(
+    hwnd: HWND,
+    width: u32,
+    height: u32,
+) -> anyhow::Result<WindowGpu> {
+    let mut shared_guard = SHARED_GPU.lock().unwrap_or_else(|e| e.into_inner());
+    let cur_epoch = GPU_LOST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let (shared, wgpu_surface) = if let Some((epoch, existing)) = shared_guard.as_ref()
+        && *epoch == cur_epoch
+    {
+        let shared = Arc::clone(existing);
+        drop(shared_guard);
+        let surface = create_surface_for_hwnd(shared.instance(), hwnd)?;
+        (shared, surface)
+    } else {
+        // 首次启动或 device-lost 后由首个到达窗口重建进程级 SharedGpu
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let surface = create_surface_for_hwnd(&instance, hwnd)?;
+        let ctx = pollster::block_on(create_context(&instance, Some(&surface)))?;
+        // device lost 回调(M5b/T2 + #187):无锁递增纪元号,不碰互斥量,避免回调线程死锁;
+        // 每个存活窗口在下次 draw_frame 时对比 epoch 独立重建各自 Surface + Renderer。
+        ctx.device.set_device_lost_callback(|reason, msg| {
+            GPU_LOST_EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            eprintln!("[gpu] device lost: {reason:?} {msg}");
+        });
+        let err_handler: std::sync::Arc<dyn wgpu::UncapturedErrorHandler> =
+            std::sync::Arc::new(|e: wgpu::Error| eprintln!("[wgpu] uncaptured error: {e}"));
+        ctx.device.on_uncaptured_error(err_handler);
+        let shared = Arc::new(SharedGpu::new(instance, ctx));
+        *shared_guard = Some((cur_epoch, Arc::clone(&shared)));
+        drop(shared_guard);
+        (shared, surface)
+    };
+
+    let ctx = shared.context().clone();
     let mut config = wgpu_surface
-        .get_default_config(&ctx.adapter, width, height)
-        .expect("surface unsupported by adapter");
+        .get_default_config(&ctx.adapter, width.max(1), height.max(1))
+        .ok_or_else(|| anyhow::anyhow!("surface unsupported by adapter"))?;
     if config.format.is_srgb() {
         let caps = wgpu_surface.get_capabilities(&ctx.adapter);
         config.format = caps
@@ -71,20 +112,13 @@ pub(super) unsafe fn init_window_gpu(hwnd: HWND) -> anyhow::Result<WindowGpu> {
             .iter()
             .copied()
             .find(|f| !f.is_srgb())
-            .expect("no non-srgb surface format");
+            .ok_or_else(|| anyhow::anyhow!("no non-srgb surface format"))?;
     }
     wgpu_surface.configure(&ctx.device, &config);
-    // device lost 双钩子(M5b/T2):丢失置静态标志(回调可能在 wgpu 内部
-    // 线程),draw_frame 入口重建;未捕获错误记档(验证层报错有日志可查)
-    ctx.device.set_device_lost_callback(|reason, msg| {
-        GPU_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
-        eprintln!("[gpu] device lost: {reason:?} {msg}");
-    });
-    let err_handler: std::sync::Arc<dyn wgpu::UncapturedErrorHandler> =
-        std::sync::Arc::new(|e: wgpu::Error| eprintln!("[wgpu] uncaptured error: {e}"));
-    ctx.device.on_uncaptured_error(err_handler);
-    let renderer = Renderer::new(&ctx, config.format)?;
+    let renderer = Renderer::new_shared(&shared, config.format)?;
     Ok(WindowGpu {
+        _shared: shared,
+        epoch: cur_epoch,
         ctx,
         renderer,
         wgpu_surface,
@@ -92,9 +126,8 @@ pub(super) unsafe fn init_window_gpu(hwnd: HWND) -> anyhow::Result<WindowGpu> {
     })
 }
 
-/// device lost 后整套重建 GPU 资源(M5b/T2)。旧 WindowGpu 先 drop(旧
-/// surface 归旧设备);新链按当前客户区尺寸重配。tab 侧不动——图集重传
-/// 由 renderer_atlas_revision 重置驱动(与热重载同机制)。
+/// device lost 后重建当前窗口的 GPU 渲染链(M5b/T2 + #187)。
+/// 首个检测到 epoch 变化的窗口重建共享 Device,其余窗口自动复用新共享 Device。
 fn rebuild_gpu_after_loss() {
     eprintln!("[gpu] device lost —— 重建渲染链");
     let Some(hwnd_raw) = SHARED_HWND.with(|s| s.borrow().clone()) else {
@@ -109,7 +142,6 @@ fn rebuild_gpu_after_loss() {
             Ok(gpu) => gpu,
             Err(error) => {
                 eprintln!("GPU atlas rebuild deferred: {error}");
-                GPU_LOST.store(true, std::sync::atomic::Ordering::SeqCst);
                 return;
             }
         };
@@ -192,9 +224,14 @@ pub(super) fn frame_sched(
 pub(super) fn draw_frame() {
     // 帧节拍锚点:合帧兜底与 PerfDebug 都以"上次绘帧"为基准
     LAST_FRAME.with(|f| f.set(Some(std::time::Instant::now())));
-    // device lost 重建(M5b/T2):下一帧发现丢失即整套重造(实例、适配
-    // 器、surface、renderer),全部 tab 图集修订重置强制重传 + force_full。
-    if GPU_LOST.swap(false, std::sync::atomic::Ordering::SeqCst) {
+    // device lost 重建(M5b/T2 + #187):对比共享纪元号,每个存活窗口独立发现并重建。
+    let cur_epoch = GPU_LOST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    let needs_rebuild = GPU.with(|g| {
+        g.borrow()
+            .as_ref()
+            .is_some_and(|gpu| gpu.epoch != cur_epoch)
+    });
+    if needs_rebuild {
         rebuild_gpu_after_loss();
     }
     // 条高先取(动态:单标签隐藏第二行;取值含 TABS 借用,须在 guard 外)

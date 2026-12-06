@@ -16,7 +16,7 @@ use mica_core::{
 };
 use mica_render::font::dwrite::DwriteRouter;
 use mica_render::frame::{build_rows, repack_into};
-use mica_render::pipeline::{Renderer, create_context};
+use mica_render::pipeline::{Renderer, SharedGpu};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
@@ -39,6 +39,8 @@ use crate::app::Terminal;
 struct QtState {
     terminal: Terminal,
     wake_hwnd: crate::app::SharedHwnd,
+    _shared_gpu: Arc<SharedGpu>,
+    gpu_epoch: u64,
     renderer: Renderer,
     wgpu_surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -147,40 +149,17 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
     let palette = crate::app::current_palette();
     super::window::apply_theme_chrome(hwnd_qt, &palette);
 
-    // wgpu surface + renderer(独立于主窗;display handle 与主窗同款——
-    // wgpu 30 在 DX12 后端要求显式 display handle,None 会 MissingDisplayHandle)
-    let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let wgpu_surface: wgpu::Surface<'static> = instance
-        .create_surface_unsafe(wgpu::SurfaceTargetUnsafe::RawHandle {
-            raw_display_handle: Some(raw_window_handle::RawDisplayHandle::Windows(
-                raw_window_handle::WindowsDisplayHandle::new(),
-            )),
-            raw_window_handle: raw_window_handle::RawWindowHandle::Win32(
-                raw_window_handle::Win32WindowHandle::new(
-                    std::num::NonZeroIsize::new(hwnd_qt.0 as isize).expect("hwnd"),
-                ),
-            ),
-        })
-        .inspect_err(|e| eprintln!("quickterm: surface 失败 {e:?},QT 禁用"))
-        .map_err(|_| ())?;
-    let ctx = pollster::block_on(create_context(&instance, Some(&wgpu_surface)))
-        .inspect_err(|e| eprintln!("quickterm: GPU 上下文失败 {e:?},QT 禁用"))
-        .map_err(|_| ())?;
-    let mut config = wgpu_surface
-        .get_default_config(&ctx.adapter, w_px as u32, h_px as u32)
-        .ok_or(())?; // Option:get_default_config 失败仅记日志走降级
-    if config.format.is_srgb() {
-        let caps = wgpu_surface.get_capabilities(&ctx.adapter);
-        config.format = caps
-            .formats
-            .iter()
-            .copied()
-            .find(|f| !f.is_srgb())
-            .expect("non-srgb");
-    }
-    wgpu_surface.configure(&ctx.device, &config);
-    let mut renderer = Renderer::new(&ctx, config.format)
-        .inspect_err(|e| eprintln!("quickterm: atlas quota failed {e}, QT disabled"))
+    // 共享进程级 wgpu::Instance / Device / RenderPipeline 与 GPU 图集池(#187),
+    // QuickTerminal 仅创建自己的 swapchain Surface + Renderer。
+    let super::WindowGpu {
+        _shared: shared_gpu,
+        epoch: gpu_epoch,
+        ctx: _,
+        mut renderer,
+        wgpu_surface,
+        config,
+    } = super::render::init_window_gpu_with_size(hwnd_qt, w_px as u32, h_px as u32)
+        .inspect_err(|e| eprintln!("quickterm: GPU 初始化失败 {e:?},QT 禁用"))
         .map_err(|_| ())?;
     renderer.set_clear_color(&palette);
 
@@ -279,6 +258,8 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
         *q.borrow_mut() = Some(QtState {
             terminal,
             wake_hwnd,
+            _shared_gpu: shared_gpu,
+            gpu_epoch,
             renderer,
             wgpu_surface,
             config,
@@ -376,6 +357,8 @@ pub fn forget_state() {
         let QtState {
             terminal,
             wake_hwnd,
+            _shared_gpu,
+            gpu_epoch: _,
             renderer,
             wgpu_surface,
             config,
@@ -906,6 +889,26 @@ pub(super) fn reload_appearance(settings: &Settings) {
 
 fn qt_draw(st: &mut QtState) {
     QT_LAST_FRAME.with(|f| f.set(Some(std::time::Instant::now())));
+    // #187 device-lost 跨窗同步:共享 Device 丢失后 QT 独立重建 Surface + Renderer
+    let cur_epoch = super::GPU_LOST_EPOCH.load(std::sync::atomic::Ordering::SeqCst);
+    if st.gpu_epoch != cur_epoch {
+        let raw = QT_HWND.with(|c| c.get());
+        if raw != 0 {
+            let hwnd = HWND(raw as _);
+            // SAFETY: hwnd 为当前线程拥有的存活 QT 窗口
+            if let Ok(gpu) = unsafe {
+                super::render::init_window_gpu_with_size(hwnd, st.config.width, st.config.height)
+            } {
+                st._shared_gpu = gpu._shared;
+                st.gpu_epoch = gpu.epoch;
+                st.renderer = gpu.renderer;
+                st.renderer.set_clear_color(&st.terminal.palette);
+                st.wgpu_surface = gpu.wgpu_surface;
+                st.config = gpu.config;
+                st.terminal.force_full = true;
+            }
+        }
+    }
     #[cfg(test)]
     tests::DRAW_COUNT.with(|n| n.set(n.get() + 1));
     let t = &mut st.terminal;
