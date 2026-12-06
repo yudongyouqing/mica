@@ -152,9 +152,8 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
     // 共享进程级 wgpu::Instance / Device / RenderPipeline 与 GPU 图集池(#187),
     // QuickTerminal 仅创建自己的 swapchain Surface + Renderer。
     let super::WindowGpu {
-        _shared: shared_gpu,
+        shared: shared_gpu,
         epoch: gpu_epoch,
-        ctx: _,
         mut renderer,
         wgpu_surface,
         config,
@@ -899,7 +898,7 @@ fn qt_draw(st: &mut QtState) {
             if let Ok(gpu) = unsafe {
                 super::render::init_window_gpu_with_size(hwnd, st.config.width, st.config.height)
             } {
-                st._shared_gpu = gpu._shared;
+                st._shared_gpu = gpu.shared;
                 st.gpu_epoch = gpu.epoch;
                 st.renderer = gpu.renderer;
                 st.renderer.set_clear_color(&st.terminal.palette);

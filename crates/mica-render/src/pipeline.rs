@@ -692,6 +692,11 @@ pub struct SharedGpu {
     >,
     atlas_pool: std::sync::Arc<std::sync::Mutex<SharedAtlasPool>>,
     atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
+    /// Coordinates multi-window `Queue` submissions (read lock, concurrent) with
+    /// `Surface::configure` (write lock, exclusive). `wgpu-core` requires the shared
+    /// device queue to drain to `QueueEmpty` during `Surface::configure`; without this
+    /// gate a sibling window submitting concurrently triggers `GpuWaitTimeout`.
+    queue_gate: std::sync::Arc<std::sync::RwLock<()>>,
 }
 
 impl SharedGpu {
@@ -712,7 +717,19 @@ impl SharedGpu {
                 atlas_budget.clone(),
             ))),
             atlas_budget,
+            queue_gate: std::sync::Arc::new(std::sync::RwLock::new(())),
         }
+    }
+
+    /// Configure a window's swapchain surface exclusively against concurrent sibling-window
+    /// queue submissions so `wgpu-core`'s wait-for-idle never races into `GpuWaitTimeout`.
+    pub fn configure_surface(
+        &self,
+        surface: &wgpu::Surface<'_>,
+        config: &wgpu::SurfaceConfiguration,
+    ) {
+        let _exclusive = self.queue_gate.write().unwrap_or_else(|e| e.into_inner());
+        surface.configure(&self.ctx.device, config);
     }
 
     pub fn instance(&self) -> &wgpu::Instance {
@@ -749,6 +766,7 @@ impl SharedGpu {
     }
 
     fn pipeline_for(&self, format: wgpu::TextureFormat) -> std::sync::Arc<SharedPipeline> {
+        let _shared_q = self.queue_gate.read().unwrap_or_else(|e| e.into_inner());
         let mut guard = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .entry(format)
@@ -860,6 +878,8 @@ pub struct Renderer {
     /// Optional process-wide GPU atlas pool (`Some` for [`Renderer::new_shared`],
     /// `None` for standalone [`Renderer::new`]).
     shared_pool: Option<std::sync::Arc<std::sync::Mutex<SharedAtlasPool>>>,
+    /// Shared queue/configure coordinator (`Some` for [`Renderer::new_shared`]).
+    queue_gate: Option<std::sync::Arc<std::sync::RwLock<()>>>,
     /// Per-window bind groups referencing textures owned by `shared_pool`,
     /// keyed by `atlas.identity()` and validated against `SharedAtlasTextures::epoch`.
     shared_bind_groups: std::collections::HashMap<u64, (u64, wgpu::BindGroup)>,
@@ -1026,6 +1046,7 @@ impl Renderer {
             shared.context(),
             shared_pipeline,
             Some(shared.atlas_pool.clone()),
+            Some(shared.queue_gate.clone()),
             shared.atlas_budget.clone(),
             crate::font::atlas::WINDOW_GPU_ATLAS_BYTES,
             retirement_slots(),
@@ -1054,6 +1075,7 @@ impl Renderer {
             ctx,
             shared_pipeline,
             None,
+            None,
             atlas_budget,
             window_limit,
             slots,
@@ -1064,6 +1086,7 @@ impl Renderer {
         ctx: &GpuContext,
         shared_pipeline: std::sync::Arc<SharedPipeline>,
         shared_pool: Option<std::sync::Arc<std::sync::Mutex<SharedAtlasPool>>>,
+        queue_gate: Option<std::sync::Arc<std::sync::RwLock<()>>>,
         atlas_budget: std::sync::Arc<crate::font::atlas::ByteBudget>,
         window_limit: usize,
         slots: std::sync::Arc<crate::font::atlas::ByteBudget>,
@@ -1108,25 +1131,31 @@ impl Renderer {
             usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
             view_formats: &[],
         });
-        ctx.queue.write_texture(
-            fallback_texture.as_image_copy(),
-            &[255u8],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(1),
-                rows_per_image: Some(1),
-            },
-            wgpu::Extent3d {
-                width: 1,
-                height: 1,
-                depth_or_array_layers: 1,
-            },
-        );
+        {
+            let _shared_q = queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+            ctx.queue.write_texture(
+                fallback_texture.as_image_copy(),
+                &[255u8],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(1),
+                    rows_per_image: Some(1),
+                },
+                wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
         Ok(Self {
             device: ctx.device.clone(),
             queue: ctx.queue.clone(),
             shared_pipeline,
             shared_pool,
+            queue_gate,
             shared_bind_groups: std::collections::HashMap::new(),
             active_shared_textures: None,
             bind_group: None,
@@ -1180,6 +1209,10 @@ impl Renderer {
         self.bind_group = None;
         self.bound_atlas_key = None;
         if let Some(pool) = self.shared_pool.as_ref() {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             pool.lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .sweep_dead(&self.queue);
@@ -1190,6 +1223,10 @@ impl Renderer {
         if let Some(permit) = self._fallback_permit.take() {
             let window_permit = self._fallback_window_permit.take();
             let texture = self.fallback_texture.clone();
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             self.queue.submit([]);
             self.queue.on_submitted_work_done(move || {
                 texture.destroy();
@@ -1600,10 +1637,15 @@ impl Renderer {
         self.bind_group = None;
         self.bound_atlas_key = None;
 
-        let synced =
+        let synced = {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             pool.lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .sync(&self.device, &self.queue, atlas);
+                .sync(&self.device, &self.queue, atlas)
+        };
         let Some((textures, delta)) = synced else {
             if !self.atlas_degraded
                 && self
@@ -1775,16 +1817,22 @@ impl Renderer {
             view_formats: &[],
         });
         // wgpu::Queue::write_texture 接受紧凑行步长,无需额外复制补齐
-        self.queue.write_texture(
-            texture.as_image_copy(),
-            rgba.as_raw(),
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w * 4),
-                rows_per_image: Some(h),
-            },
-            size,
-        );
+        {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+            self.queue.write_texture(
+                texture.as_image_copy(),
+                rgba.as_raw(),
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(h),
+                },
+                size,
+            );
+        }
         self.bg_texture = Some(texture.clone());
         self.bg_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
         self.bg_param = [opacity.clamp(0.0, 1.0), w as f32, h as f32, 0.0];
@@ -1845,6 +1893,10 @@ impl Renderer {
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             // 表面过期/丢失:重新 configure,下一帧恢复
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
+                let _exclusive = self
+                    .queue_gate
+                    .as_ref()
+                    .map(|g| g.write().unwrap_or_else(|e| e.into_inner()));
                 surface.configure(&self.device, config);
                 return false;
             }
@@ -1976,6 +2028,10 @@ impl Renderer {
             return;
         }
         let (vp_w, vp_h) = self.frame_extent;
+        let _shared_q = self
+            .queue_gate
+            .as_ref()
+            .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
         self.queue
             .write_buffer(&self.globals_buf, 0, &self.frame_globals);
         if !self.frame_instances.is_empty() {
@@ -2059,6 +2115,10 @@ impl Renderer {
             return;
         };
         if !target.cleared {
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2086,6 +2146,10 @@ impl Renderer {
         }
         if let Some(frame) = target.present.take() {
             // wgpu 30:present 移到了 Queue 上
+            let _shared_q = self
+                .queue_gate
+                .as_ref()
+                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
             self.queue.present(frame);
         }
     }

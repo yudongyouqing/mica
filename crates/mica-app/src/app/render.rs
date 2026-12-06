@@ -114,12 +114,11 @@ pub(super) unsafe fn init_window_gpu_with_size(
             .find(|f| !f.is_srgb())
             .ok_or_else(|| anyhow::anyhow!("no non-srgb surface format"))?;
     }
-    wgpu_surface.configure(&ctx.device, &config);
+    shared.configure_surface(&wgpu_surface, &config);
     let renderer = Renderer::new_shared(&shared, config.format)?;
     Ok(WindowGpu {
-        _shared: shared,
+        shared,
         epoch: cur_epoch,
-        ctx,
         renderer,
         wgpu_surface,
         config,

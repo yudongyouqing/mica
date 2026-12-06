@@ -308,9 +308,8 @@ static WINDOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 /// 窗口级 GPU 资源(T7 + #187):`shared` 为进程级共享 Device/Pipeline/图集池;
 /// 每窗仅持有轻量级 `wgpu_surface` + `config` + `renderer`(独立 globals/instance 缓冲)。
 struct WindowGpu {
-    _shared: Arc<SharedGpu>,
+    shared: Arc<SharedGpu>,
     epoch: u64,
-    ctx: mica_render::pipeline::GpuContext,
     renderer: Renderer,
     wgpu_surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
@@ -1592,7 +1591,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 {
                     gpu.config.width = width;
                     gpu.config.height = height;
-                    gpu.wgpu_surface.configure(&gpu.ctx.device, &gpu.config);
+                    gpu.shared.configure_surface(&gpu.wgpu_surface, &gpu.config);
                     resized = true;
                 }
             });
