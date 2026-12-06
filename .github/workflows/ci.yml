@@ -81,6 +81,12 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Fetch official Microsoft ConPTY runtime
+        shell: pwsh
+        run: |
+          pwsh -File scripts/fetch-conpty.ps1 -OutDir target/conpty -Arch x64
+          $conptyDir = (Resolve-Path target/conpty).Path
+          "MICA_CONPTY_DIR=$conptyDir" >> $env:GITHUB_ENV
       - name: Build MSI
         run: |
           cargo install cargo-wix --locked
