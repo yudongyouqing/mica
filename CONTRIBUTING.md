@@ -24,7 +24,7 @@ cargo run --bin mica            # 运行(需要 Windows;其他平台是 stub)
 | `mica-render` | 字形图集、颜色、grid → GPU(wgpu) | **只认 grid,不认窗口** |
 | `mica-app` | Win32 窗口壳、输入路由、系统集成 | **最薄**,不含终端逻辑 |
 
-设计全文见 `docs/superpowers/specs/`(决策依据)。
+活跃架构预研与演进 ADR 见 [`docs/superpowers/research/`](docs/superpowers/research/)。
 
 ## 硬规则
 
@@ -42,7 +42,7 @@ cargo run --bin mica            # 运行(需要 Windows;其他平台是 stub)
 
 ## 声明的边界(不是 bug)
 
-项目当前有意的阶段性边界（如 ConPTY 协议透传边界、DirectWrite 轻量连字范围、整窗分层透明等）集中记录在仓库根目录的 [`CLAUDE.md`](CLAUDE.md)「当前边界」小节，提交涉及这些边界的改动前请先开 issue 讨论。
+项目当前有意的阶段性边界（如 ConPTY 协议透传边界、整窗分层透明、默认终端注册等）集中记录在仓库根目录的 [`CLAUDE.md`](CLAUDE.md)，提交涉及这些边界的改动前请先开 issue 讨论。
 
 ## License
 
