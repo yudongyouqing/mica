@@ -21,8 +21,8 @@ use crate::protocol::{
     MicaDomainState, MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressState,
     PROTOCOL_VERSION, PaneCloseParams, PaneCloseReason, PaneFocusParams, PaneListParams,
     PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams, RpcEvent,
-    RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams, SpawnMode,
-    SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
+    RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams, ShutdownParams,
+    SpawnMode, SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
 };
 use crate::screen::ScreenSubState;
 use crate::snapshot::{self, SessionSnapshot};
@@ -397,9 +397,52 @@ impl RunningServer {
             .suppress_native_toast_active()
     }
 
-    /// Gracefully shut down the server, signaling all panes and broadcasting `server_shutdown`.
-    pub fn shutdown(&mut self) {
-        shutdown_all_panes(&self.state, &self.stop);
+    /// Read-only snapshot of all currently live panes (used by native tray hosts).
+    pub fn list_panes(&self) -> Vec<MicaPaneInfo> {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panes
+            .values()
+            .map(ManagedPane::info)
+            .collect()
+    }
+
+    /// Close all non-Conflux panes while preserving every `owner == Conflux` session.
+    pub fn close_non_conflux_panes(&self) -> usize {
+        close_non_conflux_inner(&self.state)
+    }
+
+    /// Focus an attached GUI window (optionally targeting `pane_id`), or invoke the configured
+    /// GUI launcher when no GUI client is currently attached.
+    pub fn focus_or_launch_gui(&self, pane_id: Option<u64>) -> io::Result<()> {
+        let launcher_info = {
+            let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.gui_clients.is_empty() {
+                if let Some(pid) = pane_id.or_else(|| guard.panes.keys().next().copied()) {
+                    guard.broadcast_gui(MuxToGui::FocusPane { pane_id: pid });
+                }
+                return Ok(());
+            }
+            guard
+                .gui_launcher
+                .clone()
+                .map(|l| (l, guard.ctl_endpoint.clone()))
+        };
+        if let Some((launcher, ctl_ep)) = launcher_info {
+            launcher(pane_id, &ctl_ep)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no GUI launcher configured",
+            ))
+        }
+    }
+
+    /// Gracefully shut down the server with an optional `SIGINT` grace period (ms),
+    /// then force-kill remaining children and broadcast `pane_closed(reason="server_shutdown")`.
+    pub fn shutdown_graceful(&mut self, graceful_ms: u64) {
+        shutdown_all_panes_graceful(&self.state, &self.stop, graceful_ms);
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
@@ -409,6 +452,11 @@ impl RunningServer {
         if let Some(t) = self.ticker_thread.take() {
             let _ = t.join();
         }
+    }
+
+    /// Gracefully shut down the server immediately, signaling all panes and broadcasting `server_shutdown`.
+    pub fn shutdown(&mut self) {
+        self.shutdown_graceful(0);
     }
 
     /// Block until the server stops (e.g., via `server.shutdown` or 30s zero-pane auto-exit).
@@ -627,16 +675,77 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
     }
 }
 
-fn shutdown_all_panes(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>) {
+fn close_non_conflux_inner(state: &Arc<Mutex<ServerState>>) -> usize {
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.shutting_down && stop.load(Ordering::Acquire) {
-        return;
+    let targets: Vec<u64> = guard
+        .panes
+        .iter()
+        .filter_map(|(&id, p)| (p.owner != MicaPaneOwner::Conflux).then_some(id))
+        .collect();
+    let count = targets.len();
+    for pid in targets {
+        if let Some(mut pane) = guard.panes.remove(&pid) {
+            let _ = pane.writer.write(b"\x03");
+            pane.session.kill_child();
+            for client in guard.clients.values_mut() {
+                client.screen_subs.remove(&pid);
+            }
+            guard.emit(
+                "pane_closed",
+                serde_json::json!({
+                    "pane_id": pid,
+                    "reason": PaneCloseReason::UserClosed,
+                }),
+            );
+            guard.broadcast_gui(MuxToGui::PaneClosed {
+                pane_id: pid,
+                reason: "user_closed".into(),
+            });
+        }
     }
-    guard.shutting_down = true;
-    // Send graceful SIGINT (\x03) to all running panes first.
-    for pane in guard.panes.values() {
-        let _ = pane.writer.write(b"\x03");
+    guard.update_idle_tracker();
+    count
+}
+
+fn shutdown_all_panes_graceful(
+    state: &Arc<Mutex<ServerState>>,
+    stop: &Arc<AtomicBool>,
+    graceful_ms: u64,
+) {
+    let has_panes = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.shutting_down && stop.load(Ordering::Acquire) {
+            return;
+        }
+        guard.shutting_down = true;
+        // Phase 1: send graceful SIGINT (\x03) to every live pane.
+        for pane in guard.panes.values() {
+            let _ = pane.writer.write(b"\x03");
+        }
+        !guard.panes.is_empty()
+    };
+
+    // Phase 2: wait up to `graceful_ms` (capped at 5s) for children to exit cleanly.
+    let wait_ms = graceful_ms.min(5000);
+    if has_panes && wait_ms > 0 {
+        let deadline = Instant::now() + Duration::from_millis(wait_ms);
+        while Instant::now() < deadline {
+            let all_exited = {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .panes
+                    .values_mut()
+                    .all(|p| p.exited.is_some() || matches!(p.session.try_wait(), Ok(Some(_))))
+            };
+            if all_exited {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
     }
+
+    // Phase 3: force-kill any remaining panes & broadcast `pane_closed(server_shutdown)`.
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let pane_ids: Vec<u64> = guard.panes.keys().copied().collect();
     for pid in pane_ids {
         if let Some(mut pane) = guard.panes.remove(&pid) {
@@ -1031,8 +1140,13 @@ fn handle_request(
         "pane.set_title" => handle_set_title(req, state),
         "pane.set_metadata" => handle_set_metadata(req, state),
         "events.subscribe" => handle_events_subscribe(client_id, req, state, client_tx),
+        "server.close_non_conflux" => {
+            let closed = close_non_conflux_inner(state);
+            RpcResponse::ok(req.id, serde_json::json!({ "closed": closed }))
+        }
         "server.shutdown" => {
-            shutdown_all_panes(state, stop);
+            let params: ShutdownParams = serde_json::from_value(req.params).unwrap_or_default();
+            shutdown_all_panes_graceful(state, stop, params.graceful_ms.unwrap_or(0));
             RpcResponse::ok(req.id, serde_json::json!({ "shutting_down": true }))
         }
         other => RpcResponse::err(

@@ -327,7 +327,7 @@ fn run_serve(socket: Option<String>, idle_grace_secs: Option<u64>) -> i32 {
     }
     match mica_mux::server::start(cfg) {
         Ok(running) => {
-            running.wait();
+            crate::mux_tray::run_with_tray(running);
             0
         }
         Err(e) => {

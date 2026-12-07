@@ -553,3 +553,133 @@ fn zero_pane_idle_grace_auto_exits_daemon() {
         "server did not auto-exit after 0-pane grace period"
     );
 }
+
+#[test]
+fn close_non_conflux_preserves_conflux_and_graceful_shutdown_broadcasts_server_shutdown() {
+    let ep = unique_endpoint("tray-safety");
+    let srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+
+    let mut conflux = MuxClient::connect(&ep).expect("connect conflux");
+    assert!(conflux.hello("conflux", false).expect("hello").ok);
+    assert!(
+        conflux
+            .call(
+                "events.subscribe",
+                json!({ "events": ["pane_closed"] }),
+                Duration::from_secs(3),
+            )
+            .expect("subscribe")
+            .ok
+    );
+
+    // Spawn 1 Conflux-owned pane and 1 User-owned pane.
+    let cf_pane: MicaPaneInfo = serde_json::from_value(
+        conflux
+            .call(
+                "pane.spawn",
+                json!({
+                    "mode": "headless",
+                    "argv": interactive_shell_argv(),
+                    "owner": "conflux",
+                }),
+                Duration::from_secs(5),
+            )
+            .expect("spawn conflux")
+            .result
+            .unwrap(),
+    )
+    .expect("parse cf pane");
+    let user_pane: MicaPaneInfo = serde_json::from_value(
+        conflux
+            .call(
+                "pane.spawn",
+                json!({
+                    "mode": "headless",
+                    "argv": interactive_shell_argv(),
+                    "owner": "user",
+                }),
+                Duration::from_secs(5),
+            )
+            .expect("spawn user")
+            .result
+            .unwrap(),
+    )
+    .expect("parse user pane");
+
+    // 1) "Close non-Conflux only" closes ONLY user_pane and keeps cf_pane alive.
+    let close_non_cf = conflux
+        .call(
+            "server.close_non_conflux",
+            json!({}),
+            Duration::from_secs(3),
+        )
+        .expect("close_non_conflux");
+    assert!(close_non_cf.ok);
+    assert_eq!(close_non_cf.result.unwrap()["closed"], json!(1));
+
+    let remaining: Vec<MicaPaneInfo> = serde_json::from_value(
+        conflux
+            .call("pane.list", json!({}), Duration::from_secs(3))
+            .expect("pane.list")
+            .result
+            .unwrap(),
+    )
+    .expect("parse remaining");
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].pane_id, cf_pane.pane_id);
+
+    // Verify user_pane emitted pane_closed(user_closed).
+    let mut saw_user_closed = false;
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Some(ev) = conflux.recv_event(Duration::from_millis(150)).expect("ev")
+            && ev.event == "pane_closed"
+            && ev.data["pane_id"] == json!(user_pane.pane_id)
+            && ev.data["reason"] == json!("user_closed")
+        {
+            saw_user_closed = true;
+            break;
+        }
+    }
+    assert!(
+        saw_user_closed,
+        "expected pane_closed(user_closed) for user pane"
+    );
+
+    // 2) Graceful shutdown sends SIGINT, kills remaining cf_pane, and broadcasts server_shutdown.
+    let mut ctl2 = MuxClient::connect(&ep).expect("connect ctl2");
+    assert!(ctl2.hello("tray", false).expect("hello").ok);
+    let _ = ctl2.call(
+        "server.shutdown",
+        json!({ "graceful_ms": 150 }),
+        Duration::from_secs(5),
+    );
+
+    let mut saw_server_shutdown = false;
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if let Some(ev) = conflux.recv_event(Duration::from_millis(200)).expect("ev")
+            && ev.event == "pane_closed"
+            && ev.data["pane_id"] == json!(cf_pane.pane_id)
+            && ev.data["reason"] == json!("server_shutdown")
+        {
+            saw_server_shutdown = true;
+            break;
+        }
+    }
+    assert!(
+        saw_server_shutdown,
+        "graceful server shutdown must broadcast pane_closed(server_shutdown) before EOF"
+    );
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !srv.is_stopped() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(srv.is_stopped());
+}
