@@ -16,6 +16,7 @@ impl<R> TabState<R> {
                 let Terminal {
                     term,
                     pane_id,
+                    mux_backed,
                     initial_cwd,
                     extra_env,
                     badge,
@@ -48,6 +49,7 @@ impl<R> TabState<R> {
                     terminal: Terminal {
                         term,
                         pane_id,
+                        mux_backed,
                         initial_cwd,
                         extra_env,
                         badge,

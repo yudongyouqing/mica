@@ -35,7 +35,11 @@ pub fn handle_cli() -> i32 {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let is_detached_mux_serve = args.first().map(String::as_str) == Some("mux")
         && args.get(1).map(String::as_str) == Some("serve");
-    if args.first().is_some_and(|arg| arg != "--multi") && !is_detached_mux_serve {
+    let is_gui_flag = matches!(
+        args.first().map(String::as_str),
+        Some("--multi" | "--attach-mux")
+    );
+    if !args.is_empty() && !is_gui_flag && !is_detached_mux_serve {
         attach_cli_console();
     }
     match args.first().map(String::as_str) {
@@ -59,7 +63,7 @@ mica resize-pane [--pane=ID] (--direction left|right|up|down [--delta 0.05] | --
 mica swap-pane [--pane=ID] [--with PANE_ID] [--json]\n\
 mica break-pane [--pane=ID] [--json]\n\
 mica watch [--pane=ID] [--events exit,cwd,prompt,title,badge,lifecycle]\n\
-mica mux (endpoint|status|start|kill-server) [--json] [--daemon]\n\
+mica mux (endpoint|status|start|attach|kill-server) [--json] [--daemon]\n\
 mica wsl [distro] | list-profiles | +show-config --default | +validate-config | +config-ui"
             );
             0
@@ -182,6 +186,11 @@ mica wsl [distro] | list-profiles | +show-config --default | +validate-config | 
             app::run();
             0
         }
+        Some("--attach-mux") => {
+            let focus_pane_id = args.get(1).and_then(|s| s.parse::<u64>().ok());
+            app::run_attach_mux(focus_pane_id);
+            0
+        }
         Some(other) => {
             eprintln!(
                 "mica [new-tab [profile] | new-window | wsl [distro] | list-profiles]
@@ -243,7 +252,11 @@ fn run_control(mut request: mica_core::ipc::IpcRequest, json: bool) -> i32 {
             start_instance(&request)
         }
         Err(IpcError::NoInstance) if request.op == "activate" => {
-            app::run();
+            if mica_mux::transport::probe_running(&mica_mux::endpoint::ctl_endpoint()) {
+                app::run_attach_mux(None);
+            } else {
+                app::run();
+            }
             return 0;
         }
         Err(error) => Err(error),

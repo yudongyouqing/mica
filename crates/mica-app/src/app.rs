@@ -69,6 +69,7 @@ const WM_APP_TRANSFER: u32 = 0x8004;
 const WM_APP_CLOSE_EMPTY: u32 = 0x8005;
 const WM_APP_DETACH_READY: u32 = 0x8006;
 const WM_APP_WINDOW_IPC: u32 = 0x8007;
+const WM_APP_MUX: u32 = 0x8008;
 /// watch/转发线程共持的窗口句柄哨兵,唯一语义是"窗口是否存活":退出序第一
 /// 步统一落 None,两个后台线程自此不再向窗口投递消息;Post 到死句柄本就无害,
 /// 纪律照守。存裸 isize 而非 HWND——windows-rs 的句柄包着 *mut c_void,不是
@@ -87,6 +88,7 @@ mod jumplist;
 #[cfg(test)]
 mod keyboard_tests;
 pub(crate) mod lifecycle;
+mod mux_bridge;
 pub mod orphan; // pub:tests 直入(真进程集成回归,T02)
 mod overlay;
 pub(crate) mod pty_bridge;
@@ -107,8 +109,8 @@ use render::*;
 use strip::*;
 pub(crate) use tabs::scaled_pt;
 use tabs::*;
-pub use window::run;
 use window::*;
+pub use window::{run, run_attach_mux};
 
 thread_local! {
     static GPU: RefCell<Option<WindowGpu>> = const { RefCell::new(None) };
@@ -371,6 +373,7 @@ pub(crate) use pty_bridge::{PtyBacklog, WriteQueue};
 pub(crate) struct Terminal<R = DwriteRouter> {
     term: Surface,
     pane_id: u64,
+    mux_backed: bool,
     initial_cwd: Option<String>,
     extra_env: std::collections::BTreeMap<String, String>,
     badge: Option<mica_core::ipc::PaneBadge>,
@@ -2154,6 +2157,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_APP_WINDOW_IPC => {
             window_ipc::drain(hwnd);
+            LRESULT(0)
+        }
+        WM_APP_MUX => {
+            mux_bridge::drain(hwnd);
             LRESULT(0)
         }
         WM_APP_IPC => {

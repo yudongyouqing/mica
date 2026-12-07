@@ -311,6 +311,9 @@ pub(super) fn clear_attention(t: &mut Terminal) -> bool {
         .is_some_and(|badge| badge.state == BadgeState::Attention && !badge.sticky)
     {
         t.badge = None;
+        if t.mux_backed {
+            super::mux_bridge::clear_attention(t.pane_id);
+        }
         events::publish(events::WatchEvent::BadgeChanged {
             pane_id: t.pane_id,
             badge: None,

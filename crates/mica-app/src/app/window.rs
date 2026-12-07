@@ -469,7 +469,18 @@ unsafe fn bootstrap_window(
     GPU.with(|g| *g.borrow_mut() = Some(gpu));
 
     if drop_at.is_none() {
-        if let Some(req) = INITIAL_REQUEST.with(|r| r.borrow_mut().take()) {
+        let mut hydrated_from_mux = false;
+        if let Some(focus_target) = ATTACH_MUX_TARGET.with(std::cell::Cell::take) {
+            match mux_bridge::attach(hwnd, Arc::clone(&hwnd_slot), focus_target) {
+                Ok(hydrated) => hydrated_from_mux = hydrated,
+                Err(e) => {
+                    eprintln!("[mux] attach failed, falling back to local tab: {e}");
+                }
+            }
+        }
+        if hydrated_from_mux {
+            // Tabs & splits already hydrated from mica-mux; skip blank default tab.
+        } else if let Some(req) = INITIAL_REQUEST.with(|r| r.borrow_mut().take()) {
             let allowed = INITIAL_DEADLINE.with(|d| {
                 d.get()
                     .is_none_or(|deadline| std::time::Instant::now() < deadline)
@@ -529,6 +540,13 @@ unsafe fn bootstrap_window(
     }
     window_ipc::mark_ready(hwnd);
     Some((hwnd, hwnd_slot))
+}
+
+/// Mode 2 GUI entry point: attaches this window to `mica-mux`'s binary GUI channel,
+/// hydrates any live panes & persisted layout snapshot, and optionally focuses `focus_pane_id`.
+pub fn run_attach_mux(focus_pane_id: Option<u64>) {
+    ATTACH_MUX_TARGET.with(|slot| slot.set(Some(focus_pane_id)));
+    run();
 }
 
 pub fn run() {
@@ -875,10 +893,20 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
     *hwnd_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     phase("step2: watcher 留存(进程级,副窗仍在时热重载继续)");
     phase("step5: reclaim terminals, leak only GPU");
+    let attached_mux = mux_bridge::is_attached();
+    if attached_mux {
+        // Mode 2 Window × Detach: save layout snapshot & disconnect GUI channel.
+        // NEVER kills panes and NEVER emits `pane_closed`.
+        mux_bridge::detach();
+    }
     let tabs = TABS.with(|tabs| std::mem::take(&mut *tabs.borrow_mut()));
     for tab in tabs {
         for pane in tab.panes {
-            lifecycle::close_terminal(pane.terminal);
+            if attached_mux && pane.terminal.mux_backed {
+                lifecycle::detach_terminal(pane.terminal);
+            } else {
+                lifecycle::close_terminal(pane.terminal);
+            }
         }
     }
     phase("step5a: terminals reclaimed");
@@ -901,6 +929,7 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
 }
 
 thread_local! {
+    static ATTACH_MUX_TARGET: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     static INITIAL_REQUEST: RefCell<Option<IpcRequest>> = const {RefCell::new(None)};
     static INITIAL_RESPONSE: RefCell<Option<IpcResponse>> = const {RefCell::new(None)};
     static INITIAL_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};

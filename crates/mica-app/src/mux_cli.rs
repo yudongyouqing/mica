@@ -31,6 +31,10 @@ pub(crate) enum MuxAction {
         socket: Option<String>,
         idle_grace_secs: Option<u64>,
     },
+    Attach {
+        pane_id: Option<u64>,
+        socket: Option<String>,
+    },
     KillServer {
         socket: Option<String>,
     },
@@ -117,6 +121,34 @@ pub(crate) fn parse_args(args: &[String]) -> Result<MuxAction, String> {
                 })
             }
         }
+        "attach" => {
+            let mut pane_id = None;
+            let mut socket = None;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--pane" => {
+                        i += 1;
+                        let raw = rest
+                            .get(i)
+                            .ok_or_else(|| "mica mux attach: --pane requires a value".to_owned())?;
+                        pane_id = Some(raw.parse::<u64>().map_err(|_| {
+                            "mica mux attach: --pane must be a positive integer".to_owned()
+                        })?);
+                    }
+                    "--socket" => {
+                        i += 1;
+                        let val = rest.get(i).ok_or_else(|| {
+                            "mica mux attach: --socket requires a value".to_owned()
+                        })?;
+                        socket = Some(val.clone());
+                    }
+                    other => return Err(format!("mica mux attach: unknown flag `{other}`")),
+                }
+                i += 1;
+            }
+            Ok(MuxAction::Attach { pane_id, socket })
+        }
         "kill-server" => {
             let mut socket = None;
             let mut i = 0;
@@ -177,6 +209,7 @@ pub(crate) fn run(args: &[String]) -> i32 {
             socket,
             idle_grace_secs,
         } => run_serve(socket, idle_grace_secs),
+        MuxAction::Attach { pane_id, socket } => run_attach(pane_id, socket),
         MuxAction::KillServer { socket } => run_kill_server(socket),
     }
 }
@@ -186,6 +219,7 @@ fn print_usage() {
         "mica mux endpoint [--json]\n\
 mica mux status [--json] [--socket PATH]\n\
 mica mux start [--daemon] [--socket PATH] [--idle-grace-secs N]\n\
+mica mux attach [--pane ID] [--socket PATH]\n\
 mica mux kill-server [--socket PATH]"
     );
 }
@@ -281,7 +315,10 @@ fn run_start(daemon: bool, socket: Option<String>, idle_grace_secs: Option<u64>)
 
 fn run_serve(socket: Option<String>, idle_grace_secs: Option<u64>) -> i32 {
     mica_core::pty::sanitize_conpty_host_path();
-    let mut cfg = MuxConfig::default();
+    let mut cfg = MuxConfig {
+        gui_launcher: Some(mica_mux::server::default_gui_launcher()),
+        ..MuxConfig::default()
+    };
     if let Some(ep) = socket {
         cfg.endpoint = ep;
     }
@@ -298,6 +335,24 @@ fn run_serve(socket: Option<String>, idle_grace_secs: Option<u64>) -> i32 {
             1
         }
     }
+}
+
+fn run_attach(pane_id: Option<u64>, socket: Option<String>) -> i32 {
+    if let Some(ref ep) = socket {
+        // SAFETY: invoked synchronously before starting the GUI thread.
+        unsafe {
+            std::env::set_var("MICA_MUX_SOCKET", ep);
+        }
+    }
+    let endpoint = socket.clone().unwrap_or_else(ctl_endpoint);
+    if !probe_running(&endpoint) {
+        let code = run_start(true, socket, None);
+        if code != 0 {
+            return code;
+        }
+    }
+    crate::app::run_attach_mux(pane_id);
+    0
 }
 
 fn run_kill_server(socket: Option<String>) -> i32 {
@@ -371,6 +426,19 @@ mod tests {
                 daemon: true,
                 socket: None,
                 idle_grace_secs: Some(45),
+            })
+        );
+        assert_eq!(
+            parse_args(&s(&[
+                "attach",
+                "--pane",
+                "42",
+                "--socket",
+                r"\\.\pipe\test"
+            ])),
+            Ok(MuxAction::Attach {
+                pane_id: Some(42),
+                socket: Some(r"\\.\pipe\test".into()),
             })
         );
         assert_eq!(
