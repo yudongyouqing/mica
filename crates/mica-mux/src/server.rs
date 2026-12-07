@@ -1379,6 +1379,7 @@ fn spawn_pty_reader_thread(
                 let new_cwd = pane.surface.cwd().map(str::to_owned);
                 let new_prompt = pane.surface.prompt_state();
                 let last_exit = pane.surface.last_exit_code().flatten();
+                let notifications = pane.surface.take_notifications();
                 let ps = pane.path_style;
 
                 let mut cwd_ev = None;
@@ -1404,11 +1405,45 @@ fn spawn_pty_reader_thread(
                     prompt_ev = Some((new_prompt, last_exit));
                 }
 
+                // Update pane attention badge from OSC 9/777 unless a sticky badge is pinned.
+                let mut notif_badge_update: Option<(String, Option<PaneBadge>)> = None;
+                if let Some(last_notif) = notifications.last() {
+                    let sticky = pane.badge.as_ref().is_some_and(|b| b.sticky);
+                    if !sticky {
+                        let summary = if !last_notif.title.is_empty() && !last_notif.body.is_empty()
+                        {
+                            format!("{}: {}", last_notif.title, last_notif.body)
+                        } else if !last_notif.body.is_empty() {
+                            last_notif.body.clone()
+                        } else {
+                            last_notif.title.clone()
+                        };
+                        let badge = PaneBadge::new(
+                            BadgeState::Attention,
+                            Some(summary.chars().take(64).collect()),
+                            false,
+                        );
+                        pane.badge = Some(badge.clone());
+                        let eff_title = pane
+                            .custom_title
+                            .clone()
+                            .unwrap_or_else(|| pane.title.clone());
+                        notif_badge_update = Some((eff_title, Some(badge)));
+                    }
+                }
+
                 if !guard.gui_clients.is_empty() {
                     guard.broadcast_gui(MuxToGui::PaneOutput {
                         pane_id,
                         bytes: chunk,
                     });
+                    if let Some((eff_title, badge)) = notif_badge_update.clone() {
+                        guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
+                            pane_id,
+                            title: eff_title,
+                            badge,
+                        });
+                    }
                 }
 
                 if let Some(cwd) = cwd_ev {
@@ -1436,6 +1471,27 @@ fn spawn_pty_reader_thread(
                             "last_exit_code": last_exit_code,
                         }),
                     );
+                }
+                if let Some((_, badge)) = notif_badge_update {
+                    guard.emit(
+                        "badge_changed",
+                        serde_json::json!({ "pane_id": pane_id, "badge": badge }),
+                    );
+                }
+                if !notifications.is_empty() {
+                    let suppressed = guard.suppress_native_toast_active();
+                    for n in notifications {
+                        guard.emit(
+                            "osc_notification",
+                            serde_json::json!({
+                                "pane_id": pane_id,
+                                "title": n.title,
+                                "body": n.body,
+                                "source": n.source.wire_str(),
+                                "native_toast_suppressed": suppressed,
+                            }),
+                        );
+                    }
                 }
             }
         })
