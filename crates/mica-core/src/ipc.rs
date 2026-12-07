@@ -194,6 +194,21 @@ pub struct IpcRequest {
     /// `set-title` 清除自定义标题,回落 shell/OSC 驱动标题
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_clear: Option<bool>,
+    /// `zoom` 显式开关(#190):None = 切换,Some(true) = 最大化,Some(false) = 还原
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoom: Option<bool>,
+    /// `resize-pane` 移动方向(#191)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resize_dir: Option<crate::layout::ResizeDir>,
+    /// `resize-pane` 步长(0.01..=0.5,默认 0.05)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delta: Option<f32>,
+    /// `resize-pane` 一键均分(#191)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equalize: Option<bool>,
+    /// `swap-pane` 显式交换对端 pane id(None = 先序下一个)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_pane_id: Option<u64>,
 }
 
 impl IpcRequest {
@@ -217,6 +232,11 @@ impl IpcRequest {
             direction: None,
             title: None,
             title_clear: None,
+            zoom: None,
+            resize_dir: None,
+            delta: None,
+            equalize: None,
+            target_pane_id: None,
         }
     }
 
@@ -235,6 +255,10 @@ impl IpcRequest {
                 | "focus"
                 | "read-text"
                 | "set-badge"
+                | "zoom"
+                | "resize-pane"
+                | "swap-pane"
+                | "break-pane"
         )
     }
 }

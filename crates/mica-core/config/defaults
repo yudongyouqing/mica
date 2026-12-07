@@ -167,4 +167,10 @@ keybind = ctrl+shift+down = jump_next_prompt
 keybind = shift+pagedown = scroll_page_down
 keybind = ctrl+shift+home = scroll_top
 keybind = ctrl+shift+end = scroll_bottom
-# Unbound actions available for custom bindings: scroll_line_up, scroll_line_down.
+keybind = ctrl+shift+enter = toggle_pane_zoom
+keybind = alt+shift+left = resize_pane_left
+keybind = alt+shift+right = resize_pane_right
+keybind = alt+shift+up = resize_pane_up
+keybind = alt+shift+down = resize_pane_down
+keybind = ctrl+shift+e = equalize_splits
+# Unbound actions available for custom bindings: scroll_line_up, scroll_line_down, swap_pane_next, break_pane_to_tab.

@@ -432,6 +432,11 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     let mut split: Option<mica_core::layout::SplitDir> = None;
     let mut close_pane = false;
     let mut focus_dir: Option<Key> = None;
+    let mut toggle_zoom = false;
+    let mut resize_dir: Option<mica_core::layout::ResizeDir> = None;
+    let mut equalize_splits = false;
+    let mut swap_pane_next = false;
+    let mut break_pane = false;
     TABS.with(|cell| {
         let mut tabs = cell.borrow_mut();
         let tab_count = tabs.len();
@@ -502,6 +507,11 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
                 Action::SplitDown => split = Some(mica_core::layout::SplitDir::Vertical),
                 Action::ClosePane => close_pane = true,
                 Action::FocusNeighbor(dir) => focus_dir = Some(dir),
+                Action::TogglePaneZoom => toggle_zoom = true,
+                Action::ResizePane(dir) => resize_dir = Some(dir),
+                Action::EqualizeSplits => equalize_splits = true,
+                Action::SwapPaneNext => swap_pane_next = true,
+                Action::BreakPaneToTab => break_pane = true,
             }
         }
     });
@@ -539,7 +549,7 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
                 color: ct.color,
                 dirty: false,
                 panes: vec![pane],
-                layout: mica_core::layout::Layout::leaf(pane_id),
+                layout: mica_core::layout::TabLayout::leaf(pane_id),
                 focused: 0,
             };
             let pty_buf = Arc::clone(&tab.panes[0].terminal.pty_buf);
@@ -655,6 +665,21 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     }
     if let Some(dir) = focus_dir {
         focus_neighbor(dir);
+    }
+    if toggle_zoom {
+        toggle_pane_zoom();
+    }
+    if let Some(dir) = resize_dir {
+        resize_active_pane(dir, 0.05);
+    }
+    if equalize_splits {
+        equalize_active_splits();
+    }
+    if swap_pane_next {
+        swap_active_pane_next();
+    }
+    if break_pane {
+        let _ = break_active_pane_to_tab();
     }
     if let Some(idx) = close_idx {
         close_tab(idx);

@@ -228,6 +228,9 @@ thread_local! {
     static CURSOR_BLINK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// 拖选中(WM_LBUTTONDOWN 起、WM_LBUTTONUP 止)
     static MOUSE_DOWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// 分屏分割线鼠标拖拽态(#191):拖动期间仅更新视觉比例,松手再 commit ConPTY resize
+    static DRAG_DIVIDER: RefCell<Option<mica_core::layout::DividerHit>> =
+        const { RefCell::new(None) };
     /// 拖选中光标的客户区坐标(WM_MOUSEMOVE 每次刷新;边缘自动滚动
     /// 定时器(id 9)按它与焦点 pane 边缘的溢出量决定滚动方向与速度)
     static DRAG_SEL_POS: std::cell::Cell<(i32, i32)> =
@@ -438,7 +441,7 @@ struct TabState<R = DwriteRouter> {
     /// 后台标签有未渲染数据(D18:feed 照跑,渲染跳过)
     dirty: bool,
     panes: Vec<PaneState<R>>,
-    layout: mica_core::layout::Layout,
+    layout: mica_core::layout::TabLayout,
     /// focused pane 在 panes 里的下标
     focused: usize,
 }
@@ -583,9 +586,41 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         windows::Win32::UI::WindowsAndMessaging::WM_CAPTURECHANGED => {
             // 拖选途中丢捕获(Alt+Tab/失焦):按下语义随捕获一起终止,
             // 边缘滚动定时器必须立即解除,否则切窗后仍持续滚动
+            if DRAG_DIVIDER.with(|d| d.borrow_mut().take().is_some()) {
+                let _ = SIZE_MOVE_GATE.with(|g| g.borrow_mut().exit());
+                resize_active_tab_grids();
+                draw_frame();
+            }
             MOUSE_DOWN.with(|m| m.set(false));
             disarm_edge_scroll(hwnd);
             cancel_search_press();
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR => {
+            let hit = (lparam.0 & 0xffff) as u16 as u32;
+            if hit == HTCLIENT {
+                let drag_dir = DRAG_DIVIDER.with(|d| d.borrow().as_ref().map(|h| h.dir));
+                let dir = drag_dir.or_else(|| {
+                    let mut pt = windows::Win32::Foundation::POINT::default();
+                    let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
+                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+                    active_divider_hit(pt.x, pt.y).map(|h| h.dir)
+                });
+                if let Some(split_dir) = dir {
+                    let cursor_id = match split_dir {
+                        mica_core::layout::SplitDir::Horizontal => {
+                            windows::Win32::UI::WindowsAndMessaging::IDC_SIZEWE
+                        }
+                        mica_core::layout::SplitDir::Vertical => {
+                            windows::Win32::UI::WindowsAndMessaging::IDC_SIZENS
+                        }
+                    };
+                    if let Ok(cur) = LoadCursorW(None, cursor_id) {
+                        windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cur));
+                        return LRESULT(1);
+                    }
+                }
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         WM_KEYDOWN if wparam.0 == 0x1b && DRAG_TAB.get().is_some() => {
@@ -1001,6 +1036,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if current_mods().ctrl {
                 return LRESULT(0);
             }
+            // #191 鼠标拖拽分屏分割线:命中分割线热区时捕获鼠标并在拖动期间
+            // 暂缓 ConPTY/Term resize(松手一次性提交,避免 TUI 重排乱位)
+            if let Some(hit) = active_divider_hit(px, py) {
+                DRAG_DIVIDER.with(|d| *d.borrow_mut() = Some(hit));
+                SIZE_MOVE_GATE.with(|g| g.borrow_mut().enter());
+                let _ = SetCapture(hwnd);
+                return LRESULT(0);
+            }
             let mods = current_mods();
             // pane 命中(T7):点中的 pane 聚焦,坐标换算到该 pane 原点
             let rects = active_pane_rects();
@@ -1079,6 +1122,27 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 unsafe {
                     let _ = windows::Win32::UI::WindowsAndMessaging::ShowCursor(true);
                 }
+            }
+            // #191 分割线拖拽中:实时更新布局比例重绘视觉分割线,ConPTY resize 留到松手提交
+            if let Some(hit) = DRAG_DIVIDER.with(|d| d.borrow().clone()) {
+                let (px, py) = mouse_xy(lparam);
+                let ratio = match hit.dir {
+                    mica_core::layout::SplitDir::Horizontal => {
+                        (px as f32 - hit.area.x) / hit.area.w.max(1.0)
+                    }
+                    mica_core::layout::SplitDir::Vertical => {
+                        (py as f32 - hit.area.y) / hit.area.h.max(1.0)
+                    }
+                };
+                let changed = TABS.with(|tabs| {
+                    tabs.borrow_mut()
+                        .get_mut(ACTIVE.get())
+                        .is_some_and(|tab| tab.layout.set_ratio_at_path(&hit.path, ratio))
+                });
+                if changed {
+                    draw_frame();
+                }
+                return LRESULT(0);
             }
             // 标签拖拽(挤压式):手粘光标,目标槽随中心跨位变化,邻位
             // 让位由渲染层按槽位序实时完成;顺序只在松手时提交
@@ -1398,6 +1462,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_LBUTTONUP => {
             let (px, py) = mouse_xy(lparam);
             if search_release(px, py) {
+                return LRESULT(0);
+            }
+            if DRAG_DIVIDER.with(|d| d.borrow_mut().take().is_some()) {
+                let _ = SIZE_MOVE_GATE.with(|g| g.borrow_mut().exit());
+                let _ = ReleaseCapture();
+                resize_active_tab_grids();
+                draw_frame();
                 return LRESULT(0);
             }
             MOUSE_DOWN.with(|m| m.set(false));

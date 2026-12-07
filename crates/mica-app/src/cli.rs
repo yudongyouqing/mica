@@ -21,7 +21,8 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
     let profiled = matches!(command, "new-tab" | "new-window");
     let targetable = matches!(command, "send" | "focus" | "read" | "badge");
     let op = match command {
-        "new-tab" | "new-window" | "split" | "list" | "focus" => command,
+        "new-tab" | "new-window" | "split" | "list" | "focus" | "zoom" | "resize-pane"
+        | "swap-pane" | "break-pane" => command,
         "send" => "send-text",
         "read" => "read-text",
         "badge" => "set-badge",
@@ -76,6 +77,8 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                     | "--target"
                     | "--direction"
                     | "--set"
+                    | "--delta"
+                    | "--with"
             );
             let value = if takes_value {
                 Some(match inline {
@@ -96,7 +99,19 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
             match flag {
                 "--json" if command != "watch" => json = true,
                 "--literal" if command == "send" => literal = true,
-                "--pane" if targetable || matches!(command, "watch" | "close" | "title") => {
+                "--pane"
+                    if targetable
+                        || matches!(
+                            command,
+                            "watch"
+                                | "close"
+                                | "title"
+                                | "zoom"
+                                | "resize-pane"
+                                | "swap-pane"
+                                | "break-pane"
+                        ) =>
+                {
                     if target_set {
                         return Err("只能指定一个目标".into());
                     }
@@ -160,6 +175,38 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                         SplitDirection::from_cli_label(value.unwrap())
                             .ok_or("--direction 应为 right|down|horizontal|vertical")?,
                     );
+                }
+                "--direction" if command == "resize-pane" => {
+                    request.resize_dir = Some(
+                        mica_core::layout::ResizeDir::from_cli_label(value.unwrap())
+                            .ok_or("--direction 应为 left|right|up|down")?,
+                    );
+                }
+                "--delta" if command == "resize-pane" => {
+                    let d: f32 = value.unwrap().parse().map_err(|_| "--delta 应为数字")?;
+                    if !d.is_finite() || !(0.01..=0.5).contains(&d) {
+                        return Err("--delta 应在 0.01..=0.5 范围内".into());
+                    }
+                    request.delta = Some(d);
+                }
+                "--equalize" if command == "resize-pane" => {
+                    request.equalize = Some(true);
+                }
+                "--on" if command == "zoom" => {
+                    if request.zoom.is_some() {
+                        return Err("--on 与 --off 只能二选一".into());
+                    }
+                    request.zoom = Some(true);
+                }
+                "--off" if command == "zoom" => {
+                    if request.zoom.is_some() {
+                        return Err("--on 与 --off 只能二选一".into());
+                    }
+                    request.zoom = Some(false);
+                }
+                "--with" if command == "swap-pane" => {
+                    request.target_pane_id =
+                        Some(value.unwrap().parse().map_err(|_| "--with 应为非负整数")?);
                 }
                 "--set" if command == "title" => {
                     if request.title.is_some() || request.title_clear.is_some() {
@@ -248,6 +295,12 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
     }
     if command == "title" && request.title.is_none() && request.title_clear.is_none() {
         return Err("title 需要 --set TEXT 或 --clear".into());
+    }
+    if command == "resize-pane"
+        && request.resize_dir.is_none()
+        && !request.equalize.unwrap_or(false)
+    {
+        return Err("resize-pane 需要 --direction left|right|up|down 或 --equalize".into());
     }
     if command == "watch" {
         return Ok(Command::Watch {
@@ -515,5 +568,56 @@ mod tests {
         };
         assert_eq!(pane_id, Some(4));
         assert_eq!(events.as_deref(), Some("cwd,prompt,badge"));
+    }
+
+    #[test]
+    fn layout_control_subcommands_parse_and_validate() {
+        let Command::Control { request, json } =
+            parse(&args(&["zoom", "--pane=5", "--on", "--json"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "zoom");
+        assert_eq!(request.pane_id, Some(5));
+        assert_eq!(request.zoom, Some(true));
+        assert!(json);
+        assert!(parse(&args(&["zoom", "--on", "--off"]), 1).is_err());
+
+        let Command::Control { request, .. } = parse(
+            &args(&["resize-pane", "--pane=2", "--direction=left", "--delta=0.1"]),
+            1,
+        )
+        .unwrap() else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "resize-pane");
+        assert_eq!(request.resize_dir, Some(mica_core::layout::ResizeDir::Left));
+        assert_eq!(request.delta, Some(0.1));
+        assert!(parse(&args(&["resize-pane"]), 1).is_err());
+
+        let Command::Control { request, .. } =
+            parse(&args(&["resize-pane", "--equalize"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.equalize, Some(true));
+
+        let Command::Control { request, .. } =
+            parse(&args(&["swap-pane", "--pane=1", "--with=3"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "swap-pane");
+        assert_eq!(request.pane_id, Some(1));
+        assert_eq!(request.target_pane_id, Some(3));
+
+        let Command::Control { request, json } =
+            parse(&args(&["break-pane", "--pane=3", "--json"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "break-pane");
+        assert_eq!(request.pane_id, Some(3));
+        assert!(json);
     }
 }

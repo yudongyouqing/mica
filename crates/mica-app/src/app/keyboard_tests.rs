@@ -171,7 +171,7 @@ impl MainFixture {
                 color: None,
                 dirty: false,
                 panes: vec![pane],
-                layout: mica_core::layout::Layout::leaf(id),
+                layout: mica_core::layout::TabLayout::leaf(id),
                 focused: 0,
             }]
         });

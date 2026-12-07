@@ -680,6 +680,8 @@ pub struct StripExtras {
     pub hover: StripHover,
     /// 最大化态(2026-10-07):true 时最大化钮显还原图标(E923)
     pub zoomed: bool,
+    /// 分屏临时最大化态(#190):true 时第一行右侧显示紧凑 `ZOOMED` 胶囊徽章
+    pub pane_zoomed: bool,
     /// 窗口聚焦相位(2026-10-12):1.0 = 聚焦,0.0 = 失焦(颜色由配置合成)——**连续值**,app 侧动画驱动(WM_TIMER 渐进),
     /// 切换不跳变(上游 becomeMain/resignMain 语义的动画化)
     pub focus: f32,
@@ -917,6 +919,7 @@ pub fn strip_quads_into(
         pane_exit,
         hover,
         zoomed,
+        pane_zoomed,
         focus,
         capsule_dx,
         drag,
@@ -1018,7 +1021,64 @@ pub fn strip_quads_into(
         bar,
         (1.0 * k, 0.0),
     ));
-    let right = (caption_x.unwrap_or(strip_w) - 8.0 * k).max(left);
+    let mut right = (caption_x.unwrap_or(strip_w) - 8.0 * k).max(left);
+    // ---- 第一行右端状态胶囊(#190/#210):`ZOOMED` 胶囊紧贴 caption 左侧,
+    // 先算胶囊宽并收缩 `right`,确保窗口标题超宽省略号绝不与胶囊重叠。
+    if pane_zoomed {
+        let label = "ZOOMED";
+        let mut z_glyphs = Vec::with_capacity(label.len());
+        let mut z_text_w = 0.0f32;
+        for ch in label.chars() {
+            let g = hint.route(ch, GlyphStyle::PLAIN);
+            let a = hint
+                .ui_advance(ch)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| adv(&g));
+            z_text_w += a;
+            z_glyphs.push((g, a));
+        }
+        let z_pad_x = 7.0 * k;
+        let z_pill_w = z_text_w + 2.0 * z_pad_x;
+        let z_pill_h = (18.0 * k).min((sm.title_h - 8.0 * k).max(12.0 * k));
+        let z_x = right - z_pill_w;
+        if z_x >= left + 24.0 * k {
+            let z_y = (sm.title_h - z_pill_h) * 0.5;
+            let accent = rgb3(palette.colors[5]);
+            let pill_bg = mix(bar, accent, 0.24 * (0.55 + 0.45 * focus));
+            let pill_ink = mix(accent, white, 0.55);
+            let r = z_pill_h * 0.5;
+            out.push(rounded(z_x, z_y, z_pill_w, z_pill_h, pill_bg, bar, (r, r)));
+            let (z_top, z_bot) = z_glyphs
+                .iter()
+                .map(|(g, _)| g)
+                .filter(|g| g.size_px[1] > 0.0)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), g| {
+                    (t.min(g.offset_px[1]), b.max(g.offset_px[1] + g.size_px[1]))
+                });
+            let z_ty = if z_top.is_finite() && z_bot.is_finite() {
+                z_y + (z_pill_h - (z_bot - z_top)) * 0.5 - z_top
+            } else {
+                z_y + (z_pill_h - metrics.line_height).max(0.0) * 0.5
+            };
+            let mut zx = z_x + z_pad_x;
+            for (g, a) in &z_glyphs {
+                if g.size_px[0] > 0.0 {
+                    out.push(CellInstance::glyph(
+                        zx + g.offset_px[0],
+                        z_ty + g.offset_px[1],
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv,
+                        bg_of(pill_ink),
+                        bg_of(pill_bg),
+                        g.color,
+                    ));
+                }
+                zx += *a;
+            }
+            right = (z_x - 8.0 * k).max(left);
+        }
+    }
     let pad_x = if sm.title_highlight { 8.0 * k } else { 0.0 };
     // 单行(单会话)不再画标签状态点:第二行的一切标识随行退场,第一行
     // 只剩窗口标题(定稿 2026-12-02)。
@@ -3245,6 +3305,60 @@ mod tests {
             ],
             "绿点取调色板 slot 2(经 bg.rgb 渲染)"
         );
+    }
+
+    #[test]
+    fn strip_pane_zoomed_pill_renders_before_caption() {
+        let mut r = FakeRouter {
+            atlas_w: 64.0,
+            atlas_h: 64.0,
+            glyph_w: 6.0,
+            glyph_h: 10.0,
+            wide: |_| false,
+        };
+        let sm = StripMetrics::default();
+        let m = metrics_8x16();
+        let caption_x = 640.0;
+        let titles = [("mica", true), ("build", false)];
+        let plain = strip_quads_with_hint(
+            &titles,
+            &mut r,
+            &m,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                ..Default::default()
+            },
+        );
+        let zoomed = strip_quads_with_hint(
+            &titles,
+            &mut r,
+            &m,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                pane_zoomed: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            zoomed.len() > plain.len(),
+            "pane_zoomed=true must emit ZOOMED pill + glyphs"
+        );
+        let pill = zoomed
+            .iter()
+            .find(|i| {
+                i.is_rounded()
+                    && i.pos[1] < sm.title_h
+                    && i.pos[0] > sm.title_left + 100.0
+                    && i.pos[0] + i.size[0] <= caption_x
+            })
+            .expect("ZOOMED rounded pill should sit in Row 1 left of caption");
+        assert!(pill.size[0] > 20.0 && pill.size[1] > 10.0);
     }
 
     /// 均分填充契约:等宽、随可用宽放大、min 兜底;可用域到 "+" 左缘

@@ -49,6 +49,10 @@ mica focus (--pane=ID|--tab=N|--qt)\n\
 mica send [--pane=ID|--tab=N|--qt] [--literal] [--] TEXT...\n\
 mica read [--pane=ID|--tab=N|--qt] [--lines N] [--scrollback] [--json]\n\
 mica badge [--pane=ID|--tab=N|--qt] --state none|idle|running|attention [--text TEXT] [--sticky]\n\
+mica zoom [--pane=ID] [--on|--off] [--json]\n\
+mica resize-pane [--pane=ID] (--direction left|right|up|down [--delta 0.05] | --equalize) [--json]\n\
+mica swap-pane [--pane=ID] [--with PANE_ID] [--json]\n\
+mica break-pane [--pane=ID] [--json]\n\
 mica watch [--pane=ID] [--events exit,cwd,prompt,title,badge,lifecycle]\n\
 mica wsl [distro] | list-profiles | +show-config --default | +validate-config | +config-ui"
             );
@@ -147,7 +151,7 @@ mica wsl [distro] | list-profiles | +show-config --default | +validate-config | 
         }
         Some(
             "new-tab" | "new-window" | "split" | "close" | "title" | "list" | "focus" | "send"
-            | "read" | "badge" | "watch",
+            | "read" | "badge" | "watch" | "zoom" | "resize-pane" | "swap-pane" | "break-pane",
         ) => match cli::parse(&args, next_id()) {
             Ok(cli::Command::Control { request, json }) => run_control(*request, json),
             Ok(cli::Command::Watch { pane_id, events }) => {
