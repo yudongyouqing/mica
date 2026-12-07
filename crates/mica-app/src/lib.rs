@@ -11,6 +11,9 @@ mod cli;
 mod mux_cli;
 
 #[cfg(windows)]
+mod mux_tray;
+
+#[cfg(windows)]
 mod config_ui;
 
 /// GUI 入口(main 无参数 / IPC 连不上时的自启动路径)。
