@@ -91,6 +91,7 @@ pub(crate) mod lifecycle;
 mod mux_bridge;
 pub mod orphan; // pub:tests 直入(真进程集成回归,T02)
 mod overlay;
+mod palette;
 pub(crate) mod pty_bridge;
 pub(crate) mod quickterm;
 mod render;
@@ -683,6 +684,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_CHAR => {
             hide_cursor_if_typing();
+            if palette::handle_char((wparam.0 as u32).try_into().unwrap_or('\0')) {
+                return LRESULT(0);
+            }
             // #57 搜索态字符全吞(查询/跳转/关闭),不进 pty
             if search_char((wparam.0 as u32).try_into().unwrap_or('\0')) {
                 return LRESULT(0);
@@ -770,6 +774,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN => {
             hide_cursor_if_typing();
+            if palette::handle_key(wparam.0 as u32, hwnd) || palette::is_open() {
+                return LRESULT(0);
+            }
             // #57 搜索态 Up/Down 步进命中,其余键放行(keymap 不会命中,
             // ctrl+shift+f 的 toggle 仍可关——search_char 不碰它)
             if search_key(wparam.0 as u32) {

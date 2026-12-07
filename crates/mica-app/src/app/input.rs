@@ -437,6 +437,7 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     let mut equalize_splits = false;
     let mut swap_pane_next = false;
     let mut break_pane = false;
+    let mut toggle_palette = false;
     TABS.with(|cell| {
         let mut tabs = cell.borrow_mut();
         let tab_count = tabs.len();
@@ -512,6 +513,7 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
                 Action::EqualizeSplits => equalize_splits = true,
                 Action::SwapPaneNext => swap_pane_next = true,
                 Action::BreakPaneToTab => break_pane = true,
+                Action::CommandPalette => toggle_palette = true,
             }
         }
     });
@@ -682,6 +684,9 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     }
     if break_pane {
         let _ = break_active_pane_to_tab();
+    }
+    if toggle_palette {
+        palette::toggle(hwnd);
     }
     if let Some(idx) = close_idx {
         close_tab(idx);

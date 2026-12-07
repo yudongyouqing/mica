@@ -823,6 +823,20 @@ pub(super) fn draw_frame() {
             }
         }
         strip_buf.extend(search_overlay);
+        if palette::is_open()
+            && let Some(t) = active.active_pane()
+        {
+            let pal_quads = palette::build_overlay(
+                area_w,
+                area_h + sh,
+                sh,
+                DPI_SCALE.get(),
+                &t.palette,
+                &mut t.router,
+                &t.metrics,
+            );
+            strip_buf.extend(pal_quads);
+        }
         strip_pane = focused_pane_id;
     });
     // ---- T05 分批绘制:一次取帧、一次 clear、每批各绑各的图集、一次 present。
