@@ -595,6 +595,123 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
         }
         return IpcResponse::applied(req.id);
     }
+    if req.op == "zoom" {
+        let (pane_id, zoomed, changed) = TABS.with(|tabs| {
+            let mut guard = tabs.borrow_mut();
+            let tab = &mut guard[index];
+            let pid = tab.panes[pos].id;
+            let changed = match req.zoom {
+                Some(on) => tab.layout.set_zoom(pid, on),
+                None => tab.layout.toggle_zoom(pid),
+            };
+            if tab.layout.zoomed_pane() == Some(pid) {
+                tab.focused = pos;
+            }
+            (pid, tab.layout.is_zoomed(), changed)
+        });
+        if changed {
+            if index == ACTIVE.get() {
+                resize_active_tab_grids();
+            }
+            draw_frame();
+        }
+        return IpcResponse::applied_with_data(
+            req.id,
+            serde_json::json!({ "pane_id": pane_id, "zoomed": zoomed }),
+        );
+    }
+    if req.op == "resize-pane" {
+        let (pane_id, changed) = TABS.with(|tabs| {
+            let mut guard = tabs.borrow_mut();
+            let tab = &mut guard[index];
+            let pid = tab.panes[pos].id;
+            let changed = if req.equalize.unwrap_or(false) {
+                tab.layout.equalize()
+            } else if let Some(dir) = req.resize_dir {
+                let delta = req.delta.unwrap_or(0.05).clamp(0.01, 0.5);
+                tab.layout.resize_in_dir(pid, dir, delta)
+            } else {
+                false
+            };
+            (pid, changed)
+        });
+        if changed {
+            if index == ACTIVE.get() {
+                resize_active_tab_grids();
+            }
+            draw_frame();
+        }
+        return IpcResponse::applied_with_data(
+            req.id,
+            serde_json::json!({ "pane_id": pane_id, "changed": changed }),
+        );
+    }
+    if req.op == "swap-pane" {
+        let swapped = TABS.with(|tabs| {
+            let mut guard = tabs.borrow_mut();
+            let tab = &mut guard[index];
+            let pid = tab.panes[pos].id;
+            let peer = req.target_pane_id.or_else(|| tab.layout.next_pane(pid))?;
+            tab.layout.swap_panes(pid, peer).then_some((pid, peer))
+        });
+        let Some((pid, peer)) = swapped else {
+            return IpcResponse::error(req.id, IpcError::BadTarget);
+        };
+        if index == ACTIVE.get() {
+            resize_active_tab_grids();
+        }
+        draw_frame();
+        return IpcResponse::applied_with_data(
+            req.id,
+            serde_json::json!({ "pane_id": pid, "target_pane_id": peer }),
+        );
+    }
+    if req.op == "break-pane" {
+        let broken = TABS.with(|tabs| {
+            let mut guard = tabs.borrow_mut();
+            let tab = guard.get_mut(index)?;
+            if tab.panes.len() <= 1 {
+                return None;
+            }
+            let pid = tab.panes[pos].id;
+            if !tab.layout.remove(pid) {
+                return None;
+            }
+            let mut pane = tab.panes.remove(pos);
+            tab.focused = tab.focused.min(tab.panes.len().saturating_sub(1));
+            for p in tab.panes.iter_mut() {
+                p.terminal.force_full = true;
+            }
+            pane.terminal.force_full = true;
+            let title = pretty_title(&pane.terminal.observed_title);
+            let new_tab = TabState {
+                title: if title.is_empty() {
+                    "Mica".into()
+                } else {
+                    title
+                },
+                color: None,
+                dirty: true,
+                layout: mica_core::layout::TabLayout::leaf(pane.id),
+                panes: vec![pane],
+                focused: 0,
+            };
+            let new_idx = index + 1;
+            guard.insert(new_idx, new_tab);
+            TAB_COUNT.with(|c| c.set(guard.len()));
+            Some((pid, new_idx))
+        });
+        let Some((pid, new_idx)) = broken else {
+            return IpcResponse::error(req.id, IpcError::BadTarget);
+        };
+        switch_tab(new_idx);
+        resize_active_tab_grids();
+        draw_frame();
+        return IpcResponse::applied_with_data(
+            req.id,
+            serde_json::json!({ "pane_id": pid, "tab_index": new_idx }),
+        );
+    }
     let response = TABS.with(|tabs| {
         let mut tabs = tabs.borrow_mut();
         let tab = &mut tabs[index];

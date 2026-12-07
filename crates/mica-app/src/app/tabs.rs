@@ -72,7 +72,7 @@ pub(super) fn resize_all_grids(width: f32, height: f32) -> bool {
     TABS.with(|tabs| {
         let mut changed = false;
         for tab in tabs.borrow_mut().iter_mut() {
-            let rects = tab.layout.rects(area);
+            let rects = tab.layout.effective_rects(area);
             for pane in &mut tab.panes {
                 if let Some((_, rect)) = rects.iter().find(|(id, _)| *id == pane.id) {
                     changed |= resize_terminal(&mut pane.terminal, *rect);
@@ -309,15 +309,192 @@ pub(super) fn active_pane_rects() -> Vec<(u64, mica_core::layout::Rect)> {
     TABS.with(|tabs| {
         tabs.borrow()
             .get(ACTIVE.get())
-            .map(|tab| tab.layout.rects(area))
+            .map(|tab| tab.layout.effective_rects(area))
             .unwrap_or_default()
     })
+}
+
+/// 命中活跃标签的分屏分割线热区(Zoom 状态无分割线)。
+pub(super) fn active_divider_hit(px: i32, py: i32) -> Option<mica_core::layout::DividerHit> {
+    let (aw, ah) = GPU
+        .with(|g| {
+            g.borrow()
+                .as_ref()
+                .map(|gpu| (gpu.config.width as f32, gpu.config.height as f32))
+        })
+        .unwrap_or((1.0, 1.0));
+    let area = terminal_area(aw, ah, strip_h());
+    let hit_thickness = (8.0 * DPI_SCALE.with(std::cell::Cell::get))
+        .round()
+        .max(6.0);
+    let (x, y) = (px as f32, py as f32);
+    TABS.with(|tabs| {
+        let guard = tabs.borrow();
+        let tab = guard.get(ACTIVE.get())?;
+        tab.layout
+            .effective_dividers_with_paths(area, hit_thickness)
+            .into_iter()
+            .find(|d| {
+                x >= d.hit_rect.x
+                    && x < d.hit_rect.x + d.hit_rect.w
+                    && y >= d.hit_rect.y
+                    && y < d.hit_rect.y + d.hit_rect.h
+            })
+    })
+}
+
+/// 仅重算活跃标签内各可见 pane 的网格与 PTY 尺寸(Zoom 切换 / 分割线拖拽松手用)。
+pub(super) fn resize_active_tab_grids() -> bool {
+    let (aw, ah) = GPU
+        .with(|g| {
+            g.borrow()
+                .as_ref()
+                .map(|gpu| (gpu.config.width as f32, gpu.config.height as f32))
+        })
+        .unwrap_or((1.0, 1.0));
+    let area = terminal_area(aw, ah, strip_h());
+    TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+            return false;
+        };
+        let rects = tab.layout.effective_rects(area);
+        let mut changed = false;
+        for pane in &mut tab.panes {
+            if let Some((_, rect)) = rects.iter().find(|(id, _)| *id == pane.id) {
+                changed |= resize_terminal(&mut pane.terminal, *rect);
+            }
+            pane.terminal.force_full = true;
+        }
+        changed
+    })
+}
+
+/// #190 切换当前焦点 pane 的 Zoom 最大化/还原状态。
+pub(super) fn toggle_pane_zoom() -> bool {
+    let changed = TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+            return false;
+        };
+        let Some(pid) = tab.active_pane_id() else {
+            return false;
+        };
+        tab.layout.toggle_zoom(pid)
+    });
+    if changed {
+        resize_active_tab_grids();
+        draw_frame();
+    }
+    changed
+}
+
+/// #191 按方向调整当前焦点 pane 所在分屏边界。
+pub(super) fn resize_active_pane(dir: mica_core::layout::ResizeDir, delta: f32) -> bool {
+    let changed = TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+            return false;
+        };
+        let Some(pid) = tab.active_pane_id() else {
+            return false;
+        };
+        tab.layout.resize_in_dir(pid, dir, delta)
+    });
+    if changed {
+        resize_active_tab_grids();
+        draw_frame();
+    }
+    changed
+}
+
+/// #191 一键均分当前标签全部分屏比例。
+pub(super) fn equalize_active_splits() -> bool {
+    let changed = TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+            return false;
+        };
+        tab.layout.equalize()
+    });
+    if changed {
+        resize_active_tab_grids();
+        draw_frame();
+    }
+    changed
+}
+
+/// #191 将当前焦点 pane 与先序下一个 pane 互换布局位置(保留活 PTY 与 pane_id)。
+pub(super) fn swap_active_pane_next() -> bool {
+    let changed = TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+            return false;
+        };
+        let Some(pid) = tab.active_pane_id() else {
+            return false;
+        };
+        let Some(next) = tab.layout.next_pane(pid) else {
+            return false;
+        };
+        tab.layout.swap_panes(pid, next)
+    });
+    if changed {
+        resize_active_tab_grids();
+        draw_frame();
+    }
+    changed
+}
+
+/// #191 将当前焦点 pane 拆出为紧邻的独立新标签(零 PTY 重建,pane_id 保持不变)。
+pub(super) fn break_active_pane_to_tab() -> Option<(u64, usize)> {
+    let broken = TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        let active_idx = ACTIVE.get();
+        let tab = guard.get_mut(active_idx)?;
+        if tab.panes.len() <= 1 {
+            return None;
+        }
+        let pid = tab.active_pane_id()?;
+        if !tab.layout.remove(pid) {
+            return None;
+        }
+        let pos = tab.panes.iter().position(|p| p.id == pid)?;
+        let mut pane = tab.panes.remove(pos);
+        tab.focused = tab.focused.min(tab.panes.len().saturating_sub(1));
+        for p in tab.panes.iter_mut() {
+            p.terminal.force_full = true;
+        }
+        pane.terminal.force_full = true;
+        let title = pretty_title(&pane.terminal.observed_title);
+        let new_tab = TabState {
+            title: if title.is_empty() {
+                "Mica".into()
+            } else {
+                title
+            },
+            color: None,
+            dirty: true,
+            layout: mica_core::layout::TabLayout::leaf(pane.id),
+            panes: vec![pane],
+            focused: 0,
+        };
+        let new_idx = active_idx + 1;
+        guard.insert(new_idx, new_tab);
+        TAB_COUNT.with(|c| c.set(guard.len()));
+        Some((pid, new_idx))
+    })?;
+    switch_tab(broken.1);
+    resize_active_tab_grids();
+    draw_frame();
+    Some(broken)
 }
 
 /// 焦点 pane 在布局树里的最近邻(方向几何:候选中心与当前中心的方向向量
 /// 点积最大且分量同向)——Alt+方向跳焦点(spec §6)。
 pub(super) fn focus_neighbor(dir: Key) {
     let sh = strip_h();
+    let mut unzoomed = false;
     TABS.with(|tabs| {
         let mut guard = tabs.borrow_mut();
         let Some(tab) = guard.get_mut(ACTIVE.get()) else {
@@ -326,6 +503,9 @@ pub(super) fn focus_neighbor(dir: Key) {
         let Some(cur_id) = tab.active_pane_id() else {
             return;
         };
+        if tab.layout.unzoom() {
+            unzoomed = true;
+        }
         let (aw, ah) = GPU
             .with(|g| {
                 g.borrow()
@@ -334,7 +514,7 @@ pub(super) fn focus_neighbor(dir: Key) {
             })
             .unwrap_or((1.0, 1.0));
         let area = terminal_area(aw, ah, sh);
-        let rects = tab.layout.rects(area);
+        let rects = tab.layout.effective_rects(area);
         let Some((_, cur)) = rects.iter().find(|(id, _)| *id == cur_id) else {
             return;
         };
@@ -370,6 +550,9 @@ pub(super) fn focus_neighbor(dir: Key) {
             }
         }
     });
+    if unzoomed {
+        resize_active_tab_grids();
+    }
     window_ipc::clear_active_attention();
     draw_frame();
 }
@@ -845,7 +1028,7 @@ unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title:
         color: None,
         dirty: false,
         panes: vec![pane],
-        layout: mica_core::layout::Layout::leaf(pane_id),
+        layout: mica_core::layout::TabLayout::leaf(pane_id),
         focused: 0,
     };
     let id = tab.panes[0].id;

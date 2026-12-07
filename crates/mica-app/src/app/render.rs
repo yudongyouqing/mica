@@ -336,7 +336,10 @@ pub(super) fn draw_frame() {
         use mica_core::layout::Rect;
         let area = terminal_area(area_w, area_h + sh, sh);
         let divider_width = DPI_SCALE.with(std::cell::Cell::get).round().max(1.0);
-        let (rects, dividers) = active.layout.rects_and_dividers(area, divider_width);
+        let pane_zoomed = active.layout.is_zoomed();
+        let (rects, dividers) = active
+            .layout
+            .effective_rects_and_dividers(area, divider_width);
         let focused_pane_id = active.active_pane_id().unwrap_or(0);
         let unfocused_opacity = UNFOCUSED_SPLIT_OPACITY.with(std::cell::Cell::get);
 
@@ -598,6 +601,7 @@ pub(super) fn draw_frame() {
                 ex.pane_exit = pane_exit;
                 ex.hover = HOVER_STRIP.with(std::cell::Cell::get);
                 ex.zoomed = WINDOW_MAXIMIZED.get();
+                ex.pane_zoomed = pane_zoomed;
                 ex.focus = FOCUS_PHASE.with(std::cell::Cell::get);
                 ex.capsule_dx = capsule_dx_now();
                 ex.drag = DRAG_TAB.with(std::cell::Cell::get).map(|i| {
