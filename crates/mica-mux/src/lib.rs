@@ -1,0 +1,11 @@
+//! Cross-platform `mica-mux` daemon & v2 JSON-RPC / NDJSON control plane (#194 / #209).
+//!
+//! Strictly GUI-free (`mica-core` only; zero `mica-render`, `wgpu`, or Win32 windowing deps)
+//! so the exact same crate compiles for Windows local daemon and Linux/macOS remote SSH hosts.
+
+pub mod client;
+pub mod endpoint;
+pub mod protocol;
+pub mod screen;
+pub mod server;
+pub mod transport;

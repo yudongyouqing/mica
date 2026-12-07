@@ -1,0 +1,550 @@
+//! Cross-platform integration tests for `mica-mux` v2 control plane (#194 / #209).
+//!
+//! Runs identically on Windows (Named Pipe with Private User DACL) and POSIX (0700/0600 UDS).
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+use mica_mux::client::MuxClient;
+use mica_mux::protocol::{
+    MicaDomainInfo, MicaDomainKind, MicaPaneInfo, MicaPaneOwner, MicaScreenFrame, PROTOCOL_VERSION,
+    ScreenFrameMode, err_code,
+};
+use mica_mux::server::{self, MuxConfig};
+use serde_json::json;
+
+static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn unique_endpoint(tag: &str) -> String {
+    let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    #[cfg(windows)]
+    {
+        format!(r"\\.\pipe\mica-mux-test-{tag}-{pid}-{n}")
+    }
+    #[cfg(not(windows))]
+    {
+        let dir = std::env::temp_dir().join(format!("mica-mux-test-{pid}-{n}"));
+        let _ = std::fs::create_dir_all(&dir);
+        dir.join(format!("{tag}.sock"))
+            .to_string_lossy()
+            .into_owned()
+    }
+}
+
+fn echo_pane_id_argv() -> Vec<&'static str> {
+    #[cfg(windows)]
+    {
+        vec!["cmd.exe", "/C", "echo MICA_ENV_ID=%MICA_PANE_ID%"]
+    }
+    #[cfg(not(windows))]
+    {
+        vec![
+            "/bin/sh",
+            "-c",
+            "printf 'MICA_ENV_ID=%s\\n' \"$MICA_PANE_ID\"",
+        ]
+    }
+}
+
+fn interactive_shell_argv() -> Vec<&'static str> {
+    #[cfg(windows)]
+    {
+        vec!["cmd.exe", "/Q"]
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/bin/sh"]
+    }
+}
+
+#[test]
+fn hello_negotiation_and_suppress_native_toast_lifecycle() {
+    let ep = unique_endpoint("hello");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        idle_grace: Duration::from_secs(30),
+    })
+    .expect("start mux server");
+
+    let mut c1 = MuxClient::connect(&ep).expect("connect c1");
+
+    // Version mismatch must fail cleanly with protocol_mismatch.
+    let bad = c1
+        .call(
+            "hello",
+            json!({
+                "protocol_version": 1,
+                "client_name": "legacy",
+                "client_version": "0.1.0",
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("call bad hello");
+    assert!(!bad.ok);
+    assert_eq!(
+        bad.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::PROTOCOL_MISMATCH)
+    );
+
+    // Valid v2 hello with suppress_native_toast = true.
+    let ok = c1.hello("conflux", true).expect("call v2 hello");
+    assert!(ok.ok, "v2 hello failed: {:?}", ok.error);
+    let result = ok.result.expect("hello result");
+    assert_eq!(result["protocol_version"], json!(PROTOCOL_VERSION));
+    assert!(!srv.suppress_native_toast_active());
+
+    // Toast suppression activates only once the client subscribes to `osc_notification`.
+    let sub = c1
+        .call(
+            "events.subscribe",
+            json!({ "events": ["osc_notification"] }),
+            Duration::from_secs(3),
+        )
+        .expect("subscribe osc_notification");
+    assert!(sub.ok);
+    assert!(srv.suppress_native_toast_active());
+
+    // Dropping the client must automatically restore native toast delivery.
+    drop(c1);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while srv.suppress_native_toast_active() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(
+        !srv.suppress_native_toast_active(),
+        "suppress_native_toast must reset after client disconnects"
+    );
+
+    srv.shutdown();
+}
+
+#[test]
+fn headless_spawn_injects_non_overridable_mica_pane_id_and_supports_metadata_crud() {
+    let ep = unique_endpoint("spawn");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        idle_grace: Duration::from_secs(30),
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("conflux", false).expect("hello").ok);
+
+    // Overriding MICA_PANE_ID via env must be rejected.
+    let rejected = client
+        .call(
+            "pane.spawn",
+            json!({
+                "mode": "headless",
+                "argv": echo_pane_id_argv(),
+                "env": { "MICA_PANE_ID": "999" },
+            }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn with override");
+    assert!(!rejected.ok);
+    assert_eq!(
+        rejected.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::INVALID_PARAMS)
+    );
+
+    // Valid headless spawn with owner=conflux and custom metadata.
+    let spawned = client
+        .call(
+            "pane.spawn",
+            json!({
+                "mode": "headless",
+                "argv": echo_pane_id_argv(),
+                "owner": "conflux",
+                "metadata": {
+                    "conflux.thread_id": "thread-42",
+                    "conflux.agent_role": "coder"
+                }
+            }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn headless pane");
+    assert!(spawned.ok, "spawn failed: {:?}", spawned.error);
+    let info: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+    assert!(info.pane_id >= 1);
+    assert_eq!(info.domain_id, "local");
+    assert_eq!(info.domain_kind, MicaDomainKind::Local);
+    assert!(!info.gui_attached);
+    assert_eq!(info.owner, MicaPaneOwner::Conflux);
+    assert_eq!(
+        info.metadata.get("conflux.thread_id").map(String::as_str),
+        Some("thread-42")
+    );
+
+    // Verify child actually saw injected MICA_PANE_ID=<pane_id>.
+    let expected = format!("MICA_ENV_ID={}", info.pane_id);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_env = false;
+    while Instant::now() < deadline {
+        let read = client
+            .call(
+                "pane.read",
+                json!({ "pane_id": info.pane_id, "lines": 40, "scrollback": true }),
+                Duration::from_secs(3),
+            )
+            .expect("pane.read");
+        if read.ok
+            && let Some(text) = read.result.as_ref().and_then(|v| v["text"].as_str())
+            && text.contains(&expected)
+        {
+            saw_env = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(saw_env, "expected child output to contain `{expected}`");
+
+    // pane.focus(attach_gui=true) returns gui_not_attached in Slice 2A (before PR 2B GUI channel).
+    let focus_attach = client
+        .call(
+            "pane.focus",
+            json!({ "pane_id": info.pane_id, "attach_gui": true }),
+            Duration::from_secs(3),
+        )
+        .expect("pane.focus attach");
+    assert!(!focus_attach.ok);
+    assert_eq!(
+        focus_attach.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::GUI_NOT_ATTACHED)
+    );
+
+    // pane.set_metadata: add new key + remove existing key via null.
+    let meta = client
+        .call(
+            "pane.set_metadata",
+            json!({
+                "pane_id": info.pane_id,
+                "patch": {
+                    "conflux.stage": "testing",
+                    "conflux.agent_role": null
+                }
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("set_metadata");
+    assert!(meta.ok);
+
+    let set_title = client
+        .call(
+            "pane.set_title",
+            json!({ "pane_id": info.pane_id, "set": "Conflux Worker" }),
+            Duration::from_secs(3),
+        )
+        .expect("set_title");
+    assert!(set_title.ok, "set_title failed: {:?}", set_title.error);
+
+    let set_badge = client
+        .call(
+            "pane.set_badge",
+            json!({
+                "pane_id": info.pane_id,
+                "state": "attention",
+                "text": "Need approval",
+                "sticky": true
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("set_badge");
+    assert!(set_badge.ok);
+
+    // pane.list reflects all updates.
+    let listed = client
+        .call(
+            "pane.list",
+            json!({ "owner": "conflux" }),
+            Duration::from_secs(3),
+        )
+        .expect("pane.list");
+    assert!(listed.ok);
+    let panes: Vec<MicaPaneInfo> =
+        serde_json::from_value(listed.result.unwrap()).expect("panes vec");
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].title, "Conflux Worker");
+    assert_eq!(
+        panes[0].metadata.get("conflux.stage").map(String::as_str),
+        Some("testing")
+    );
+    assert!(!panes[0].metadata.contains_key("conflux.agent_role"));
+    assert_eq!(
+        panes[0].badge.as_ref().and_then(|b| b.text.as_deref()),
+        Some("Need approval")
+    );
+
+    // domain.list includes local domain.
+    let domains_resp = client
+        .call("domain.list", json!({}), Duration::from_secs(3))
+        .expect("domain.list");
+    assert!(domains_resp.ok);
+    let domains: Vec<MicaDomainInfo> =
+        serde_json::from_value(domains_resp.result.unwrap()).expect("domains vec");
+    assert_eq!(domains.len(), 1);
+    assert_eq!(domains[0].domain_id, "local");
+
+    srv.shutdown();
+}
+
+#[test]
+fn subscribe_screen_streams_initial_full_and_throttled_live_frames() {
+    let ep = unique_endpoint("screen");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        idle_grace: Duration::from_secs(30),
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("conflux-preview", false).expect("hello").ok);
+
+    let spawned = client
+        .call(
+            "pane.spawn",
+            json!({
+                "mode": "headless",
+                "argv": interactive_shell_argv(),
+                "owner": "conflux"
+            }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn shell");
+    assert!(spawned.ok, "spawn failed: {:?}", spawned.error);
+    let pane: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+
+    // Subscribe to plain-text screen stream with 100ms throttle.
+    let sub = client
+        .call(
+            "pane.subscribe_screen",
+            json!({
+                "pane_id": pane.pane_id,
+                "max_lines": 50,
+                "throttle_ms": 100,
+                "mode": "full"
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("subscribe_screen");
+    assert!(sub.ok, "subscribe_screen failed: {:?}", sub.error);
+
+    // Immediate first frame must be mode=full.
+    let first_ev = client
+        .recv_event(Duration::from_secs(2))
+        .expect("recv first frame")
+        .expect("expected immediate screen_frame");
+    assert_eq!(first_ev.event, "screen_frame");
+    let first_frame: MicaScreenFrame =
+        serde_json::from_value(first_ev.data).expect("parse MicaScreenFrame");
+    assert_eq!(first_frame.pane_id, pane.pane_id);
+    assert_eq!(first_frame.mode, ScreenFrameMode::Full);
+
+    // Send a command to the shell and wait for a throttled live update carrying the marker.
+    let send = client
+        .call(
+            "pane.send",
+            json!({
+                "pane_id": pane.pane_id,
+                "text": "echo STREAM_LIVE_OK_9001\r",
+                "literal": true
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("pane.send");
+    assert!(send.ok);
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saw_marker = false;
+    while Instant::now() < deadline {
+        if let Some(ev) = client.recv_event(Duration::from_millis(250)).expect("recv")
+            && ev.event == "screen_frame"
+            && let Ok(frame) = serde_json::from_value::<MicaScreenFrame>(ev.data)
+            && frame.text.contains("STREAM_LIVE_OK_9001")
+        {
+            assert!(frame.screen_rev > first_frame.screen_rev);
+            assert!(
+                !frame.text.contains('\x1b'),
+                "screen_frame must be plain text stripped of ANSI escapes"
+            );
+            saw_marker = true;
+            break;
+        }
+    }
+    assert!(
+        saw_marker,
+        "did not receive screen_frame with live shell output"
+    );
+
+    // Unsubscribe and send SIGINT + close cleanly.
+    let unsub = client
+        .call(
+            "pane.unsubscribe_screen",
+            json!({ "pane_id": pane.pane_id }),
+            Duration::from_secs(3),
+        )
+        .expect("unsubscribe_screen");
+    assert!(unsub.ok);
+
+    let sig = client
+        .call(
+            "pane.signal",
+            json!({ "pane_id": pane.pane_id, "signal": "SIGINT" }),
+            Duration::from_secs(3),
+        )
+        .expect("pane.signal");
+    assert!(sig.ok);
+
+    let close = client
+        .call(
+            "pane.close",
+            json!({ "pane_id": pane.pane_id }),
+            Duration::from_secs(3),
+        )
+        .expect("pane.close");
+    assert!(close.ok);
+
+    srv.shutdown();
+}
+
+#[test]
+fn events_subscribe_replays_after_seq_and_emits_resync_required_on_gap() {
+    let ep = unique_endpoint("events");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        idle_grace: Duration::from_secs(30),
+    })
+    .expect("start mux server");
+
+    let mut producer = MuxClient::connect(&ep).expect("connect producer");
+    assert!(producer.hello("producer", false).expect("hello").ok);
+
+    let spawned = producer
+        .call(
+            "pane.spawn",
+            json!({ "mode": "headless", "argv": interactive_shell_argv() }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn");
+    let pane: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+
+    // Generate deterministic events (title + badge + metadata).
+    assert!(
+        producer
+            .call(
+                "pane.set_title",
+                json!({ "pane_id": pane.pane_id, "set": "Title-A" }),
+                Duration::from_secs(3),
+            )
+            .expect("title")
+            .ok
+    );
+    assert!(
+        producer
+            .call(
+                "pane.set_badge",
+                json!({ "pane_id": pane.pane_id, "state": "running", "text": "Busy" }),
+                Duration::from_secs(3),
+            )
+            .expect("badge")
+            .ok
+    );
+
+    // Consumer 1 replays from after_seq = 0 (gets pane_created + title_changed + badge_changed).
+    let mut c1 = MuxClient::connect(&ep).expect("connect c1");
+    assert!(c1.hello("c1", false).expect("hello").ok);
+    let sub1 = c1
+        .call(
+            "events.subscribe",
+            json!({
+                "after_seq": 0,
+                "events": ["pane_created", "title_changed", "badge_changed"]
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("subscribe c1");
+    assert!(sub1.ok);
+
+    let mut seen = Vec::new();
+    let mut last_seq = 0u64;
+    while let Some(ev) = c1.recv_event(Duration::from_millis(300)).expect("recv") {
+        assert!(ev.seq > last_seq, "event seq must be strictly monotonic");
+        last_seq = ev.seq;
+        seen.push(ev.event);
+        if seen.len() >= 3 {
+            break;
+        }
+    }
+    assert!(seen.contains(&"pane_created".to_owned()));
+    assert!(seen.contains(&"title_changed".to_owned()));
+    assert!(seen.contains(&"badge_changed".to_owned()));
+
+    // Consumer 2 passes an out-of-range after_seq -> server must emit `resync_required`.
+    let mut c2 = MuxClient::connect(&ep).expect("connect c2");
+    assert!(c2.hello("c2", false).expect("hello").ok);
+    let sub2 = c2
+        .call(
+            "events.subscribe",
+            json!({ "after_seq": 999_999 }),
+            Duration::from_secs(3),
+        )
+        .expect("subscribe c2");
+    assert!(sub2.ok);
+    let resync = c2
+        .recv_event(Duration::from_secs(2))
+        .expect("recv resync")
+        .expect("expected resync_required");
+    assert_eq!(resync.event, "resync_required");
+
+    srv.shutdown();
+}
+
+#[test]
+fn zero_pane_idle_grace_auto_exits_daemon() {
+    let ep = unique_endpoint("idle");
+    let srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        idle_grace: Duration::from_millis(180),
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("idle-test", false).expect("hello").ok);
+
+    let spawned = client
+        .call(
+            "pane.spawn",
+            json!({ "mode": "headless", "argv": interactive_shell_argv() }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn");
+    assert!(spawned.ok);
+    let pane: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+
+    // While a pane is alive, server must NOT auto-exit.
+    std::thread::sleep(Duration::from_millis(250));
+    assert!(
+        !srv.is_stopped(),
+        "server must stay alive while pane exists"
+    );
+
+    // Close the last pane -> server must auto-exit after idle_grace (~180ms).
+    let closed = client
+        .call(
+            "pane.close",
+            json!({ "pane_id": pane.pane_id }),
+            Duration::from_secs(3),
+        )
+        .expect("close pane");
+    assert!(closed.ok);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !srv.is_stopped() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        srv.is_stopped(),
+        "server did not auto-exit after 0-pane grace period"
+    );
+}

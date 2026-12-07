@@ -83,6 +83,23 @@ fn crate_dependency_boundaries_are_unidirectional() {
             "mica-render must not depend on windowing/app shell (`{banned}` found in {render_deps:?})"
         );
     }
+
+    let mux_deps = direct_deps("mica-mux");
+    let forbidden_mux = [
+        "mica-render",
+        "mica-app",
+        "wgpu",
+        "winit",
+        "raw-window-handle",
+        "image",
+        "pollster",
+    ];
+    for banned in forbidden_mux {
+        assert!(
+            !mux_deps.iter().any(|d| d == banned),
+            "mica-mux must remain GUI-free for Linux/macOS cross-platform builds (`{banned}` found in {mux_deps:?})"
+        );
+    }
 }
 
 fn is_copyleft_only_spdx(expr: &str) -> bool {
