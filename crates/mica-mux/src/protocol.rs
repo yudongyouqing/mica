@@ -421,6 +421,12 @@ pub struct EventsSubscribeParams {
     pub after_seq: Option<u64>,
 }
 
+#[derive(Debug, Clone, Deserialize, Default)]
+pub struct ShutdownParams {
+    #[serde(default)]
+    pub graceful_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointInfo {
     pub ctl_endpoint: String,
