@@ -438,6 +438,7 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     let mut swap_pane_next = false;
     let mut break_pane = false;
     let mut toggle_palette = false;
+    let mut jump_attention = false;
     TABS.with(|cell| {
         let mut tabs = cell.borrow_mut();
         let tab_count = tabs.len();
@@ -514,6 +515,7 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
                 Action::SwapPaneNext => swap_pane_next = true,
                 Action::BreakPaneToTab => break_pane = true,
                 Action::CommandPalette => toggle_palette = true,
+                Action::JumpNextAttention => jump_attention = true,
             }
         }
     });
@@ -687,6 +689,9 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     }
     if toggle_palette {
         palette::toggle(hwnd);
+    }
+    if jump_attention {
+        let _ = jump_next_attention();
     }
     if let Some(idx) = close_idx {
         close_tab(idx);

@@ -383,6 +383,30 @@ pub(super) fn observe_output(t: &mut Terminal) -> Option<String> {
             title: title.clone(),
         });
     }
+    for notif in t.term.take_notifications() {
+        let is_sticky = t.badge.as_ref().is_some_and(|b| b.sticky);
+        if !is_sticky {
+            let summary = if !notif.title.is_empty() && !notif.body.is_empty() {
+                Some(format!("{}: {}", notif.title, notif.body))
+            } else if !notif.body.is_empty() {
+                Some(notif.body)
+            } else if !notif.title.is_empty() {
+                Some(notif.title)
+            } else {
+                None
+            };
+            let badge = PaneBadge {
+                state: BadgeState::Attention,
+                text: summary,
+                sticky: false,
+            };
+            t.badge = Some(badge.clone());
+            events::publish(events::WatchEvent::BadgeChanged {
+                pane_id: t.pane_id,
+                badge: Some(badge),
+            });
+        }
+    }
     title
 }
 pub(super) fn read_terminal(req: &IpcRequest, t: &mut Terminal) -> IpcResponse {

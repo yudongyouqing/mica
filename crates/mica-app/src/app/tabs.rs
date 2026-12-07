@@ -70,16 +70,42 @@ pub(super) fn resize_terminal(terminal: &mut Terminal, area: mica_core::layout::
     true
 }
 
+/// Height of the slim multi-pane header strip (#195 trimmed / #210).
+/// Strictly hidden (`0.0`) for single-pane tabs and zoomed panes.
+pub(super) fn pane_header_height(pane_count: usize, zoomed: bool) -> f32 {
+    if pane_count > 1 && !zoomed {
+        (22.0 * DPI_SCALE.with(std::cell::Cell::get))
+            .round()
+            .max(18.0)
+    } else {
+        0.0
+    }
+}
+
+/// Inset a split pane's terminal content rect below its 22px header strip when active.
+pub(super) fn pane_content_rect(
+    raw: mica_core::layout::Rect,
+    header_h: f32,
+) -> mica_core::layout::Rect {
+    if header_h <= 0.0 || raw.h <= header_h + 1.0 {
+        raw
+    } else {
+        mica_core::layout::Rect::new(raw.x, raw.y + header_h, raw.w, (raw.h - header_h).max(1.0))
+    }
+}
+
 /// Resize every tab using its own layout, including inactive split panes.
 pub(super) fn resize_all_grids(width: f32, height: f32) -> bool {
     let area = terminal_area(width, height, strip_h());
     TABS.with(|tabs| {
         let mut changed = false;
         for tab in tabs.borrow_mut().iter_mut() {
+            let header_h = pane_header_height(tab.panes.len(), tab.layout.is_zoomed());
             let rects = tab.layout.effective_rects(area);
             for pane in &mut tab.panes {
                 if let Some((_, rect)) = rects.iter().find(|(id, _)| *id == pane.id) {
-                    changed |= resize_terminal(&mut pane.terminal, *rect);
+                    changed |=
+                        resize_terminal(&mut pane.terminal, pane_content_rect(*rect, header_h));
                 }
             }
         }
@@ -300,8 +326,8 @@ pub(super) fn position_ime(hwnd: HWND) {
     }
 }
 
-/// 活跃标签的 pane 矩形表(鼠标路由与 draw_frame 同源几何)。
-pub(super) fn active_pane_rects() -> Vec<(u64, mica_core::layout::Rect)> {
+/// 活跃标签的 pane 原始矩形表(含 22px 多 pane 顶条区域,用于点击顶条切换焦点)。
+pub(super) fn active_pane_raw_rects() -> Vec<(u64, mica_core::layout::Rect)> {
     let (aw, ah) = GPU
         .with(|g| {
             g.borrow()
@@ -314,6 +340,31 @@ pub(super) fn active_pane_rects() -> Vec<(u64, mica_core::layout::Rect)> {
         tabs.borrow()
             .get(ACTIVE.get())
             .map(|tab| tab.layout.effective_rects(area))
+            .unwrap_or_default()
+    })
+}
+
+/// 活跃标签的 pane 内容矩形表(鼠标路由与 draw_frame 同源几何,多 pane 时自动扣掉 22px 顶条)。
+pub(super) fn active_pane_rects() -> Vec<(u64, mica_core::layout::Rect)> {
+    let (aw, ah) = GPU
+        .with(|g| {
+            g.borrow()
+                .as_ref()
+                .map(|gpu| (gpu.config.width as f32, gpu.config.height as f32))
+        })
+        .unwrap_or((1.0, 1.0));
+    let area = terminal_area(aw, ah, strip_h());
+    TABS.with(|tabs| {
+        tabs.borrow()
+            .get(ACTIVE.get())
+            .map(|tab| {
+                let header_h = pane_header_height(tab.panes.len(), tab.layout.is_zoomed());
+                tab.layout
+                    .effective_rects(area)
+                    .into_iter()
+                    .map(|(id, r)| (id, pane_content_rect(r, header_h)))
+                    .collect()
+            })
             .unwrap_or_default()
     })
 }
@@ -362,11 +413,12 @@ pub(super) fn resize_active_tab_grids() -> bool {
         let Some(tab) = guard.get_mut(ACTIVE.get()) else {
             return false;
         };
+        let header_h = pane_header_height(tab.panes.len(), tab.layout.is_zoomed());
         let rects = tab.layout.effective_rects(area);
         let mut changed = false;
         for pane in &mut tab.panes {
             if let Some((_, rect)) = rects.iter().find(|(id, _)| *id == pane.id) {
-                changed |= resize_terminal(&mut pane.terminal, *rect);
+                changed |= resize_terminal(&mut pane.terminal, pane_content_rect(*rect, header_h));
             }
             pane.terminal.force_full = true;
         }
@@ -559,6 +611,59 @@ pub(super) fn focus_neighbor(dir: Key) {
     }
     window_ipc::clear_active_attention();
     draw_frame();
+}
+
+/// 跨标签轮跳到下一个处于 `BadgeState::Attention` 的 pane (`Ctrl+Shift+U`, #195/#210)。
+pub(super) fn jump_next_attention() -> bool {
+    let target: Option<(usize, usize)> = TABS.with(|tabs| {
+        let guard = tabs.borrow();
+        let mut flat: Vec<(usize, usize, bool)> = Vec::new();
+        let cur_tab = ACTIVE.get();
+        let mut cur_pos = None;
+        for (ti, tab) in guard.iter().enumerate() {
+            for (pi, pane) in tab.panes.iter().enumerate() {
+                if ti == cur_tab && pi == tab.focused {
+                    cur_pos = Some(flat.len());
+                }
+                let is_attn = pane
+                    .terminal
+                    .badge
+                    .as_ref()
+                    .is_some_and(|b| b.state == mica_core::ipc::BadgeState::Attention);
+                flat.push((ti, pi, is_attn));
+            }
+        }
+        if flat.is_empty() {
+            return None;
+        }
+        let start = cur_pos.map_or(0, |p| (p + 1) % flat.len());
+        for offset in 0..flat.len() {
+            let (ti, pi, is_attn) = flat[(start + offset) % flat.len()];
+            if is_attn {
+                return Some((ti, pi));
+            }
+        }
+        None
+    });
+    let Some((tab_idx, pane_pos)) = target else {
+        return false;
+    };
+    if tab_idx != ACTIVE.get() {
+        switch_tab(tab_idx);
+    }
+    TABS.with(|tabs| {
+        if let Some(tab) = tabs.borrow_mut().get_mut(tab_idx)
+            && pane_pos < tab.panes.len()
+        {
+            tab.focused = pane_pos;
+            for p in tab.panes.iter_mut() {
+                p.terminal.force_full = true;
+            }
+        }
+    });
+    window_ipc::clear_active_attention();
+    draw_frame();
+    true
 }
 
 /// 关闭焦点 pane:树塌缩 + pty Drop;最后一个 pane = 关标签。

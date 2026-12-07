@@ -682,6 +682,10 @@ pub struct StripExtras {
     pub zoomed: bool,
     /// 分屏临时最大化态(#190):true 时第一行右侧显示紧凑 `ZOOMED` 胶囊徽章
     pub pane_zoomed: bool,
+    /// 当前附着 mux 域标识(#210):非空时第一行左侧显示紧凑 Domain 胶囊(如 `local · mux`)
+    pub domain_label: Option<String>,
+    /// 跨标签需要关注的 pane 计数(#195/#210):>0 时第一行右侧显示 `Attention: N ⌃⇧U` 胶囊
+    pub attention_count: usize,
     /// 窗口聚焦相位(2026-10-12):1.0 = 聚焦,0.0 = 失焦(颜色由配置合成)——**连续值**,app 侧动画驱动(WM_TIMER 渐进),
     /// 切换不跳变(上游 becomeMain/resignMain 语义的动画化)
     pub focus: f32,
@@ -920,6 +924,8 @@ pub fn strip_quads_into(
         hover,
         zoomed,
         pane_zoomed,
+        ref domain_label,
+        attention_count,
         focus,
         capsule_dx,
         drag,
@@ -1001,7 +1007,7 @@ pub fn strip_quads_into(
 
     // ---- 第一行:窗口标题(caption 左界内,超宽省略号)
     let mut title_y = (sm.title_h - metrics.line_height).max(0.0) / 2.0;
-    let left = sm.title_left;
+    let mut left = sm.title_left;
     let folder = rgb3(palette.colors[4]);
     out.push(rounded(
         sm.folder_icon_x,
@@ -1022,7 +1028,73 @@ pub fn strip_quads_into(
         (1.0 * k, 0.0),
     ));
     let mut right = (caption_x.unwrap_or(strip_w) - 8.0 * k).max(left);
-    // ---- 第一行右端状态胶囊(#190/#210):`ZOOMED` 胶囊紧贴 caption 左侧,
+    // ---- 第一行左侧 Domain 胶囊(#210):附着 mica-mux 时展示紧凑域徽章并右移标题起点
+    if let Some(dom) = domain_label.as_deref().filter(|s| !s.is_empty()) {
+        let mut d_glyphs = Vec::with_capacity(dom.len());
+        let mut d_text_w = 0.0f32;
+        for ch in dom.chars().take(32) {
+            let g = hint.route(ch, GlyphStyle::PLAIN);
+            let a = hint
+                .ui_advance(ch)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| adv(&g));
+            d_text_w += a;
+            d_glyphs.push((g, a));
+        }
+        let d_pad_x = 7.0 * k;
+        let d_dot = (5.0 * k).round().max(4.0);
+        let d_gap = 5.0 * k;
+        let d_pill_w = d_pad_x + d_dot + d_gap + d_text_w + d_pad_x;
+        let d_pill_h = (18.0 * k).min((sm.title_h - 8.0 * k).max(12.0 * k));
+        if left + d_pill_w + 24.0 * k <= right {
+            let d_y = (sm.title_h - d_pill_h) * 0.5;
+            let pill_bg = mix(bar, white, 0.08 * (0.55 + 0.45 * focus));
+            let pill_ink = mix(ink2, white, 0.45 * focus);
+            let dot_col =
+                enforce_contrast(rgb3(palette.colors[2]), pill_bg, palette.minimum_contrast);
+            let r = d_pill_h * 0.5;
+            out.push(rounded(left, d_y, d_pill_w, d_pill_h, pill_bg, bar, (r, r)));
+            out.push(rounded(
+                left + d_pad_x,
+                d_y + (d_pill_h - d_dot) * 0.5,
+                d_dot,
+                d_dot,
+                dot_col,
+                pill_bg,
+                (d_dot * 0.5, d_dot * 0.5),
+            ));
+            let (d_top, d_bot) = d_glyphs
+                .iter()
+                .map(|(g, _)| g)
+                .filter(|g| g.size_px[1] > 0.0)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), g| {
+                    (t.min(g.offset_px[1]), b.max(g.offset_px[1] + g.size_px[1]))
+                });
+            let d_ty = if d_top.is_finite() && d_bot.is_finite() {
+                d_y + (d_pill_h - (d_bot - d_top)) * 0.5 - d_top
+            } else {
+                d_y + (d_pill_h - metrics.line_height).max(0.0) * 0.5
+            };
+            let mut dx = left + d_pad_x + d_dot + d_gap;
+            for (g, a) in &d_glyphs {
+                if g.size_px[0] > 0.0 {
+                    out.push(CellInstance::glyph(
+                        dx + g.offset_px[0],
+                        d_ty + g.offset_px[1],
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv,
+                        bg_of(pill_ink),
+                        bg_of(pill_bg),
+                        g.color,
+                    ));
+                }
+                dx += *a;
+            }
+            left += d_pill_w + 8.0 * k;
+        }
+    }
+    // ---- 第一行右端状态胶囊(#190/#195/#210):`ZOOMED` 与 `Attention: N ⌃⇧U` 紧贴 caption 左侧,
     // 先算胶囊宽并收缩 `right`,确保窗口标题超宽省略号绝不与胶囊重叠。
     if pane_zoomed {
         let label = "ZOOMED";
@@ -1077,6 +1149,74 @@ pub fn strip_quads_into(
                 zx += *a;
             }
             right = (z_x - 8.0 * k).max(left);
+        }
+    }
+    if attention_count > 0 {
+        let label = format!("Attention: {attention_count} \u{2303}\u{21E7}U");
+        let mut a_glyphs = Vec::with_capacity(label.len());
+        let mut a_text_w = 0.0f32;
+        for ch in label.chars() {
+            let g = hint.route(ch, GlyphStyle::PLAIN);
+            let a = hint
+                .ui_advance(ch)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| adv(&g));
+            a_text_w += a;
+            a_glyphs.push((g, a));
+        }
+        let a_pad_x = 8.0 * k;
+        let a_dot = (5.0 * k).round().max(4.0);
+        let a_gap = 5.0 * k;
+        let a_pill_w = a_pad_x + a_dot + a_gap + a_text_w + a_pad_x;
+        let a_pill_h = (18.0 * k).min((sm.title_h - 8.0 * k).max(12.0 * k));
+        let a_x = right - a_pill_w;
+        if a_x >= left + 24.0 * k {
+            let a_y = (sm.title_h - a_pill_h) * 0.5;
+            let amber = rgb3(palette.colors[3]);
+            let pill_bg = mix(bar, amber, 0.22 * (0.55 + 0.45 * focus));
+            let pill_ink =
+                enforce_contrast(mix(amber, white, 0.45), pill_bg, palette.minimum_contrast);
+            let dot_col = enforce_contrast(amber, pill_bg, palette.minimum_contrast);
+            let r = a_pill_h * 0.5;
+            out.push(rounded(a_x, a_y, a_pill_w, a_pill_h, pill_bg, bar, (r, r)));
+            out.push(rounded(
+                a_x + a_pad_x,
+                a_y + (a_pill_h - a_dot) * 0.5,
+                a_dot,
+                a_dot,
+                dot_col,
+                pill_bg,
+                (a_dot * 0.5, a_dot * 0.5),
+            ));
+            let (a_top, a_bot) = a_glyphs
+                .iter()
+                .map(|(g, _)| g)
+                .filter(|g| g.size_px[1] > 0.0)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), g| {
+                    (t.min(g.offset_px[1]), b.max(g.offset_px[1] + g.size_px[1]))
+                });
+            let a_ty = if a_top.is_finite() && a_bot.is_finite() {
+                a_y + (a_pill_h - (a_bot - a_top)) * 0.5 - a_top
+            } else {
+                a_y + (a_pill_h - metrics.line_height).max(0.0) * 0.5
+            };
+            let mut ax = a_x + a_pad_x + a_dot + a_gap;
+            for (g, a) in &a_glyphs {
+                if g.size_px[0] > 0.0 {
+                    out.push(CellInstance::glyph(
+                        ax + g.offset_px[0],
+                        a_ty + g.offset_px[1],
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv,
+                        bg_of(pill_ink),
+                        bg_of(pill_bg),
+                        g.color,
+                    ));
+                }
+                ax += *a;
+            }
+            right = (a_x - 8.0 * k).max(left);
         }
     }
     let pad_x = if sm.title_highlight { 8.0 * k } else { 0.0 };
@@ -2026,7 +2166,206 @@ pub fn build_command_palette(
     out
 }
 
-/// 行级重建入口(Task 8),按 `damage` 分路:
+/// View model for the slim 22px multi-pane header bar (#195 trimmed / #210).
+/// Shown ONLY when a tab has > 1 visible split pane; intentionally omits PID
+/// and OSC 133 telemetry noise.
+#[derive(Debug, Clone, Copy)]
+pub struct PaneHeaderView<'a> {
+    pub title: &'a str,
+    pub badge: BadgeState,
+    pub badge_text: Option<&'a str>,
+    pub focused: bool,
+}
+
+/// Build `CellInstance` quads for a slim multi-pane header strip (`h ≈ 22 * dpi_scale`).
+/// Displays: status dot + title + optional single right-side badge text.
+#[allow(clippy::too_many_arguments)]
+pub fn build_pane_header(
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    dpi_scale: f32,
+    palette: &Palette,
+    router: &mut dyn GlyphRouter,
+    metrics: &FontMetrics,
+    view: &PaneHeaderView<'_>,
+) -> Vec<CellInstance> {
+    if w < 12.0 || h < 8.0 {
+        return Vec::new();
+    }
+    let k = dpi_scale.max(1.0);
+    let bg_of = |rgb: [u8; 3]| to_color(rgb);
+    let bg = rgb3(palette.bg);
+    let fg = rgb3(palette.fg);
+    let bar_bg = if view.focused {
+        mix(bg, fg, 0.08)
+    } else {
+        mix(bg, fg, 0.04)
+    };
+    let border = mix(bg, fg, 0.14);
+    let title_ink = if view.focused {
+        fg
+    } else {
+        mix(bar_bg, fg, 0.62)
+    };
+
+    let mut out = Vec::with_capacity(32);
+    out.push(CellInstance::solid(
+        x,
+        y,
+        w,
+        h,
+        bg_of(bar_bg),
+        bg_of(bar_bg),
+    ));
+    out.push(CellInstance::solid(
+        x,
+        (y + h - 1.0).max(y),
+        w,
+        1.0,
+        bg_of(border),
+        bg_of(border),
+    ));
+    if view.focused {
+        let accent = rgb3(palette.colors[4]);
+        out.push(CellInstance::solid(
+            x,
+            y,
+            (2.0 * k).round().max(2.0).min(w),
+            h,
+            bg_of(accent),
+            bg_of(accent),
+        ));
+    }
+
+    let pad_x = 8.0 * k;
+    let dot_d = (6.0 * k).round().max(4.0);
+    let dot_col = match view.badge {
+        BadgeState::Attention => rgb3(palette.colors[3]),
+        BadgeState::Running => rgb3(palette.colors[4]),
+        BadgeState::Idle => rgb3(palette.colors[2]),
+        BadgeState::None => {
+            if view.focused {
+                rgb3(palette.colors[4])
+            } else {
+                mix(bar_bg, fg, 0.35)
+            }
+        }
+    };
+    let dot_col = enforce_contrast(dot_col, bar_bg, palette.minimum_contrast);
+    let dot_x = x + pad_x;
+    out.push(rounded(
+        dot_x,
+        y + (h - dot_d) * 0.5,
+        dot_d,
+        dot_d,
+        dot_col,
+        bar_bg,
+        (dot_d * 0.5, dot_d * 0.5),
+    ));
+
+    let cw = metrics.cell_width.max(4.0);
+    let adv_of = |g: &GlyphInfo, r: &mut dyn GlyphRouter, ch: char| -> f32 {
+        r.ui_advance(ch)
+            .filter(|v| v.is_finite() && *v >= 0.0)
+            .unwrap_or_else(|| g.size_px[0].max(cw))
+    };
+
+    let mut right_limit = x + w - pad_x;
+    if let Some(note) = view.badge_text.filter(|s| !s.is_empty()) {
+        let mut b_glyphs = Vec::with_capacity(note.len().min(32));
+        let mut b_w = 0.0f32;
+        let max_badge_w = (w * 0.42).max(0.0);
+        for ch in note.chars().take(32) {
+            let g = router.route(ch, GlyphStyle::PLAIN);
+            let a = adv_of(&g, router, ch);
+            if b_w + a > max_badge_w {
+                break;
+            }
+            b_w += a;
+            b_glyphs.push((g, a));
+        }
+        if !b_glyphs.is_empty() && right_limit - b_w > dot_x + dot_d + 24.0 * k {
+            let bx_start = right_limit - b_w;
+            let b_ty = y + (h - metrics.line_height) * 0.5;
+            let badge_ink = match view.badge {
+                BadgeState::Attention => {
+                    enforce_contrast(rgb3(palette.colors[3]), bar_bg, palette.minimum_contrast)
+                }
+                BadgeState::Running => {
+                    enforce_contrast(rgb3(palette.colors[4]), bar_bg, palette.minimum_contrast)
+                }
+                _ => mix(bar_bg, fg, 0.58),
+            };
+            let mut bx = bx_start;
+            for (g, a) in &b_glyphs {
+                if g.size_px[0] > 0.0 {
+                    out.push(CellInstance::glyph(
+                        (bx + g.offset_px[0]).round(),
+                        (b_ty + g.offset_px[1]).round(),
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv,
+                        bg_of(badge_ink),
+                        bg_of(bar_bg),
+                        g.color,
+                    ));
+                }
+                bx += *a;
+            }
+            right_limit = bx_start - 8.0 * k;
+        }
+    }
+
+    let title_x = dot_x + dot_d + 6.0 * k;
+    let title_avail = (right_limit - title_x).max(0.0);
+    if title_avail > cw {
+        let ell = router.route('\u{2026}', GlyphStyle::PLAIN);
+        let ell_w = adv_of(&ell, router, '\u{2026}');
+        let mut glyphs = Vec::with_capacity(view.title.len().min(64));
+        let mut used = 0.0f32;
+        let mut truncated = false;
+        for ch in view.title.chars().take(128) {
+            let g = router.route(ch, GlyphStyle::PLAIN);
+            let a = adv_of(&g, router, ch);
+            if used + a > title_avail {
+                truncated = true;
+                break;
+            }
+            used += a;
+            glyphs.push((g, a));
+        }
+        if truncated {
+            while used + ell_w > title_avail {
+                let Some((_, a)) = glyphs.pop() else { break };
+                used -= a;
+            }
+            if ell_w <= title_avail {
+                glyphs.push((ell, ell_w));
+            }
+        }
+        let ty = y + (h - metrics.line_height) * 0.5;
+        let mut tx = title_x;
+        for (g, a) in &glyphs {
+            if g.size_px[0] > 0.0 {
+                out.push(CellInstance::glyph(
+                    (tx + g.offset_px[0]).round(),
+                    (ty + g.offset_px[1]).round(),
+                    g.size_px[0],
+                    g.size_px[1],
+                    g.uv,
+                    bg_of(title_ink),
+                    bg_of(bar_bg),
+                    g.color,
+                ));
+            }
+            tx += *a;
+        }
+    }
+
+    out
+}
 ///
 /// - `Full`:全部行重建(与 [`build_instances`] 全量黄金源逐字节等价,
 ///   黄金对拍测试锁定);
@@ -4773,6 +5112,112 @@ mod tests {
             assert!(
                 q.pos[0] >= 0.0 && q.pos[0] + q.size[0] <= 1200.0,
                 "palette quad out of viewport x bounds: {q:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strip_renders_domain_and_attention_pills_without_overlapping_title() {
+        let mut router = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 8.0,
+            glyph_h: 16.0,
+            wide: |_| false,
+        };
+        let mut hint = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 7.0,
+            glyph_h: 14.0,
+            wide: |_| false,
+        };
+        let metrics = metrics_8x16();
+        let sm = StripMetrics::from_scale(1.0);
+        let base = strip_quads(
+            &[("pwsh", true)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(860.0),
+                focus: 1.0,
+                ..Default::default()
+            },
+        );
+        let with_pills = strip_quads(
+            &[("pwsh", true)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(860.0),
+                focus: 1.0,
+                domain_label: Some("local · mux".into()),
+                attention_count: 2,
+                ..Default::default()
+            },
+        );
+        assert!(
+            with_pills.len() > base.len() + 10,
+            "expected domain + attention pills and glyphs to be emitted"
+        );
+        let rounded_pills: Vec<_> = with_pills
+            .iter()
+            .filter(|q| {
+                !q.is_glyph() && q.is_rounded() && q.pos[1] < sm.title_h && q.size[0] > 40.0
+            })
+            .collect();
+        assert!(
+            rounded_pills.len() >= 2,
+            "expected both domain pill (left) and attention pill (right), got {rounded_pills:?}"
+        );
+    }
+
+    #[test]
+    fn slim_pane_header_emits_dot_title_and_optional_badge() {
+        let mut router = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 8.0,
+            glyph_h: 14.0,
+            wide: |_| false,
+        };
+        let metrics = metrics_8x16();
+        let quads = build_pane_header(
+            10.0,
+            66.0,
+            400.0,
+            22.0,
+            1.0,
+            &Palette::DEFAULT,
+            &mut router,
+            &metrics,
+            &PaneHeaderView {
+                title: "claude-code",
+                badge: BadgeState::Attention,
+                badge_text: Some("Waiting"),
+                focused: true,
+            },
+        );
+        assert!(
+            quads.len() > 10,
+            "expected bar, dot, title, and badge glyphs"
+        );
+        assert!(
+            quads
+                .iter()
+                .any(|q| !q.is_glyph() && q.is_rounded() && q.size[0] <= 8.0),
+            "expected status dot"
+        );
+        for q in &quads {
+            assert!(
+                q.pos[0] >= 10.0 && q.pos[0] + q.size[0] <= 412.0,
+                "pane header quad out of horizontal bounds: {q:?}"
             );
         }
     }
