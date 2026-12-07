@@ -132,6 +132,16 @@ pub enum Action {
     JumpPrevPrompt,
     /// OSC 133 jump(D37):跳下一个 prompt 行;越过最新 = 回底部跟随。
     JumpNextPrompt,
+    /// 分屏临时最大化与还原(#190)。
+    TogglePaneZoom,
+    /// 键盘按方向调整分屏比例(#191)。
+    ResizePane(crate::layout::ResizeDir),
+    /// 一键均分当前标签所有分屏(#191)。
+    EqualizeSplits,
+    /// 与先序下一个分屏互换位置(#191)。
+    SwapPaneNext,
+    /// 将当前分屏拆出为独立标签(#191)。
+    BreakPaneToTab,
 }
 
 /// 键位表:用户条目在前(优先),默认表垫底。
@@ -253,6 +263,14 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "focus_right" => Some(Action::FocusNeighbor(Key::Right)),
         "focus_up" => Some(Action::FocusNeighbor(Key::Up)),
         "focus_down" => Some(Action::FocusNeighbor(Key::Down)),
+        "toggle_pane_zoom" => Some(Action::TogglePaneZoom),
+        "resize_pane_left" => Some(Action::ResizePane(crate::layout::ResizeDir::Left)),
+        "resize_pane_right" => Some(Action::ResizePane(crate::layout::ResizeDir::Right)),
+        "resize_pane_up" => Some(Action::ResizePane(crate::layout::ResizeDir::Up)),
+        "resize_pane_down" => Some(Action::ResizePane(crate::layout::ResizeDir::Down)),
+        "equalize_splits" => Some(Action::EqualizeSplits),
+        "swap_pane_next" => Some(Action::SwapPaneNext),
+        "break_pane_to_tab" => Some(Action::BreakPaneToTab),
         _ => {
             // goto_tab_1 ..= goto_tab_9
             let n = name.strip_prefix("goto_tab_")?;
@@ -295,6 +313,24 @@ mod tests {
             ("shift+pagedown", Action::ScrollPage(-1)),
             ("ctrl+shift+home", Action::ScrollTop),
             ("ctrl+shift+end", Action::ScrollBottom),
+            ("ctrl+shift+enter", Action::TogglePaneZoom),
+            (
+                "alt+shift+left",
+                Action::ResizePane(crate::layout::ResizeDir::Left),
+            ),
+            (
+                "alt+shift+right",
+                Action::ResizePane(crate::layout::ResizeDir::Right),
+            ),
+            (
+                "alt+shift+up",
+                Action::ResizePane(crate::layout::ResizeDir::Up),
+            ),
+            (
+                "alt+shift+down",
+                Action::ResizePane(crate::layout::ResizeDir::Down),
+            ),
+            ("ctrl+shift+e", Action::EqualizeSplits),
         ];
         assert_eq!(keymap.binds.len(), expected.len() + 9);
         for (source, action) in expected {
