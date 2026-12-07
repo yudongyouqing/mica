@@ -3,7 +3,10 @@
 use std::time::Duration;
 
 fn main() {
-    let mut config = mica_mux::server::MuxConfig::default();
+    let mut config = mica_mux::server::MuxConfig {
+        gui_launcher: Some(mica_mux::server::default_gui_launcher()),
+        ..mica_mux::server::MuxConfig::default()
+    };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {

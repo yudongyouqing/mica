@@ -60,7 +60,11 @@ pub(super) fn resize_terminal(terminal: &mut Terminal, area: mica_core::layout::
         terminal.metrics.cell_width.round() as u16,
         terminal.metrics.line_height.round() as u16,
     );
-    let _ = terminal.session.resize(cols, rows);
+    if terminal.mux_backed {
+        mux_bridge::resize_pane(terminal.pane_id, cols, rows);
+    } else {
+        let _ = terminal.session.resize(cols, rows);
+    }
     terminal.force_full = true;
     terminal.content_gen = terminal.content_gen.wrapping_add(1);
     true
@@ -624,7 +628,9 @@ pub(super) unsafe fn split_pane(hwnd: HWND, dir: mica_core::layout::SplitDir) {
             p.terminal.force_full = true;
         }
         let _ = &slot;
-        spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
+        if let Some(reader) = reader {
+            spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
+        }
     });
 }
 
@@ -715,7 +721,9 @@ pub(super) unsafe fn split_pane_with_options(
         for p in tab.panes.iter_mut() {
             p.terminal.force_full = true;
         }
-        spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
+        if let Some(reader) = reader {
+            spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
+        }
         built = Some((tab_index, pane_id));
     });
     outcome?;
@@ -745,7 +753,7 @@ pub(super) unsafe fn split_pane_with_options(
 pub(super) unsafe fn create_pane(
     hwnd: HWND,
     shell_command: &str,
-) -> Result<(PaneState, PtyReader), String> {
+) -> Result<(PaneState, Option<PtyReader>), String> {
     create_pane_with_size(hwnd, shell_command, None, None)
 }
 
@@ -756,7 +764,7 @@ pub(super) unsafe fn create_pane_with_size(
     shell_command: &str,
     font_size: Option<f32>,
     cwd: Option<&str>,
-) -> Result<(PaneState, PtyReader), String> {
+) -> Result<(PaneState, Option<PtyReader>), String> {
     create_pane_with_options(hwnd, shell_command, font_size, cwd, None)
 }
 
@@ -766,7 +774,11 @@ pub(super) unsafe fn create_pane_with_options(
     font_size: Option<f32>,
     cwd: Option<&str>,
     extra_env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<(PaneState, PtyReader), String> {
+) -> Result<(PaneState, Option<PtyReader>), String> {
+    if mux_bridge::is_attached() {
+        let pane = mux_bridge::create_mux_pane(hwnd, shell_command, font_size, cwd, extra_env)?;
+        return Ok((pane, None));
+    }
     let (families, size_pt) = TAB_SEED.with(|s| s.borrow().clone());
     let size_pt = font_size
         .filter(|s| (6.0..=72.0).contains(s))
@@ -846,6 +858,7 @@ pub(super) unsafe fn create_pane_with_options(
     let terminal = Terminal {
         term,
         pane_id,
+        mux_backed: false,
         initial_cwd: initial_cwd.clone(),
         extra_env,
         badge: None,
@@ -878,7 +891,7 @@ pub(super) unsafe fn create_pane_with_options(
             id: pane_id,
             terminal,
         },
-        reader,
+        Some(reader),
     ))
 }
 
@@ -1018,7 +1031,11 @@ pub(super) unsafe fn start_tab_with_options(
     .inspect(|info| debug_assert_eq!(info.pane_id, pane_id))
 }
 
-unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title: String) -> usize {
+unsafe fn install_tab(
+    hwnd: HWND,
+    (pane, reader): (PaneState, Option<PtyReader>),
+    title: String,
+) -> usize {
     let old_active = ACTIVE.get();
     let index = TABS.with(|tabs| old_active.saturating_add(1).min(tabs.borrow().len()));
     let pane_id = pane.id;
@@ -1052,7 +1069,9 @@ unsafe fn install_tab(hwnd: HWND, (pane, reader): (PaneState, PtyReader), title:
     tab_follow_active();
     if let Some(slot) = SHARED_HWND.with(|s| s.borrow().clone()) {
         let _ = &slot;
-        spawn_render_forwarder(reader, pty_buf, id, fwd_epoch);
+        if let Some(reader) = reader {
+            spawn_render_forwarder(reader, pty_buf, id, fwd_epoch);
+        }
     }
     index
 }

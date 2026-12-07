@@ -562,7 +562,9 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
             tab_follow_active();
             if let Some(slot) = SHARED_HWND.with(|s| s.borrow().clone()) {
                 let _ = &slot;
-                spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
+                if let Some(reader) = reader {
+                    spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
+                }
             }
             draw_frame();
         }

@@ -164,6 +164,7 @@ impl MainFixture {
         )
         .unwrap();
         let (pane, reader) = create_pane(hwnd, &probe_command()).unwrap();
+        let reader = reader.expect("local test pane has PtyReader");
         let id = pane.id;
         TABS.with(|tabs| {
             *tabs.borrow_mut() = vec![TabState {

@@ -64,6 +64,7 @@ fn hello_negotiation_and_suppress_native_toast_lifecycle() {
     let mut srv = server::start(MuxConfig {
         endpoint: ep.clone(),
         idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
     })
     .expect("start mux server");
 
@@ -125,6 +126,7 @@ fn headless_spawn_injects_non_overridable_mica_pane_id_and_supports_metadata_cru
     let mut srv = server::start(MuxConfig {
         endpoint: ep.clone(),
         idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
     })
     .expect("start mux server");
 
@@ -295,6 +297,7 @@ fn subscribe_screen_streams_initial_full_and_throttled_live_frames() {
     let mut srv = server::start(MuxConfig {
         endpoint: ep.clone(),
         idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
     })
     .expect("start mux server");
 
@@ -414,6 +417,7 @@ fn events_subscribe_replays_after_seq_and_emits_resync_required_on_gap() {
     let mut srv = server::start(MuxConfig {
         endpoint: ep.clone(),
         idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
     })
     .expect("start mux server");
 
@@ -506,6 +510,7 @@ fn zero_pane_idle_grace_auto_exits_daemon() {
     let srv = server::start(MuxConfig {
         endpoint: ep.clone(),
         idle_grace: Duration::from_millis(180),
+        ..MuxConfig::default()
     })
     .expect("start mux server");
 

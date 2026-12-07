@@ -418,6 +418,9 @@ pub fn reaper_stats() -> (usize, usize, usize, bool) {
 ///    Surface/行缓存/路由(COM)/调色板等 CPU 状态当场 Drop——config
 ///    热重载每轮都这么换 router,无内核阻塞面,有先例。
 pub fn close_terminal(mut t: super::Terminal) {
+    if t.mux_backed {
+        super::mux_bridge::close_pane(t.pane_id);
+    }
     super::window_ipc::pane_closed(t.pane_id);
     // 关闭序(T08 二次返工):先关写队列与输出积压(全部等待者脱身;
     // writer 若阻塞在写端,由杀子引发的管道断/EOF 退场)→ 杀子(写端
@@ -470,6 +473,31 @@ pub fn close_terminal(mut t: super::Terminal) {
             drops_t0.elapsed().as_millis()
         );
     }
+}
+
+/// Mode 2 Window `×` Detach teardown: drops local GUI rendering state for a mux-backed
+/// terminal WITHOUT killing the PTY in `mica-mux` and WITHOUT emitting `pane_closed`.
+pub fn detach_terminal(t: super::Terminal) {
+    t.writeq.close();
+    t.pty_buf.close();
+    let super::Terminal {
+        term,
+        session: _,
+        session_permit: _permit,
+        pty_buf,
+        writeq,
+        router,
+        row_insts,
+        strip_router,
+        ..
+    } = t;
+    drop(pty_buf);
+    drop(writeq);
+    drop(_permit);
+    drop(term);
+    drop(router);
+    drop(strip_router);
+    drop(row_insts);
 }
 
 #[cfg(test)]

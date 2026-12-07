@@ -226,6 +226,7 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
     let terminal = Terminal {
         term,
         pane_id,
+        mux_backed: false,
         initial_cwd: initial_cwd.clone(),
         extra_env: Default::default(),
         badge: None,
