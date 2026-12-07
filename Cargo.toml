@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/mica-core", "crates/mica-render", "crates/mica-app"]
+members = ["crates/mica-core", "crates/mica-mux", "crates/mica-render", "crates/mica-app"]
 
 [workspace.package]
 edition = "2024"
