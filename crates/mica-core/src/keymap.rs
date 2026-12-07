@@ -142,6 +142,8 @@ pub enum Action {
     SwapPaneNext,
     /// 将当前分屏拆出为独立标签(#191)。
     BreakPaneToTab,
+    /// 打开/关闭纯 wgpu 命令面板(#192,默认 Ctrl+Shift+P)。
+    CommandPalette,
 }
 
 /// 键位表:用户条目在前(优先),默认表垫底。
@@ -176,6 +178,52 @@ impl Keymap {
             .find(|(t, _)| t.mods == mods && t.key == key)
             .map(|(_, a)| *a)
     }
+
+    /// Format the first active shortcut bound to `action` (for Command Palette display).
+    pub fn shortcut_for(&self, action: Action) -> Option<String> {
+        self.binds
+            .iter()
+            .find(|(_, a)| *a == action)
+            .map(|(t, _)| format_trigger(*t))
+    }
+}
+
+/// Format a [`Trigger`] into human-readable shortcut text (e.g. `Ctrl+Shift+P`).
+pub fn format_trigger(trigger: Trigger) -> String {
+    let mut parts: Vec<String> = Vec::with_capacity(5);
+    if trigger.mods.ctrl {
+        parts.push("Ctrl".into());
+    }
+    if trigger.mods.alt {
+        parts.push("Alt".into());
+    }
+    if trigger.mods.shift {
+        parts.push("Shift".into());
+    }
+    if trigger.mods.win {
+        parts.push("Win".into());
+    }
+    let key = match trigger.key {
+        TriggerKey::Key(Key::Enter) => "Enter".into(),
+        TriggerKey::Key(Key::Backspace) => "Backspace".into(),
+        TriggerKey::Key(Key::Tab) => "Tab".into(),
+        TriggerKey::Key(Key::Escape) => "Esc".into(),
+        TriggerKey::Key(Key::Up) => "Up".into(),
+        TriggerKey::Key(Key::Down) => "Down".into(),
+        TriggerKey::Key(Key::Left) => "Left".into(),
+        TriggerKey::Key(Key::Right) => "Right".into(),
+        TriggerKey::Key(Key::Home) => "Home".into(),
+        TriggerKey::Key(Key::End) => "End".into(),
+        TriggerKey::Key(Key::Delete) => "Del".into(),
+        TriggerKey::Key(Key::PageUp) => "PgUp".into(),
+        TriggerKey::Key(Key::PageDown) => "PgDn".into(),
+        TriggerKey::Key(Key::Grave) => "`".into(),
+        TriggerKey::Letter(c) => c.to_ascii_uppercase().to_string(),
+        TriggerKey::Digit(d) => d.to_string(),
+        TriggerKey::Insert => "Ins".into(),
+    };
+    parts.push(key);
+    parts.join("+")
 }
 
 /// 解析触发器语法:`ctrl+shift+t`、`shift+pageup`、`alt+d`、`f5`。
@@ -271,6 +319,7 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "equalize_splits" => Some(Action::EqualizeSplits),
         "swap_pane_next" => Some(Action::SwapPaneNext),
         "break_pane_to_tab" => Some(Action::BreakPaneToTab),
+        "command_palette" | "toggle_command_palette" => Some(Action::CommandPalette),
         _ => {
             // goto_tab_1 ..= goto_tab_9
             let n = name.strip_prefix("goto_tab_")?;
@@ -331,6 +380,7 @@ mod tests {
                 Action::ResizePane(crate::layout::ResizeDir::Down),
             ),
             ("ctrl+shift+e", Action::EqualizeSplits),
+            ("ctrl+shift+p", Action::CommandPalette),
         ];
         assert_eq!(keymap.binds.len(), expected.len() + 9);
         for (source, action) in expected {

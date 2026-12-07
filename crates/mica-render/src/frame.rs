@@ -1743,6 +1743,289 @@ pub fn tooltip_quads(
     out
 }
 
+/// One visible item row inside the pure `wgpu` Command Palette overlay (#192).
+pub struct PaletteRowView<'a> {
+    pub category: &'a str,
+    pub title: &'a str,
+    pub shortcut: Option<&'a str>,
+    pub selected: bool,
+}
+
+/// Snapshot fed into [`build_command_palette`] each frame while the palette is open.
+pub struct PaletteOverlayView<'a> {
+    pub query: &'a str,
+    pub total_matches: usize,
+    pub rows: &'a [PaletteRowView<'a>],
+}
+
+/// Render a centered, pure-`wgpu` Command Palette overlay (`Ctrl+Shift+P`, #192)
+/// reusing `CellInstance` rounded cards and the window's active `GlyphRouter`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_command_palette(
+    viewport_w: f32,
+    viewport_h: f32,
+    strip_h: f32,
+    dpi_scale: f32,
+    palette: &Palette,
+    router: &mut dyn GlyphRouter,
+    metrics: &FontMetrics,
+    view: &PaletteOverlayView<'_>,
+) -> Vec<CellInstance> {
+    let k = dpi_scale.max(1.0);
+    let bg_of = |rgb: [u8; 3]| to_color(rgb);
+    let bg = rgb3(palette.bg);
+    let fg = rgb3(palette.fg);
+    let accent = rgb3(palette.colors[4]);
+    let card_bg = mix(bg, fg, 0.08);
+    let border = mix(bg, fg, 0.24);
+    let divider = mix(bg, fg, 0.16);
+    let sel_bg = mix(card_bg, accent, 0.28);
+    let muted = mix(card_bg, fg, 0.56);
+    let tag_bg = mix(card_bg, fg, 0.10);
+
+    let pad_x = 14.0 * k;
+    let pad_y = 8.0 * k;
+    let input_h = (metrics.line_height + 14.0 * k).round();
+    let row_h = (metrics.line_height + 10.0 * k).round();
+    let max_card_w = (540.0 * k).min((viewport_w - 32.0 * k).max(200.0));
+    let card_w = max_card_w.round();
+    let row_count = view.rows.len().max(1);
+    let list_h = row_count as f32 * row_h + pad_y;
+    let card_h =
+        (input_h + 1.0 + list_h).min((viewport_h - strip_h - 32.0 * k).max(input_h + row_h));
+    let card_x = ((viewport_w - card_w) * 0.5).max(8.0 * k).round();
+    let card_y = (strip_h + 22.0 * k).round();
+    let radius = 10.0 * k;
+
+    let mut out = Vec::with_capacity(64 + view.rows.len() * 32);
+
+    out.push(rounded_hard(
+        card_x - 1.0,
+        card_y - 1.0,
+        card_w + 2.0,
+        card_h + 2.0,
+        border,
+        radius + 1.0,
+    ));
+    out.push(rounded_hard(
+        card_x, card_y, card_w, card_h, card_bg, radius,
+    ));
+
+    let draw_text = |out: &mut Vec<CellInstance>,
+                     router: &mut dyn GlyphRouter,
+                     text: &str,
+                     start_x: f32,
+                     top_y: f32,
+                     max_w: f32,
+                     ink: [u8; 3],
+                     face: [u8; 3]|
+     -> f32 {
+        let mut pen = start_x;
+        let end_x = start_x + max_w;
+        for ch in text.chars() {
+            let g = router.route(ch, GlyphStyle::PLAIN);
+            let adv = g.size_px[0].max(metrics.cell_width);
+            if pen + adv > end_x {
+                let ell = router.route('…', GlyphStyle::PLAIN);
+                if ell.size_px[0] > 0.0 && pen + ell.size_px[0] <= end_x + metrics.cell_width {
+                    out.push(CellInstance::glyph(
+                        pen + ell.offset_px[0],
+                        top_y + ell.offset_px[1],
+                        ell.size_px[0],
+                        ell.size_px[1],
+                        ell.uv,
+                        bg_of(ink),
+                        bg_of(face),
+                        ell.color,
+                    ));
+                }
+                break;
+            }
+            if g.size_px[0] > 0.0 {
+                out.push(CellInstance::glyph(
+                    pen + g.offset_px[0],
+                    top_y + g.offset_px[1],
+                    g.size_px[0],
+                    g.size_px[1],
+                    g.uv,
+                    bg_of(ink),
+                    bg_of(face),
+                    g.color,
+                ));
+            }
+            pen += adv;
+        }
+        pen - start_x
+    };
+
+    let input_text_y = card_y + (input_h - metrics.line_height) * 0.5;
+    let prompt_w = draw_text(
+        &mut out,
+        router,
+        "> ",
+        card_x + pad_x,
+        input_text_y,
+        metrics.cell_width * 3.0,
+        accent,
+        card_bg,
+    );
+    let count_str = format!("{}", view.total_matches);
+    let count_w = count_str.chars().count() as f32 * metrics.cell_width;
+    let query_x = card_x + pad_x + prompt_w;
+    let query_max_w =
+        (card_w - pad_x * 2.0 - prompt_w - count_w - 16.0 * k).max(metrics.cell_width * 4.0);
+    if view.query.is_empty() {
+        draw_text(
+            &mut out,
+            router,
+            "Type a command, session, profile, or theme...",
+            query_x,
+            input_text_y,
+            query_max_w,
+            muted,
+            card_bg,
+        );
+    } else {
+        let q_w = draw_text(
+            &mut out,
+            router,
+            view.query,
+            query_x,
+            input_text_y,
+            query_max_w,
+            fg,
+            card_bg,
+        );
+        out.push(CellInstance::solid(
+            (query_x + q_w + 1.0).min(query_x + query_max_w),
+            input_text_y + 1.0,
+            (2.0 * k).round().max(1.0),
+            (metrics.line_height - 2.0).max(4.0),
+            bg_of(accent),
+            bg_of(accent),
+        ));
+    }
+    draw_text(
+        &mut out,
+        router,
+        &count_str,
+        card_x + card_w - pad_x - count_w,
+        input_text_y,
+        count_w + metrics.cell_width,
+        muted,
+        card_bg,
+    );
+
+    let div_y = card_y + input_h;
+    out.push(CellInstance::solid(
+        card_x,
+        div_y,
+        card_w,
+        1.0,
+        bg_of(divider),
+        bg_of(divider),
+    ));
+
+    let list_top = div_y + 1.0 + pad_y * 0.5;
+    if view.rows.is_empty() {
+        draw_text(
+            &mut out,
+            router,
+            "No matching commands",
+            card_x + pad_x,
+            list_top + (row_h - metrics.line_height) * 0.5,
+            card_w - pad_x * 2.0,
+            muted,
+            card_bg,
+        );
+        return out;
+    }
+
+    let tag_slot_w = (metrics.cell_width * 8.5).round();
+    for (idx, row) in view.rows.iter().enumerate() {
+        let ry = list_top + idx as f32 * row_h;
+        if ry + row_h > card_y + card_h {
+            break;
+        }
+        let face = if row.selected { sel_bg } else { card_bg };
+        if row.selected {
+            let inset_x = 6.0 * k;
+            out.push(rounded(
+                card_x + inset_x,
+                ry + 1.0,
+                (card_w - inset_x * 2.0).max(1.0),
+                (row_h - 2.0).max(1.0),
+                sel_bg,
+                card_bg,
+                (6.0 * k, 6.0 * k),
+            ));
+        }
+
+        let text_y = ry + (row_h - metrics.line_height) * 0.5;
+        let tag_x = card_x + pad_x;
+        let tag_pill_bg = if row.selected {
+            mix(sel_bg, fg, 0.12)
+        } else {
+            tag_bg
+        };
+        let tag_w = (row.category.chars().count() as f32 * metrics.cell_width + 8.0 * k)
+            .min(tag_slot_w - 4.0 * k);
+        out.push(rounded(
+            tag_x,
+            ry + 3.0 * k,
+            tag_w,
+            (row_h - 6.0 * k).max(1.0),
+            tag_pill_bg,
+            face,
+            (4.0 * k, 4.0 * k),
+        ));
+        draw_text(
+            &mut out,
+            router,
+            row.category,
+            tag_x + 4.0 * k,
+            text_y,
+            (tag_w - 6.0 * k).max(metrics.cell_width),
+            if row.selected { fg } else { muted },
+            tag_pill_bg,
+        );
+
+        let shortcut_w = row
+            .shortcut
+            .map(|s| s.chars().count() as f32 * metrics.cell_width + 10.0 * k)
+            .unwrap_or(0.0);
+        let title_x = tag_x + tag_slot_w;
+        let title_max_w =
+            (card_x + card_w - pad_x - shortcut_w - title_x).max(metrics.cell_width * 4.0);
+        draw_text(
+            &mut out,
+            router,
+            row.title,
+            title_x,
+            text_y,
+            title_max_w,
+            fg,
+            face,
+        );
+
+        if let Some(sc) = row.shortcut {
+            let sc_x = card_x + card_w - pad_x - (sc.chars().count() as f32 * metrics.cell_width);
+            draw_text(
+                &mut out,
+                router,
+                sc,
+                sc_x,
+                text_y,
+                shortcut_w,
+                if row.selected { fg } else { muted },
+                face,
+            );
+        }
+    }
+
+    out
+}
+
 /// 行级重建入口(Task 8),按 `damage` 分路:
 ///
 /// - `Full`:全部行重建(与 [`build_instances`] 全量黄金源逐字节等价,
@@ -4438,6 +4721,60 @@ mod tests {
         assert_eq!((rows[1].bg[0].pos[0], rows[1].bg[0].size[0]), (0.0, 24.0));
         assert_eq!((rows[1].bg[1].pos[0], rows[1].bg[1].size[0]), (24.0, 32.0));
         assert_eq!((rows[1].bg[2].pos[0], rows[1].bg[2].size[0]), (56.0, 104.0));
+    }
+
+    #[test]
+    fn command_palette_renders_centered_card_and_selected_row() {
+        let mut router = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 8.0,
+            glyph_h: 16.0,
+            wide: |_| false,
+        };
+        let metrics = metrics_8x16();
+        let rows = [
+            PaletteRowView {
+                category: "Action",
+                title: "Toggle Pane Zoom",
+                shortcut: Some("Ctrl+Shift+Enter"),
+                selected: true,
+            },
+            PaletteRowView {
+                category: "Session",
+                title: "pwsh",
+                shortcut: None,
+                selected: false,
+            },
+        ];
+        let view = PaletteOverlayView {
+            query: "zoom",
+            total_matches: 2,
+            rows: &rows,
+        };
+        let quads = build_command_palette(
+            1200.0,
+            800.0,
+            66.0,
+            1.0,
+            &Palette::DEFAULT,
+            &mut router,
+            &metrics,
+            &view,
+        );
+        assert!(quads.len() > 20, "expected card, highlight, and glyphs");
+        assert!(
+            quads
+                .iter()
+                .any(|q| !q.is_glyph() && q.is_rounded() && q.size[0] >= 500.0),
+            "expected centered rounded palette card"
+        );
+        for q in &quads {
+            assert!(
+                q.pos[0] >= 0.0 && q.pos[0] + q.size[0] <= 1200.0,
+                "palette quad out of viewport x bounds: {q:?}"
+            );
+        }
     }
 }
 

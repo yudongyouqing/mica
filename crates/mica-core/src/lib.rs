@@ -6,6 +6,7 @@ pub mod input;
 pub mod ipc;
 pub mod keymap;
 pub mod layout;
+pub mod palette_cmd;
 pub mod profile;
 pub mod protocol;
 pub mod pty;

@@ -173,4 +173,5 @@ keybind = alt+shift+right = resize_pane_right
 keybind = alt+shift+up = resize_pane_up
 keybind = alt+shift+down = resize_pane_down
 keybind = ctrl+shift+e = equalize_splits
+keybind = ctrl+shift+p = command_palette
 # Unbound actions available for custom bindings: scroll_line_up, scroll_line_down, swap_pane_next, break_pane_to_tab.
