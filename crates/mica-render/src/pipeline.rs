@@ -1891,14 +1891,20 @@ impl Renderer {
         let frame = match surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
-            // 表面过期/丢失:重新 configure,下一帧恢复
+            // 表面过期/丢失:重新 configure 后立即重试取帧一次,避免清黑 swapchain 后空返导致黑屏
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
-                let _exclusive = self
-                    .queue_gate
-                    .as_ref()
-                    .map(|g| g.write().unwrap_or_else(|e| e.into_inner()));
-                surface.configure(&self.device, config);
-                return false;
+                {
+                    let _exclusive = self
+                        .queue_gate
+                        .as_ref()
+                        .map(|g| g.write().unwrap_or_else(|e| e.into_inner()));
+                    surface.configure(&self.device, config);
+                }
+                match surface.get_current_texture() {
+                    wgpu::CurrentSurfaceTexture::Success(texture)
+                    | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
+                    _ => return false,
+                }
             }
             _ => return false, // Timeout/Occluded/Validation:跳过本帧
         };

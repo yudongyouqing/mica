@@ -658,7 +658,7 @@ pub(super) fn link_at(px: i32, py: i32) -> Option<String> {
     })
 }
 
-/// 纯文本 http:// / https:// URL 扫描:返回 (起始列, 占格宽, 规范 URL)。
+/// 纯文本 http:// / https:// / file:// URL 扫描:返回 (起始列, 占格宽, 规范 URL)。
 /// 剥离末尾标点(如句号/逗号/引号),并按括号配平保留维基/文档链接里的 `(...)`。
 pub(super) fn all_url_spans(text: &str, cell_of: &[usize]) -> Vec<(usize, usize, String)> {
     if !text.contains("://") {
@@ -674,10 +674,12 @@ pub(super) fn all_url_spans(text: &str, cell_of: &[usize]) -> Vec<(usize, usize,
     let mut out = Vec::new();
     let mut i = 0;
     while i < chars.len() {
-        let scheme_len = if starts_with_ascii_ci(&chars[i..], "https://") {
-            8
+        let (scheme_len, is_file) = if starts_with_ascii_ci(&chars[i..], "https://") {
+            (8, false)
         } else if starts_with_ascii_ci(&chars[i..], "http://") {
-            7
+            (7, false)
+        } else if starts_with_ascii_ci(&chars[i..], "file://") {
+            (7, true)
         } else {
             i += 1;
             continue;
@@ -709,10 +711,11 @@ pub(super) fn all_url_spans(text: &str, cell_of: &[usize]) -> Vec<(usize, usize,
                 break;
             }
         }
-        if end > start + scheme_len
+        let valid_first = end > start + scheme_len
             && (chars[start + scheme_len].is_ascii_alphanumeric()
-                || chars[start + scheme_len] == '[')
-        {
+                || chars[start + scheme_len] == '['
+                || (is_file && chars[start + scheme_len] == '/'));
+        if valid_first {
             let url: String = chars[start..end].iter().collect();
             let c0 = *cell_of.get(start).unwrap_or(&start);
             let c_end = cell_of
@@ -726,6 +729,61 @@ pub(super) fn all_url_spans(text: &str, cell_of: &[usize]) -> Vec<(usize, usize,
         i = end.max(start + 1);
     }
     out
+}
+
+/// 将 `ShellExecuteW` 的打开目标规范化:Windows `ShellExecuteW("open", ...)`
+/// 遇到带百分号编码、`#L10` 锚点或本地 `.html` 的 `file:///` URI 常静默失败,
+/// 此处将其转为本机 Windows 路径(`C:\...` 或 UNC `\\server\share\...`),
+/// 其他协议(`http://`/`https://` 等)与普通路径原样透传。
+pub(super) fn resolve_shell_open_target(uri: &str) -> String {
+    let Some(rest) = uri
+        .get(..7)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("file://"))
+        .map(|_| &uri[7..])
+    else {
+        return uri.to_string();
+    };
+    let path_part = rest.split(['#', '?']).next().unwrap_or(rest);
+    let (is_unc, raw_path) = if path_part.starts_with('/') {
+        (false, path_part)
+    } else if let Some(after_local) = path_part
+        .get(..10)
+        .filter(|p| p.eq_ignore_ascii_case("localhost/"))
+        .map(|_| &path_part[9..])
+    {
+        (false, after_local)
+    } else {
+        (true, path_part)
+    };
+    let decoded = percent_decode_utf8(raw_path);
+    if is_unc {
+        format!(r"\\{}", decoded.replace('/', "\\"))
+    } else {
+        let stripped = match decoded.as_bytes() {
+            [b'/', drive, b':', ..] if drive.is_ascii_alphabetic() => &decoded[1..],
+            _ => decoded.as_str(),
+        };
+        stripped.replace('/', "\\")
+    }
+}
+
+fn percent_decode_utf8(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).ok();
+            if let Some(v) = hex.and_then(|h| u8::from_str_radix(h, 16).ok()) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn starts_with_ascii_ci(chars: &[char], prefix: &str) -> bool {

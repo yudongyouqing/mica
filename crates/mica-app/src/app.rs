@@ -976,7 +976,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if current_mods().ctrl
                 && let Some(uri) = link_at(px, py)
             {
-                let uri = windows::core::HSTRING::from(uri);
+                let target = resolve_shell_open_target(&uri);
+                let uri = windows::core::HSTRING::from(target);
                 // SAFETY: OS open;失败静默(scheme 异常不弹窗)
                 unsafe {
                     ShellExecuteW(
@@ -2104,8 +2105,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(0)
         }
         WM_PAINT => {
-            // 绘制节奏由消息循环控制;这里只清掉无效区积压
+            // 先清无效区防重入循环;窗口已就绪且非最小化时补绘一帧,
+            // 防止最小化还原 / 锁屏唤醒 / DWM 重绘或 swapchain 过期后残留黑屏。
             let _ = ValidateRect(Some(hwnd), None);
+            if !windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool()
+                && GPU.with(|g| g.borrow().is_some())
+                && !TABS.with(|t| t.borrow().is_empty())
+            {
+                draw_frame();
+            }
             LRESULT(0)
         }
         WM_SETTINGCHANGE | WM_THEMECHANGED => {
@@ -2459,6 +2467,52 @@ mod tests {
             Some("http://127.0.0.1:18765/ui.html")
         );
         assert_eq!(super::detect_url_token(text, &cell_of, 0), None);
+    }
+
+    #[test]
+    fn file_uri_detection_and_shell_target_normalization() {
+        let text = "预览 (file:///C:/Users/demo/preview_(1).html), 见 file:///C:/Project%20folder/%E9%A1%B9%E7%9B%AE/a.md#L10。";
+        let mut cell_of = Vec::new();
+        let mut col = 0;
+        for ch in text.chars() {
+            cell_of.push(col);
+            col += if ch.is_ascii() { 1 } else { 2 };
+        }
+        cell_of.push(col);
+
+        assert_eq!(
+            super::detect_url_token(text, &cell_of, 10).as_deref(),
+            Some("file:///C:/Users/demo/preview_(1).html")
+        );
+        let second_start =
+            col - 2 - "file:///C:/Project%20folder/%E9%A1%B9%E7%9B%AE/a.md#L10".len();
+        assert_eq!(
+            super::detect_url_token(text, &cell_of, second_start + 8).as_deref(),
+            Some("file:///C:/Project%20folder/%E9%A1%B9%E7%9B%AE/a.md#L10")
+        );
+
+        assert_eq!(
+            super::resolve_shell_open_target("file:///C:/Users/demo/mica-mux-preview.html"),
+            r"C:\Users\demo\mica-mux-preview.html"
+        );
+        assert_eq!(
+            super::resolve_shell_open_target(
+                "file:///C:/Project%20folder/%E9%A1%B9%E7%9B%AE/mica/CLAUDE.md#L10-L20"
+            ),
+            r"C:\Project folder\项目\mica\CLAUDE.md"
+        );
+        assert_eq!(
+            super::resolve_shell_open_target("file://localhost/D:/a%20b/index.html?x=1"),
+            r"D:\a b\index.html"
+        );
+        assert_eq!(
+            super::resolve_shell_open_target("file://server/share/my%20doc.html"),
+            r"\\server\share\my doc.html"
+        );
+        assert_eq!(
+            super::resolve_shell_open_target("https://github.com/yudongyouqing/mica"),
+            "https://github.com/yudongyouqing/mica"
+        );
     }
 
     #[test]
