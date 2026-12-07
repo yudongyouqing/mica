@@ -2,41 +2,114 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use mica_core::ipc::{BadgeState, PaneBadge, PromptState, READ_TEXT_MAX_BYTES};
-use mica_core::pty::{PtySession, PtyWriterHandle, default_shell_command};
+use mica_core::pty::{PtySession, PtyWriterHandle, command_from_str, default_shell_command};
 use mica_core::surface::{ScreenSize, Surface};
 use portable_pty::CommandBuilder;
 
+use crate::gui_proto::{
+    AttachedPaneState, GuiSpawnRequest, GuiToMux, MuxToGui, PANE_REPLAY_RING_BYTES, RawOutputRing,
+    read_gui_to_mux, write_mux_to_gui,
+};
 use crate::protocol::{
     EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams, MicaDomainInfo, MicaDomainKind,
     MicaDomainState, MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressState,
     PROTOCOL_VERSION, PaneCloseParams, PaneCloseReason, PaneFocusParams, PaneListParams,
     PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams, RpcEvent,
-    RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams,
+    RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams, SpawnMode,
     SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
 };
 use crate::screen::ScreenSubState;
+use crate::snapshot::{self, SessionSnapshot};
 use crate::transport::{self, ConnReader, ConnWriter};
 
-/// Outbound queue capacity per connected client.
+/// Outbound queue capacity per connected control-plane client.
 const CLIENT_TX_CAP: usize = 512;
 
+/// Outbound queue capacity per connected binary GUI client.
+const GUI_TX_CAP: usize = 1024;
+
+/// Callback invoked when `pane.focus(pane_id, attach_gui=true)` needs to launch a GUI window.
+pub type GuiLauncher = Arc<dyn Fn(Option<u64>, &str) -> io::Result<()> + Send + Sync>;
+
+/// Default Windows GUI launcher: spawns `mica.exe --attach-mux <pane_id>` inheriting
+/// `MICA_MUX_SOCKET` so `pane.focus(attach_gui=true)` revives a detached/headless pane.
+pub fn default_gui_launcher() -> GuiLauncher {
+    Arc::new(|pane_id, ctl_endpoint| {
+        #[cfg(windows)]
+        {
+            use std::process::{Command, Stdio};
+            let exe = std::env::current_exe()?;
+            let mica_exe = if exe
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("mica"))
+            {
+                exe
+            } else {
+                exe.with_file_name("mica.exe")
+            };
+            let mut cmd = Command::new(mica_exe);
+            cmd.arg("--attach-mux");
+            if let Some(pid) = pane_id {
+                cmd.arg(pid.to_string());
+            }
+            cmd.env("MICA_MUX_SOCKET", ctl_endpoint)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null());
+            cmd.spawn()?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pane_id, ctl_endpoint);
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "GUI launch is only supported on Windows desktop hosts",
+            ))
+        }
+    })
+}
+
 /// Server startup configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct MuxConfig {
     pub endpoint: String,
+    /// Optional explicit binary GUI channel endpoint (defaults to `endpoint::gui_endpoint_for(&endpoint)`).
+    pub gui_endpoint: Option<String>,
+    /// Optional explicit layout snapshot path (defaults to `snapshot::default_snapshot_path()`).
+    pub snapshot_path: Option<PathBuf>,
+    /// Optional callback invoked by `pane.focus(attach_gui=true)` when no GUI client is attached.
+    pub gui_launcher: Option<GuiLauncher>,
     /// Graceful auto-exit duration once live panes drop to zero (default: 30s).
     pub idle_grace: Duration,
+}
+
+impl std::fmt::Debug for MuxConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MuxConfig")
+            .field("endpoint", &self.endpoint)
+            .field("gui_endpoint", &self.gui_endpoint)
+            .field("snapshot_path", &self.snapshot_path)
+            .field("has_gui_launcher", &self.gui_launcher.is_some())
+            .field("idle_grace", &self.idle_grace)
+            .finish()
+    }
 }
 
 impl Default for MuxConfig {
     fn default() -> Self {
         Self {
             endpoint: crate::endpoint::ctl_endpoint(),
+            gui_endpoint: None,
+            snapshot_path: None,
+            gui_launcher: None,
             idle_grace: Duration::from_secs(30),
         }
     }
@@ -65,12 +138,24 @@ struct ManagedPane {
     badge: Option<PaneBadge>,
     progress: Option<MicaProgressState>,
     surface: Surface,
+    cols: u16,
+    rows: u16,
+    replay: RawOutputRing,
     screen_rev: u64,
     session: PtySession,
     writer: PtyWriterHandle,
 }
 
 impl ManagedPane {
+    fn attached_state(&self) -> AttachedPaneState {
+        AttachedPaneState {
+            info: self.info(),
+            cols: self.cols,
+            rows: self.rows,
+            exited: self.exited,
+        }
+    }
+
     fn info(&self) -> MicaPaneInfo {
         MicaPaneInfo {
             pane_id: self.id,
@@ -176,9 +261,19 @@ impl EventLog {
     }
 }
 
+struct GuiClientState {
+    window_id: u64,
+    tx: mpsc::SyncSender<MuxToGui>,
+}
+
 struct ServerState {
+    ctl_endpoint: String,
     panes: BTreeMap<u64, ManagedPane>,
     clients: HashMap<u64, ClientState>,
+    gui_clients: HashMap<u64, GuiClientState>,
+    layout_snapshot: Option<SessionSnapshot>,
+    snapshot_path: PathBuf,
+    gui_launcher: Option<GuiLauncher>,
     events: EventLog,
     shutting_down: bool,
     had_any_pane: bool,
@@ -186,15 +281,48 @@ struct ServerState {
 }
 
 impl ServerState {
-    fn new() -> Self {
+    fn new(
+        ctl_endpoint: String,
+        snapshot_path: PathBuf,
+        gui_launcher: Option<GuiLauncher>,
+    ) -> Self {
+        let layout_snapshot = snapshot::load(&snapshot_path).ok().flatten();
         Self {
+            ctl_endpoint,
             panes: BTreeMap::new(),
             clients: HashMap::new(),
+            gui_clients: HashMap::new(),
+            layout_snapshot,
+            snapshot_path,
+            gui_launcher,
             events: EventLog::default(),
             shutting_down: false,
             had_any_pane: false,
             zero_since: None,
         }
+    }
+
+    fn broadcast_gui(&self, msg: MuxToGui) {
+        for gui in self.gui_clients.values() {
+            let _ = gui.tx.try_send(msg.clone());
+        }
+    }
+
+    fn emit_gui_attach_changed(&mut self) {
+        let window_count = self.gui_clients.len();
+        let gui_attached = window_count > 0;
+        let first_window = self.gui_clients.values().next().map(|g| g.window_id);
+        for pane in self.panes.values_mut() {
+            pane.gui_attached = gui_attached;
+            pane.window_id = if gui_attached { first_window } else { None };
+        }
+        self.emit(
+            "gui_attach_changed",
+            serde_json::json!({
+                "gui_attached": gui_attached,
+                "window_count": window_count,
+            }),
+        );
     }
 
     fn emit(&mut self, event: &str, data: serde_json::Value) {
@@ -233,15 +361,29 @@ impl ServerState {
 /// Handle to a running `MuxServer` (allows programmatic embedding & clean shutdown in tests).
 pub struct RunningServer {
     endpoint: String,
+    gui_endpoint: String,
     stop: Arc<AtomicBool>,
     state: Arc<Mutex<ServerState>>,
     accept_thread: Option<std::thread::JoinHandle<()>>,
+    gui_accept_thread: Option<std::thread::JoinHandle<()>>,
     ticker_thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl RunningServer {
     pub fn endpoint(&self) -> &str {
         &self.endpoint
+    }
+
+    pub fn gui_endpoint(&self) -> &str {
+        &self.gui_endpoint
+    }
+
+    pub fn gui_client_count(&self) -> usize {
+        self.state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .gui_clients
+            .len()
     }
 
     pub fn is_stopped(&self) -> bool {
@@ -261,6 +403,9 @@ impl RunningServer {
         if let Some(t) = self.accept_thread.take() {
             let _ = t.join();
         }
+        if let Some(t) = self.gui_accept_thread.take() {
+            let _ = t.join();
+        }
         if let Some(t) = self.ticker_thread.take() {
             let _ = t.join();
         }
@@ -269,6 +414,9 @@ impl RunningServer {
     /// Block until the server stops (e.g., via `server.shutdown` or 30s zero-pane auto-exit).
     pub fn wait(mut self) {
         if let Some(t) = self.accept_thread.take() {
+            let _ = t.join();
+        }
+        if let Some(t) = self.gui_accept_thread.take() {
             let _ = t.join();
         }
         if let Some(t) = self.ticker_thread.take() {
@@ -283,13 +431,25 @@ impl Drop for RunningServer {
     }
 }
 
-/// Start `mica-mux` control-plane listener and background maintenance loop.
+/// Start `mica-mux` control-plane listener, binary GUI listener, and maintenance loop.
 pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
     let stop = Arc::new(AtomicBool::new(false));
+    let gui_ep = config
+        .gui_endpoint
+        .unwrap_or_else(|| crate::endpoint::gui_endpoint_for(&config.endpoint));
+    let snapshot_path = config
+        .snapshot_path
+        .unwrap_or_else(snapshot::default_snapshot_path);
     let mut listener = transport::bind(&config.endpoint, Arc::clone(&stop))?;
-    let state = Arc::new(Mutex::new(ServerState::new()));
+    let mut gui_listener = transport::bind(&gui_ep, Arc::clone(&stop))?;
+    let state = Arc::new(Mutex::new(ServerState::new(
+        config.endpoint.clone(),
+        snapshot_path,
+        config.gui_launcher,
+    )));
     let next_pane_id = Arc::new(AtomicU64::new(1));
     let next_client_id = Arc::new(AtomicU64::new(1));
+    let next_gui_id = Arc::new(AtomicU64::new(1));
 
     let accept_state = Arc::clone(&state);
     let accept_stop = Arc::clone(&stop);
@@ -323,6 +483,36 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
         })
         .expect("spawn mica-mux accept thread");
 
+    let gui_state = Arc::clone(&state);
+    let gui_stop = Arc::clone(&stop);
+    let gui_pane_ids = Arc::clone(&next_pane_id);
+    let gui_accept_thread = std::thread::Builder::new()
+        .name("mica-mux-gui-accept".into())
+        .spawn(move || {
+            while !gui_stop.load(Ordering::Acquire) {
+                match gui_listener.accept() {
+                    Ok(Some((reader, writer))) => {
+                        let gid = next_gui_id.fetch_add(1, Ordering::Relaxed);
+                        spawn_gui_session(
+                            gid,
+                            reader,
+                            writer,
+                            Arc::clone(&gui_state),
+                            Arc::clone(&gui_pane_ids),
+                        );
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        if !gui_stop.load(Ordering::Acquire) {
+                            eprintln!("[mica-mux] gui accept error: {e}");
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
+                }
+            }
+        })
+        .expect("spawn mica-mux gui accept thread");
+
     let tick_state = Arc::clone(&state);
     let tick_stop = Arc::clone(&stop);
     let idle_grace = config.idle_grace;
@@ -338,9 +528,11 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
 
     Ok(RunningServer {
         endpoint: config.endpoint,
+        gui_endpoint: gui_ep,
         stop,
         state,
         accept_thread: Some(accept_thread),
+        gui_accept_thread: Some(gui_accept_thread),
         ticker_thread: Some(ticker_thread),
     })
 }
@@ -366,6 +558,7 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
             "pane_exited",
             serde_json::json!({ "pane_id": pane_id, "exit_code": exit_code }),
         );
+        guard.broadcast_gui(MuxToGui::PaneExited { pane_id, exit_code });
     }
 
     // 2) Flush due `pane.subscribe_screen` frames (strictly per-subscriber throttle & rev change).
@@ -457,7 +650,279 @@ fn shutdown_all_panes(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>) {
             );
         }
     }
+    guard.broadcast_gui(MuxToGui::ServerShutdown);
+    guard.gui_clients.clear();
+    guard.clients.clear();
     stop.store(true, Ordering::Release);
+}
+
+fn spawn_gui_session(
+    gui_id: u64,
+    reader: ConnReader,
+    mut writer: ConnWriter,
+    state: Arc<Mutex<ServerState>>,
+    next_pane_id: Arc<AtomicU64>,
+) {
+    let (tx, rx) = mpsc::sync_channel::<MuxToGui>(GUI_TX_CAP);
+
+    let _writer_thread = std::thread::Builder::new()
+        .name(format!("mica-mux-gui-w-{gui_id}"))
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if write_mux_to_gui(&mut writer, &msg).is_err() {
+                    break;
+                }
+            }
+            transport::shutdown_writer(&writer);
+        });
+
+    let _reader_thread = std::thread::Builder::new()
+        .name(format!("mica-mux-gui-r-{gui_id}"))
+        .spawn(move || {
+            let mut br = BufReader::new(reader);
+            let mut registered = false;
+            while let Ok(Some(msg)) = read_gui_to_mux(&mut br) {
+                match msg {
+                    GuiToMux::Hello {
+                        window_id,
+                        focus_pane_id,
+                    } => {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.gui_clients.insert(
+                            gui_id,
+                            GuiClientState {
+                                window_id,
+                                tx: tx.clone(),
+                            },
+                        );
+                        registered = true;
+                        guard.emit_gui_attach_changed();
+
+                        let live_tuples: Vec<(u64, String, Option<String>)> = guard
+                            .panes
+                            .values()
+                            .map(|p| {
+                                (
+                                    p.id,
+                                    p.custom_title.clone().unwrap_or_else(|| p.title.clone()),
+                                    p.cwd.clone(),
+                                )
+                            })
+                            .collect();
+                        let reconciled_layout = guard
+                            .layout_snapshot
+                            .as_ref()
+                            .map(|s| s.reconcile_live_panes(&live_tuples));
+                        let panes: Vec<AttachedPaneState> =
+                            guard.panes.values().map(ManagedPane::attached_state).collect();
+                        let replays: Vec<(u64, Vec<u8>)> = guard
+                            .panes
+                            .values()
+                            .map(|p| (p.id, p.replay.snapshot()))
+                            .filter(|(_, b)| !b.is_empty())
+                            .collect();
+
+                        let _ = tx.try_send(MuxToGui::Snapshot {
+                            window_id,
+                            panes,
+                            layout: reconciled_layout,
+                            focus_pane_id,
+                        });
+                        for (pane_id, bytes) in replays {
+                            let _ = tx.try_send(MuxToGui::PaneReplay { pane_id, bytes });
+                        }
+                    }
+                    GuiToMux::PaneInput { pane_id, bytes } => {
+                        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(pane) = guard.panes.get(&pane_id) {
+                            let _ = pane.writer.write(&bytes);
+                        }
+                    }
+                    GuiToMux::PaneResize {
+                        pane_id,
+                        cols,
+                        rows,
+                    } => {
+                        let cols = cols.clamp(10, 500);
+                        let rows = rows.clamp(4, 200);
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(pane) = guard.panes.get_mut(&pane_id) {
+                            pane.cols = cols;
+                            pane.rows = rows;
+                            pane.surface
+                                .resize(ScreenSize::new(cols as usize, rows as usize));
+                            let _ = pane.session.resize(cols, rows);
+                        }
+                    }
+                    GuiToMux::SpawnPane(req) => {
+                        handle_gui_spawn(req, &state, &next_pane_id, &tx);
+                    }
+                    GuiToMux::ClosePane { pane_id } => {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(mut pane) = guard.panes.remove(&pane_id) {
+                            let _ = pane.writer.write(b"\x03");
+                            pane.session.kill_child();
+                            for client in guard.clients.values_mut() {
+                                client.screen_subs.remove(&pane_id);
+                            }
+                            guard.update_idle_tracker();
+                            guard.emit(
+                                "pane_closed",
+                                serde_json::json!({
+                                    "pane_id": pane_id,
+                                    "reason": PaneCloseReason::UserClosed,
+                                }),
+                            );
+                            guard.broadcast_gui(MuxToGui::PaneClosed {
+                                pane_id,
+                                reason: "user_closed".into(),
+                            });
+                        }
+                    }
+                    GuiToMux::SaveLayout(snap) => {
+                        let path = {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.layout_snapshot = Some(snap.clone());
+                            guard.snapshot_path.clone()
+                        };
+                        let _ = snapshot::save_atomic(&path, &snap);
+                    }
+                    GuiToMux::ClearAttention { pane_id } => {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(pane) = guard.panes.get_mut(&pane_id)
+                            && pane
+                                .badge
+                                .as_ref()
+                                .is_some_and(|b| b.state == BadgeState::Attention && !b.sticky)
+                        {
+                            pane.badge = None;
+                            guard.emit(
+                                "badge_changed",
+                                serde_json::json!({ "pane_id": pane_id, "badge": Option::<PaneBadge>::None }),
+                            );
+                        }
+                    }
+                    GuiToMux::Detach { .. } => {
+                        // Explicit window × Detach: break reader loop -> clean detach (NEVER kills panes).
+                        break;
+                    }
+                }
+            }
+            if registered {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.gui_clients.remove(&gui_id).is_some() {
+                    guard.emit_gui_attach_changed();
+                }
+            }
+        });
+}
+
+fn handle_gui_spawn(
+    req: GuiSpawnRequest,
+    state: &Arc<Mutex<ServerState>>,
+    next_pane_id: &Arc<AtomicU64>,
+    reply_tx: &mpsc::SyncSender<MuxToGui>,
+) {
+    let cols = req.cols.clamp(10, 500);
+    let rows = req.rows.clamp(4, 200);
+    let pane_id = next_pane_id.fetch_add(1, Ordering::Relaxed);
+    let mut cmd = match req.argv.as_deref() {
+        Some([prog, rest @ ..]) if !prog.is_empty() => {
+            let mut c = CommandBuilder::new(prog);
+            c.args(rest);
+            c
+        }
+        _ => match req.command.as_deref() {
+            Some(s) if !s.trim().is_empty() => command_from_str(s),
+            _ => default_shell_command(),
+        },
+    };
+    if let Some(ref cwd) = req.cwd {
+        cmd.cwd(cwd);
+    }
+    for (k, v) in &req.env {
+        if !k.eq_ignore_ascii_case("MICA_PANE_ID") {
+            cmd.env(k, v);
+        }
+    }
+    cmd.env("MICA_PANE_ID", pane_id.to_string());
+
+    let (session, reader) = match PtySession::spawn(cmd, cols, rows) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let _ = reply_tx.try_send(MuxToGui::SpawnError {
+                request_id: req.request_id,
+                message: format!("spawn pty failed: {e}"),
+            });
+            return;
+        }
+    };
+    let pid = session.child_pid();
+    let writer = session.writer_handle();
+    let path_style = if cfg!(windows) {
+        MicaPathStyle::Windows
+    } else {
+        MicaPathStyle::Posix
+    };
+    let initial_title = req
+        .argv
+        .as_deref()
+        .and_then(|a| a.first())
+        .cloned()
+        .or_else(|| req.command.clone())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "PowerShell".into()
+            } else {
+                "sh".into()
+            }
+        });
+    let pane = ManagedPane {
+        id: pane_id,
+        domain_id: "local".into(),
+        domain_kind: MicaDomainKind::Local,
+        domain_state: MicaDomainState::Connected,
+        path_style,
+        gui_attached: true,
+        window_id: None,
+        tab_index: None,
+        workspace_group: None,
+        owner: req.owner,
+        metadata: BTreeMap::new(),
+        pid,
+        cwd: req.cwd,
+        host_mapped_cwd: None,
+        title: initial_title,
+        custom_title: None,
+        prompt_state: PromptState::Unknown,
+        last_exit_code: None,
+        exited: None,
+        badge: None,
+        progress: None,
+        surface: Surface::new(ScreenSize::new(cols as usize, rows as usize)),
+        cols,
+        rows,
+        replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
+        screen_rev: 1,
+        session,
+        writer,
+    };
+    let info = pane.info();
+    let attached = pane.attached_state();
+
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.panes.insert(pane_id, pane);
+        guard.update_idle_tracker();
+        guard.emit("pane_created", serde_json::json!({ "pane": info }));
+        let _ = reply_tx.try_send(MuxToGui::PaneCreated {
+            request_id: Some(req.request_id),
+            pane: Box::new(attached),
+            split_from: req.split_from,
+            direction: req.direction,
+        });
+    }
+    spawn_pty_reader_thread(pane_id, reader, Arc::clone(state));
 }
 
 fn spawn_client_session(
@@ -738,21 +1203,49 @@ fn handle_pane_spawn(
         badge: None,
         progress: None,
         surface: Surface::new(ScreenSize::new(cols as usize, rows as usize)),
+        cols,
+        rows,
+        replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
         screen_rev: 1,
         session,
         writer,
     };
-    let info = pane.info();
 
-    {
+    let info = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let attach_to_gui = params.mode != SpawnMode::Headless && !guard.gui_clients.is_empty();
+        let mut pane = pane;
+        if attach_to_gui {
+            pane.gui_attached = true;
+            pane.window_id = guard.gui_clients.values().next().map(|g| g.window_id);
+        }
+        let info = pane.info();
+        let attached = pane.attached_state();
         guard.panes.insert(pane_id, pane);
         guard.update_idle_tracker();
         guard.emit("pane_created", serde_json::json!({ "pane": info }));
-    }
+        if attach_to_gui {
+            guard.broadcast_gui(MuxToGui::PaneCreated {
+                request_id: None,
+                pane: Box::new(attached),
+                split_from: params.split_from,
+                direction: params.direction,
+            });
+        }
+        info
+    };
 
-    // Background PTY reader feeding mica-core Surface & emitting state-change events.
-    let feed_state = Arc::clone(state);
+    spawn_pty_reader_thread(pane_id, reader, Arc::clone(state));
+
+    RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
+}
+
+fn spawn_pty_reader_thread(
+    pane_id: u64,
+    reader: mica_core::pty::PtyReader,
+    feed_state: Arc<Mutex<ServerState>>,
+) {
+    // Background PTY reader feeding mica-core Surface, raw GUI replay ring, & live GUI output.
     std::thread::Builder::new()
         .name(format!("mica-mux-pty-{pane_id}"))
         .spawn(move || {
@@ -762,6 +1255,7 @@ fn handle_pane_spawn(
                     break;
                 };
                 pane.surface.feed(&chunk);
+                pane.replay.push(&chunk);
                 pane.screen_rev = pane.screen_rev.wrapping_add(1);
                 // Always drain DSR/OSC query replies back to PTY immediately so ConPTY never stalls.
                 for reply in pane.surface.take_pty_writes() {
@@ -796,6 +1290,13 @@ fn handle_pane_spawn(
                     prompt_ev = Some((new_prompt, last_exit));
                 }
 
+                if !guard.gui_clients.is_empty() {
+                    guard.broadcast_gui(MuxToGui::PaneOutput {
+                        pane_id,
+                        bytes: chunk,
+                    });
+                }
+
                 if let Some(cwd) = cwd_ev {
                     guard.emit(
                         "cwd_changed",
@@ -825,8 +1326,6 @@ fn handle_pane_spawn(
             }
         })
         .expect("spawn mica-mux pty reader");
-
-    RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
 }
 
 fn handle_pane_focus(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
@@ -834,26 +1333,83 @@ fn handle_pane_focus(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pane) = guard.panes.get(&params.pane_id) else {
-        return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
-    };
-    if !pane.gui_attached {
-        if params.attach_gui {
-            return RpcResponse::err(
-                req.id,
-                err_code::GUI_NOT_ATTACHED,
-                "no GUI client attached yet (GUI attach channel lands in PR 2B)",
-            );
+
+    let (has_gui, launcher_info) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if !guard.panes.contains_key(&params.pane_id) {
+            return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
         }
+        if !guard.gui_clients.is_empty() {
+            if let Some(pane) = guard.panes.get_mut(&params.pane_id) {
+                pane.gui_attached = true;
+            }
+            guard.broadcast_gui(MuxToGui::FocusPane {
+                pane_id: params.pane_id,
+            });
+            (true, None)
+        } else {
+            (
+                false,
+                guard
+                    .gui_launcher
+                    .clone()
+                    .map(|l| (l, guard.ctl_endpoint.clone())),
+            )
+        }
+    };
+
+    if has_gui {
+        return RpcResponse::ok(
+            req.id,
+            serde_json::json!({ "pane_id": params.pane_id, "gui_attached": true }),
+        );
+    }
+
+    if !params.attach_gui {
         return RpcResponse::ok(
             req.id,
             serde_json::json!({ "pane_id": params.pane_id, "gui_attached": false }),
         );
     }
-    RpcResponse::ok(
+
+    // No GUI currently attached and `attach_gui == true`: launch GUI and wait for attach.
+    let Some((launcher, ctl_ep)) = launcher_info else {
+        return RpcResponse::err(
+            req.id,
+            err_code::GUI_NOT_ATTACHED,
+            "no GUI client attached and no GUI launcher configured",
+        );
+    };
+    if let Err(e) = launcher(Some(params.pane_id), &ctl_ep) {
+        return RpcResponse::err(
+            req.id,
+            err_code::GUI_NOT_ATTACHED,
+            format!("failed to launch GUI client: {e}"),
+        );
+    }
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if !guard.gui_clients.is_empty() {
+                if let Some(pane) = guard.panes.get_mut(&params.pane_id) {
+                    pane.gui_attached = true;
+                }
+                guard.broadcast_gui(MuxToGui::FocusPane {
+                    pane_id: params.pane_id,
+                });
+                return RpcResponse::ok(
+                    req.id,
+                    serde_json::json!({ "pane_id": params.pane_id, "gui_attached": true }),
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    RpcResponse::err(
         req.id,
-        serde_json::json!({ "pane_id": params.pane_id, "gui_attached": true }),
+        err_code::GUI_NOT_ATTACHED,
+        "launched GUI did not attach to mica-mux within timeout",
     )
 }
 
@@ -893,6 +1449,10 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
             "reason": PaneCloseReason::UserClosed,
         }),
     );
+    guard.broadcast_gui(MuxToGui::PaneClosed {
+        pane_id: params.pane_id,
+        reason: "user_closed".into(),
+    });
     RpcResponse::ok(req.id, serde_json::json!({ "pane_id": params.pane_id }))
 }
 
@@ -1067,10 +1627,19 @@ fn handle_set_badge(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         Some(PaneBadge::new(params.state, params.text, params.sticky))
     };
     pane.badge = badge.clone();
+    let effective_title = pane
+        .custom_title
+        .clone()
+        .unwrap_or_else(|| pane.title.clone());
     guard.emit(
         "badge_changed",
         serde_json::json!({ "pane_id": params.pane_id, "badge": badge }),
     );
+    guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
+        pane_id: params.pane_id,
+        title: effective_title,
+        badge: badge.clone(),
+    });
     RpcResponse::ok(
         req.id,
         serde_json::json!({ "pane_id": params.pane_id, "badge": badge }),
@@ -1107,10 +1676,16 @@ fn handle_set_title(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         pane.custom_title = Some(t.clone());
         t
     };
+    let badge_clone = pane.badge.clone();
     guard.emit(
         "title_changed",
         serde_json::json!({ "pane_id": params.pane_id, "title": effective }),
     );
+    guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
+        pane_id: params.pane_id,
+        title: effective.clone(),
+        badge: badge_clone,
+    });
     RpcResponse::ok(
         req.id,
         serde_json::json!({ "pane_id": params.pane_id, "title": effective }),

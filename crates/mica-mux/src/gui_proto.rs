@@ -1,0 +1,669 @@
+//! Internal binary framing protocol for the `mica-app` <-> `mica-mux` GUI channel (#194).
+//!
+//! Wire format: `[u8 tag][u32 le payload_len][payload bytes]`.
+//! High-frequency PTY output (`PaneOutput`) and keyboard input (`PaneInput`) use compact
+//! raw binary payloads (`[u64 le pane_id][raw bytes]`) with zero JSON/UTF-8 overhead;
+//! lifecycle & metadata frames carry structured JSON payloads inside the same binary envelope.
+
+use std::collections::VecDeque;
+use std::io::{self, Read, Write};
+
+use mica_core::ipc::{PaneBadge, SplitDirection};
+use serde::{Deserialize, Serialize};
+
+use crate::protocol::{MicaPaneInfo, MicaPaneOwner};
+use crate::snapshot::SessionSnapshot;
+
+/// Maximum binary GUI frame payload (16 MiB).
+pub const MAX_GUI_FRAME_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum raw PTY byte replay history retained per pane for instant GUI re-attach (512 KiB).
+pub const PANE_REPLAY_RING_BYTES: usize = 512 * 1024;
+
+/// Bounded FIFO byte ring retaining recent raw PTY output for lossless visual re-attach.
+#[derive(Debug, Clone)]
+pub struct RawOutputRing {
+    buf: VecDeque<u8>,
+    cap: usize,
+}
+
+impl RawOutputRing {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(cap.min(64 * 1024)),
+            cap: cap.max(1024),
+        }
+    }
+
+    pub fn push(&mut self, bytes: &[u8]) {
+        if bytes.is_empty() {
+            return;
+        }
+        if bytes.len() >= self.cap {
+            self.buf.clear();
+            let tail = &bytes[bytes.len() - self.cap..];
+            self.buf.extend(tail);
+            return;
+        }
+        let overflow = (self.buf.len() + bytes.len()).saturating_sub(self.cap);
+        if overflow > 0 {
+            self.buf.drain(..overflow);
+        }
+        self.buf.extend(bytes);
+    }
+
+    pub fn snapshot(&self) -> Vec<u8> {
+        let (a, b) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(a.len() + b.len());
+        out.extend_from_slice(a);
+        out.extend_from_slice(b);
+        out
+    }
+}
+
+/// Initial state of one live pane delivered to an attaching GUI client.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AttachedPaneState {
+    pub info: MicaPaneInfo,
+    pub cols: u16,
+    pub rows: u16,
+    /// Raw VT output replay bytes (base64-free via byte array or separate binary frames;
+    /// sent via dedicated `MuxToGui::PaneReplay` binary frame right after `GuiSnapshot`!).
+    #[serde(default)]
+    pub exited: Option<u32>,
+}
+
+/// Request sent by GUI to spawn a new mux-owned pane.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiSpawnRequest {
+    pub request_id: u64,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub argv: Option<Vec<String>>,
+    #[serde(default)]
+    pub env: std::collections::BTreeMap<String, String>,
+    pub cols: u16,
+    pub rows: u16,
+    #[serde(default)]
+    pub owner: MicaPaneOwner,
+    #[serde(default)]
+    pub split_from: Option<u64>,
+    #[serde(default)]
+    pub direction: Option<SplitDirection>,
+}
+
+/// Messages sent from `mica-app` (GUI client) -> `mica-mux` (daemon).
+#[derive(Debug, Clone)]
+pub enum GuiToMux {
+    /// Initial handshake registering a GUI window on the binary channel.
+    Hello {
+        window_id: u64,
+        focus_pane_id: Option<u64>,
+    },
+    /// High-frequency keyboard/paste bytes to write directly to a pane's PTY.
+    PaneInput { pane_id: u64, bytes: Vec<u8> },
+    /// Commit a new grid size (cols × rows) to a pane's PTY + Surface.
+    PaneResize { pane_id: u64, cols: u16, rows: u16 },
+    /// Spawn a new mux-owned pane (new tab / split from GUI).
+    SpawnPane(GuiSpawnRequest),
+    /// Explicitly kill a pane (user clicked tab/split `×`).
+    ClosePane { pane_id: u64 },
+    /// Persist latest tab/split/zoom layout snapshot.
+    SaveLayout(SessionSnapshot),
+    /// Graceful window `×` Detach: NEVER kills panes, emits `gui_attach_changed`.
+    Detach { window_id: u64 },
+    /// Clear attention badge when user focuses a pane in GUI.
+    ClearAttention { pane_id: u64 },
+}
+
+/// Messages sent from `mica-mux` (daemon) -> `mica-app` (GUI client).
+#[derive(Debug, Clone)]
+pub enum MuxToGui {
+    /// Initial full snapshot of all live panes + persisted layout on attach.
+    Snapshot {
+        window_id: u64,
+        panes: Vec<AttachedPaneState>,
+        layout: Option<SessionSnapshot>,
+        focus_pane_id: Option<u64>,
+    },
+    /// Raw VT byte replay for one pane immediately after `Snapshot`.
+    PaneReplay { pane_id: u64, bytes: Vec<u8> },
+    /// High-frequency live raw PTY output chunk for one pane.
+    PaneOutput { pane_id: u64, bytes: Vec<u8> },
+    /// Response to `GuiToMux::SpawnPane` (or pane created via control plane with GUI mode).
+    PaneCreated {
+        request_id: Option<u64>,
+        pane: Box<AttachedPaneState>,
+        split_from: Option<u64>,
+        direction: Option<SplitDirection>,
+    },
+    /// Spawn failed response for a GUI spawn request.
+    SpawnError { request_id: u64, message: String },
+    /// Pane child process exited (still visible until user closes or restarts).
+    PaneExited { pane_id: u64, exit_code: u32 },
+    /// Pane closed (via control plane `pane.close` or another GUI window).
+    PaneClosed { pane_id: u64, reason: String },
+    /// Metadata update from control plane (`pane.set_title` / `pane.set_badge`).
+    PaneMetaUpdated {
+        pane_id: u64,
+        title: String,
+        badge: Option<PaneBadge>,
+    },
+    /// Control-plane `pane.focus(pane_id, attach_gui=true)` directive to focus/restore window.
+    FocusPane { pane_id: u64 },
+    /// Daemon shutting down gracefully.
+    ServerShutdown,
+}
+
+// Wire tags: 0x01..=0x0F GuiToMux; 0x10..=0x1F MuxToGui.
+const TAG_G2M_HELLO: u8 = 0x01;
+const TAG_G2M_INPUT: u8 = 0x02;
+const TAG_G2M_RESIZE: u8 = 0x03;
+const TAG_G2M_SPAWN: u8 = 0x04;
+const TAG_G2M_CLOSE_PANE: u8 = 0x05;
+const TAG_G2M_SAVE_LAYOUT: u8 = 0x06;
+const TAG_G2M_DETACH: u8 = 0x07;
+const TAG_G2M_CLEAR_ATTENTION: u8 = 0x08;
+
+const TAG_M2G_SNAPSHOT: u8 = 0x10;
+const TAG_M2G_REPLAY: u8 = 0x11;
+const TAG_M2G_OUTPUT: u8 = 0x12;
+const TAG_M2G_PANE_CREATED: u8 = 0x13;
+const TAG_M2G_SPAWN_ERROR: u8 = 0x14;
+const TAG_M2G_PANE_EXITED: u8 = 0x15;
+const TAG_M2G_PANE_CLOSED: u8 = 0x16;
+const TAG_M2G_PANE_META: u8 = 0x17;
+const TAG_M2G_FOCUS_PANE: u8 = 0x18;
+const TAG_M2G_SHUTDOWN: u8 = 0x19;
+
+fn write_raw_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
+    if payload.len() > MAX_GUI_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "GUI binary frame exceeds MAX_GUI_FRAME_BYTES",
+        ));
+    }
+    let mut hdr = [0u8; 5];
+    hdr[0] = tag;
+    hdr[1..5].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    w.write_all(&hdr)?;
+    if !payload.is_empty() {
+        w.write_all(payload)?;
+    }
+    w.flush()
+}
+
+fn write_pane_bytes_frame<W: Write>(
+    w: &mut W,
+    tag: u8,
+    pane_id: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let total = 8usize.saturating_add(bytes.len());
+    if total > MAX_GUI_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "GUI binary frame exceeds MAX_GUI_FRAME_BYTES",
+        ));
+    }
+    let mut hdr = [0u8; 13];
+    hdr[0] = tag;
+    hdr[1..5].copy_from_slice(&(total as u32).to_le_bytes());
+    hdr[5..13].copy_from_slice(&pane_id.to_le_bytes());
+    w.write_all(&hdr)?;
+    if !bytes.is_empty() {
+        w.write_all(bytes)?;
+    }
+    w.flush()
+}
+
+fn read_raw_frame<R: Read>(r: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
+    let mut hdr = [0u8; 5];
+    let mut filled = 0;
+    while filled < hdr.len() {
+        match r.read(&mut hdr[filled..])? {
+            0 => {
+                if filled == 0 {
+                    return Ok(None);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated GUI binary frame header",
+                ));
+            }
+            n => filled += n,
+        }
+    }
+    let tag = hdr[0];
+    let len = u32::from_le_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
+    if len > MAX_GUI_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "GUI binary frame exceeds MAX_GUI_FRAME_BYTES",
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    if len > 0 {
+        r.read_exact(&mut payload)?;
+    }
+    Ok(Some((tag, payload)))
+}
+
+fn decode_pane_bytes(payload: Vec<u8>) -> io::Result<(u64, Vec<u8>)> {
+    if payload.len() < 8 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "pane byte frame shorter than 8 bytes",
+        ));
+    }
+    let pane_id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+    let bytes = payload[8..].to_vec();
+    Ok((pane_id, bytes))
+}
+
+fn to_json_bytes<T: Serialize>(v: &T) -> io::Result<Vec<u8>> {
+    serde_json::to_vec(v).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+}
+
+fn from_json_bytes<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> {
+    serde_json::from_slice(bytes).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+#[derive(Serialize, Deserialize)]
+struct HelloWire {
+    window_id: u64,
+    focus_pane_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SnapshotWire {
+    window_id: u64,
+    panes: Vec<AttachedPaneState>,
+    layout: Option<SessionSnapshot>,
+    focus_pane_id: Option<u64>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PaneCreatedWire {
+    request_id: Option<u64>,
+    pane: AttachedPaneState,
+    split_from: Option<u64>,
+    direction: Option<SplitDirection>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct SpawnErrorWire {
+    request_id: u64,
+    message: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PaneClosedWire {
+    pane_id: u64,
+    reason: String,
+}
+
+#[derive(Serialize, Deserialize)]
+struct PaneMetaWire {
+    pane_id: u64,
+    title: String,
+    badge: Option<PaneBadge>,
+}
+
+pub fn write_gui_to_mux<W: Write>(w: &mut W, msg: &GuiToMux) -> io::Result<()> {
+    match msg {
+        GuiToMux::Hello {
+            window_id,
+            focus_pane_id,
+        } => {
+            let p = to_json_bytes(&HelloWire {
+                window_id: *window_id,
+                focus_pane_id: *focus_pane_id,
+            })?;
+            write_raw_frame(w, TAG_G2M_HELLO, &p)
+        }
+        GuiToMux::PaneInput { pane_id, bytes } => {
+            write_pane_bytes_frame(w, TAG_G2M_INPUT, *pane_id, bytes)
+        }
+        GuiToMux::PaneResize {
+            pane_id,
+            cols,
+            rows,
+        } => {
+            let mut p = [0u8; 12];
+            p[..8].copy_from_slice(&pane_id.to_le_bytes());
+            p[8..10].copy_from_slice(&cols.to_le_bytes());
+            p[10..12].copy_from_slice(&rows.to_le_bytes());
+            write_raw_frame(w, TAG_G2M_RESIZE, &p)
+        }
+        GuiToMux::SpawnPane(req) => write_raw_frame(w, TAG_G2M_SPAWN, &to_json_bytes(req)?),
+        GuiToMux::ClosePane { pane_id } => {
+            write_raw_frame(w, TAG_G2M_CLOSE_PANE, &pane_id.to_le_bytes())
+        }
+        GuiToMux::SaveLayout(snap) => {
+            write_raw_frame(w, TAG_G2M_SAVE_LAYOUT, &to_json_bytes(snap)?)
+        }
+        GuiToMux::Detach { window_id } => {
+            write_raw_frame(w, TAG_G2M_DETACH, &window_id.to_le_bytes())
+        }
+        GuiToMux::ClearAttention { pane_id } => {
+            write_raw_frame(w, TAG_G2M_CLEAR_ATTENTION, &pane_id.to_le_bytes())
+        }
+    }
+}
+
+pub fn read_gui_to_mux<R: Read>(r: &mut R) -> io::Result<Option<GuiToMux>> {
+    let Some((tag, payload)) = read_raw_frame(r)? else {
+        return Ok(None);
+    };
+    let msg = match tag {
+        TAG_G2M_HELLO => {
+            let w: HelloWire = from_json_bytes(&payload)?;
+            GuiToMux::Hello {
+                window_id: w.window_id,
+                focus_pane_id: w.focus_pane_id,
+            }
+        }
+        TAG_G2M_INPUT => {
+            let (pane_id, bytes) = decode_pane_bytes(payload)?;
+            GuiToMux::PaneInput { pane_id, bytes }
+        }
+        TAG_G2M_RESIZE => {
+            if payload.len() != 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid resize payload",
+                ));
+            }
+            GuiToMux::PaneResize {
+                pane_id: u64::from_le_bytes(payload[..8].try_into().unwrap()),
+                cols: u16::from_le_bytes(payload[8..10].try_into().unwrap()),
+                rows: u16::from_le_bytes(payload[10..12].try_into().unwrap()),
+            }
+        }
+        TAG_G2M_SPAWN => GuiToMux::SpawnPane(from_json_bytes(&payload)?),
+        TAG_G2M_CLOSE_PANE => {
+            if payload.len() != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid close_pane payload",
+                ));
+            }
+            GuiToMux::ClosePane {
+                pane_id: u64::from_le_bytes(payload.try_into().unwrap()),
+            }
+        }
+        TAG_G2M_SAVE_LAYOUT => GuiToMux::SaveLayout(from_json_bytes(&payload)?),
+        TAG_G2M_DETACH => {
+            if payload.len() != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid detach payload",
+                ));
+            }
+            GuiToMux::Detach {
+                window_id: u64::from_le_bytes(payload.try_into().unwrap()),
+            }
+        }
+        TAG_G2M_CLEAR_ATTENTION => {
+            if payload.len() != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid clear_attention payload",
+                ));
+            }
+            GuiToMux::ClearAttention {
+                pane_id: u64::from_le_bytes(payload.try_into().unwrap()),
+            }
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown GuiToMux tag 0x{other:02x}"),
+            ));
+        }
+    };
+    Ok(Some(msg))
+}
+
+pub fn write_mux_to_gui<W: Write>(w: &mut W, msg: &MuxToGui) -> io::Result<()> {
+    match msg {
+        MuxToGui::Snapshot {
+            window_id,
+            panes,
+            layout,
+            focus_pane_id,
+        } => {
+            let p = to_json_bytes(&SnapshotWire {
+                window_id: *window_id,
+                panes: panes.clone(),
+                layout: layout.clone(),
+                focus_pane_id: *focus_pane_id,
+            })?;
+            write_raw_frame(w, TAG_M2G_SNAPSHOT, &p)
+        }
+        MuxToGui::PaneReplay { pane_id, bytes } => {
+            write_pane_bytes_frame(w, TAG_M2G_REPLAY, *pane_id, bytes)
+        }
+        MuxToGui::PaneOutput { pane_id, bytes } => {
+            write_pane_bytes_frame(w, TAG_M2G_OUTPUT, *pane_id, bytes)
+        }
+        MuxToGui::PaneCreated {
+            request_id,
+            pane,
+            split_from,
+            direction,
+        } => {
+            let p = to_json_bytes(&PaneCreatedWire {
+                request_id: *request_id,
+                pane: (**pane).clone(),
+                split_from: *split_from,
+                direction: *direction,
+            })?;
+            write_raw_frame(w, TAG_M2G_PANE_CREATED, &p)
+        }
+        MuxToGui::SpawnError {
+            request_id,
+            message,
+        } => {
+            let p = to_json_bytes(&SpawnErrorWire {
+                request_id: *request_id,
+                message: message.clone(),
+            })?;
+            write_raw_frame(w, TAG_M2G_SPAWN_ERROR, &p)
+        }
+        MuxToGui::PaneExited { pane_id, exit_code } => {
+            let mut p = [0u8; 12];
+            p[..8].copy_from_slice(&pane_id.to_le_bytes());
+            p[8..12].copy_from_slice(&exit_code.to_le_bytes());
+            write_raw_frame(w, TAG_M2G_PANE_EXITED, &p)
+        }
+        MuxToGui::PaneClosed { pane_id, reason } => {
+            let p = to_json_bytes(&PaneClosedWire {
+                pane_id: *pane_id,
+                reason: reason.clone(),
+            })?;
+            write_raw_frame(w, TAG_M2G_PANE_CLOSED, &p)
+        }
+        MuxToGui::PaneMetaUpdated {
+            pane_id,
+            title,
+            badge,
+        } => {
+            let p = to_json_bytes(&PaneMetaWire {
+                pane_id: *pane_id,
+                title: title.clone(),
+                badge: badge.clone(),
+            })?;
+            write_raw_frame(w, TAG_M2G_PANE_META, &p)
+        }
+        MuxToGui::FocusPane { pane_id } => {
+            write_raw_frame(w, TAG_M2G_FOCUS_PANE, &pane_id.to_le_bytes())
+        }
+        MuxToGui::ServerShutdown => write_raw_frame(w, TAG_M2G_SHUTDOWN, &[]),
+    }
+}
+
+pub fn read_mux_to_gui<R: Read>(r: &mut R) -> io::Result<Option<MuxToGui>> {
+    let Some((tag, payload)) = read_raw_frame(r)? else {
+        return Ok(None);
+    };
+    let msg = match tag {
+        TAG_M2G_SNAPSHOT => {
+            let w: SnapshotWire = from_json_bytes(&payload)?;
+            MuxToGui::Snapshot {
+                window_id: w.window_id,
+                panes: w.panes,
+                layout: w.layout,
+                focus_pane_id: w.focus_pane_id,
+            }
+        }
+        TAG_M2G_REPLAY => {
+            let (pane_id, bytes) = decode_pane_bytes(payload)?;
+            MuxToGui::PaneReplay { pane_id, bytes }
+        }
+        TAG_M2G_OUTPUT => {
+            let (pane_id, bytes) = decode_pane_bytes(payload)?;
+            MuxToGui::PaneOutput { pane_id, bytes }
+        }
+        TAG_M2G_PANE_CREATED => {
+            let w: PaneCreatedWire = from_json_bytes(&payload)?;
+            MuxToGui::PaneCreated {
+                request_id: w.request_id,
+                pane: Box::new(w.pane),
+                split_from: w.split_from,
+                direction: w.direction,
+            }
+        }
+        TAG_M2G_SPAWN_ERROR => {
+            let w: SpawnErrorWire = from_json_bytes(&payload)?;
+            MuxToGui::SpawnError {
+                request_id: w.request_id,
+                message: w.message,
+            }
+        }
+        TAG_M2G_PANE_EXITED => {
+            if payload.len() != 12 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid pane_exited payload",
+                ));
+            }
+            MuxToGui::PaneExited {
+                pane_id: u64::from_le_bytes(payload[..8].try_into().unwrap()),
+                exit_code: u32::from_le_bytes(payload[8..12].try_into().unwrap()),
+            }
+        }
+        TAG_M2G_PANE_CLOSED => {
+            let w: PaneClosedWire = from_json_bytes(&payload)?;
+            MuxToGui::PaneClosed {
+                pane_id: w.pane_id,
+                reason: w.reason,
+            }
+        }
+        TAG_M2G_PANE_META => {
+            let w: PaneMetaWire = from_json_bytes(&payload)?;
+            MuxToGui::PaneMetaUpdated {
+                pane_id: w.pane_id,
+                title: w.title,
+                badge: w.badge,
+            }
+        }
+        TAG_M2G_FOCUS_PANE => {
+            if payload.len() != 8 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid focus_pane payload",
+                ));
+            }
+            MuxToGui::FocusPane {
+                pane_id: u64::from_le_bytes(payload.try_into().unwrap()),
+            }
+        }
+        TAG_M2G_SHUTDOWN => MuxToGui::ServerShutdown,
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unknown MuxToGui tag 0x{other:02x}"),
+            ));
+        }
+    };
+    Ok(Some(msg))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn binary_gui_frames_roundtrip_input_output_resize_and_detach() {
+        let mut wire = Vec::new();
+        write_gui_to_mux(
+            &mut wire,
+            &GuiToMux::Hello {
+                window_id: 7,
+                focus_pane_id: Some(42),
+            },
+        )
+        .unwrap();
+        write_gui_to_mux(
+            &mut wire,
+            &GuiToMux::PaneInput {
+                pane_id: 42,
+                bytes: b"\x1b[Ahello".to_vec(),
+            },
+        )
+        .unwrap();
+        write_gui_to_mux(
+            &mut wire,
+            &GuiToMux::PaneResize {
+                pane_id: 42,
+                cols: 120,
+                rows: 36,
+            },
+        )
+        .unwrap();
+        write_gui_to_mux(&mut wire, &GuiToMux::Detach { window_id: 7 }).unwrap();
+
+        let mut cur = Cursor::new(wire);
+        assert!(matches!(
+            read_gui_to_mux(&mut cur).unwrap(),
+            Some(GuiToMux::Hello {
+                window_id: 7,
+                focus_pane_id: Some(42)
+            })
+        ));
+        assert!(matches!(
+            read_gui_to_mux(&mut cur).unwrap(),
+            Some(GuiToMux::PaneInput { pane_id: 42, bytes }) if bytes == b"\x1b[Ahello"
+        ));
+        assert!(matches!(
+            read_gui_to_mux(&mut cur).unwrap(),
+            Some(GuiToMux::PaneResize {
+                pane_id: 42,
+                cols: 120,
+                rows: 36
+            })
+        ));
+        assert!(matches!(
+            read_gui_to_mux(&mut cur).unwrap(),
+            Some(GuiToMux::Detach { window_id: 7 })
+        ));
+        assert!(read_gui_to_mux(&mut cur).unwrap().is_none());
+    }
+
+    #[test]
+    fn raw_output_ring_keeps_latest_bytes_within_capacity() {
+        let mut ring = RawOutputRing::new(1024);
+        ring.push(&vec![b'a'; 700]);
+        ring.push(&vec![b'b'; 600]);
+        let snap = ring.snapshot();
+        assert_eq!(snap.len(), 1024);
+        assert!(snap.ends_with(&vec![b'b'; 600]));
+        assert!(snap.starts_with(&vec![b'a'; 424]));
+    }
+}

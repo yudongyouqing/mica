@@ -28,9 +28,8 @@ pub fn ctl_endpoint() -> String {
     default_ctl_endpoint()
 }
 
-/// Resolve the internal binary GUI rendering channel endpoint (reserved for PR 2B).
-pub fn gui_endpoint() -> String {
-    let ctl = ctl_endpoint();
+/// Derive the internal binary GUI rendering channel endpoint from a control-plane endpoint.
+pub fn gui_endpoint_for(ctl: &str) -> String {
     if let Some(prefix) = ctl.strip_suffix(".sock") {
         format!("{prefix}.gui.sock")
     } else if ctl.contains("mica-mux-ctl-") {
@@ -38,6 +37,11 @@ pub fn gui_endpoint() -> String {
     } else {
         format!("{ctl}-gui")
     }
+}
+
+/// Resolve the internal binary GUI rendering channel endpoint.
+pub fn gui_endpoint() -> String {
+    gui_endpoint_for(&ctl_endpoint())
 }
 
 /// Non-invasive read-only endpoint discovery (`mica mux endpoint --json`).

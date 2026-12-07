@@ -5,7 +5,10 @@
 
 pub mod client;
 pub mod endpoint;
+pub mod gui_client;
+pub mod gui_proto;
 pub mod protocol;
 pub mod screen;
 pub mod server;
+pub mod snapshot;
 pub mod transport;
