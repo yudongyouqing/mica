@@ -8,6 +8,7 @@ authors.workspace = true
 
 [dependencies]
 mica-core = { path = "../mica-core" }
+mica-mux = { path = "../mica-mux" }
 mica-render = { path = "../mica-render" }
 wgpu = { workspace = true }
 anyhow = { workspace = true }

@@ -8,6 +8,9 @@ pub mod app; // tests 直入(UIA 集成测试要真窗口走真 WM_GETOBJECT)
 mod cli;
 
 #[cfg(windows)]
+mod mux_cli;
+
+#[cfg(windows)]
 mod config_ui;
 
 /// GUI 入口(main 无参数 / IPC 连不上时的自启动路径)。
@@ -30,7 +33,9 @@ pub fn handle_cli() -> i32 {
     // 崩溃档案(M5b/T1):任何后续 panic 都有 dmp——先于一切安装
     app::crash::install();
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|arg| arg != "--multi") {
+    let is_detached_mux_serve = args.first().map(String::as_str) == Some("mux")
+        && args.get(1).map(String::as_str) == Some("serve");
+    if args.first().is_some_and(|arg| arg != "--multi") && !is_detached_mux_serve {
         attach_cli_console();
     }
     match args.first().map(String::as_str) {
@@ -54,6 +59,7 @@ mica resize-pane [--pane=ID] (--direction left|right|up|down [--delta 0.05] | --
 mica swap-pane [--pane=ID] [--with PANE_ID] [--json]\n\
 mica break-pane [--pane=ID] [--json]\n\
 mica watch [--pane=ID] [--events exit,cwd,prompt,title,badge,lifecycle]\n\
+mica mux (endpoint|status|start|kill-server) [--json] [--daemon]\n\
 mica wsl [distro] | list-profiles | +show-config --default | +validate-config | +config-ui"
             );
             0
@@ -149,6 +155,7 @@ mica wsl [distro] | list-profiles | +show-config --default | +validate-config | 
                 }
             }
         }
+        Some("mux") => mux_cli::run(&args[1..]),
         Some(
             "new-tab" | "new-window" | "split" | "close" | "title" | "list" | "focus" | "send"
             | "read" | "badge" | "watch" | "zoom" | "resize-pane" | "swap-pane" | "break-pane",
