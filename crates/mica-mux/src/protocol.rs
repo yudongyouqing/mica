@@ -338,6 +338,12 @@ pub struct PaneSpawnParams {
     pub cols: Option<u16>,
     #[serde(default)]
     pub rows: Option<u16>,
+    /// Internal (#198 P1-3A): tunnel-spawned remote panes inject the *local*
+    /// pane id so `$MICA_PANE_ID` inside the remote shell matches the pane the
+    /// user addressed — while caller-supplied `env.MICA_PANE_ID` still fails
+    /// with `invalid_params` (the public non-overridable contract holds).
+    #[serde(default)]
+    pub injected_mica_pane_id: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
