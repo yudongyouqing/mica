@@ -520,6 +520,7 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
             let removed = tab.panes.remove(pos);
             lifecycle::close_terminal(removed.terminal);
             tab.focused = tab.focused.min(tab.panes.len() - 1);
+            tab.prune_broadcast_after_close();
             for p in tab.panes.iter_mut() {
                 p.terminal.force_full = true;
             }
@@ -706,6 +707,7 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
             }
             let mut pane = tab.panes.remove(pos);
             tab.focused = tab.focused.min(tab.panes.len().saturating_sub(1));
+            tab.prune_broadcast_after_close();
             for p in tab.panes.iter_mut() {
                 p.terminal.force_full = true;
             }
@@ -722,6 +724,7 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
                 layout: mica_core::layout::TabLayout::leaf(pane.id),
                 panes: vec![pane],
                 focused: 0,
+                broadcast: mica_core::broadcast::BroadcastState::default(),
             };
             let new_idx = index + 1;
             guard.insert(new_idx, new_tab);

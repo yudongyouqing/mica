@@ -696,6 +696,8 @@ pub struct StripExtras {
     pub zoomed: bool,
     /// 分屏临时最大化态(#190):true 时第一行右侧显示紧凑 `ZOOMED` 胶囊徽章
     pub pane_zoomed: bool,
+    /// 当前标签同步广播输入目标窗格数(#193):>0 时第一行右侧显示亮琥珀 `BROADCAST · N PANES` 强警示胶囊
+    pub broadcast_panes: usize,
     /// 当前附着 mux 域标识(#210):非空时第一行左侧显示紧凑 Domain 胶囊(如 `local · mux`)
     pub domain_label: Option<String>,
     /// 跨标签需要关注的 pane 计数(#195/#210):>0 时第一行右侧显示 `Attention: N ⌃⇧U` 胶囊
@@ -939,6 +941,7 @@ pub fn strip_quads_into(
         hover,
         zoomed,
         pane_zoomed,
+        broadcast_panes,
         ref domain_label,
         attention_count,
         focus,
@@ -1109,8 +1112,79 @@ pub fn strip_quads_into(
             left += d_pill_w + 8.0 * k;
         }
     }
-    // ---- 第一行右端状态胶囊(#190/#195/#210):`ZOOMED` 与 `Attention: N ⌃⇧U` 紧贴 caption 左侧,
-    // 先算胶囊宽并收缩 `right`,确保窗口标题超宽省略号绝不与胶囊重叠。
+    // ---- 第一行右端状态胶囊(#193/#190/#195/#210):`BROADCAST · N PANES`、`ZOOMED` 与 `Attention: N ⌃⇧U`
+    // 紧贴 caption 左侧,先算胶囊宽并收缩 `right`,确保窗口标题超宽省略号绝不与胶囊重叠。
+    if broadcast_panes > 0 {
+        let label = if broadcast_panes == 1 {
+            "BROADCAST · 1 PANE".to_string()
+        } else {
+            format!("BROADCAST · {broadcast_panes} PANES")
+        };
+        let mut b_glyphs = Vec::with_capacity(label.len());
+        let mut b_text_w = 0.0f32;
+        for ch in label.chars() {
+            let g = hint.route(ch, GlyphStyle::PLAIN);
+            let a = hint
+                .ui_advance(ch)
+                .filter(|v| v.is_finite() && *v >= 0.0)
+                .unwrap_or_else(|| adv(&g));
+            b_text_w += a;
+            b_glyphs.push((g, a));
+        }
+        let b_pad_x = 8.0 * k;
+        let b_dot = (6.0 * k).round().max(4.0);
+        let b_gap = 5.0 * k;
+        let b_pill_w = b_pad_x + b_dot + b_gap + b_text_w + b_pad_x;
+        let b_pill_h = (18.0 * k).min((sm.title_h - 8.0 * k).max(12.0 * k));
+        let b_x = right - b_pill_w;
+        if b_x >= left + 24.0 * k {
+            let b_y = (sm.title_h - b_pill_h) * 0.5;
+            // High-visibility amber fill + crisp dark ink so accidental broadcast onto SSH hosts is impossible to miss.
+            let pill_bg: [u8; 3] = [245, 158, 11];
+            let pill_ink: [u8; 3] = [18, 18, 18];
+            let dot_col: [u8; 3] = [18, 18, 18];
+            let r = b_pill_h * 0.5;
+            out.push(rounded(b_x, b_y, b_pill_w, b_pill_h, pill_bg, bar, (r, r)));
+            out.push(rounded(
+                b_x + b_pad_x,
+                b_y + (b_pill_h - b_dot) * 0.5,
+                b_dot,
+                b_dot,
+                dot_col,
+                pill_bg,
+                (b_dot * 0.5, b_dot * 0.5),
+            ));
+            let (b_top, b_bot) = b_glyphs
+                .iter()
+                .map(|(g, _)| g)
+                .filter(|g| g.size_px[1] > 0.0)
+                .fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), g| {
+                    (t.min(g.offset_px[1]), b.max(g.offset_px[1] + g.size_px[1]))
+                });
+            let b_ty = if b_top.is_finite() && b_bot.is_finite() {
+                b_y + (b_pill_h - (b_bot - b_top)) * 0.5 - b_top
+            } else {
+                b_y + (b_pill_h - metrics.line_height).max(0.0) * 0.5
+            };
+            let mut bx = b_x + b_pad_x + b_dot + b_gap;
+            for (g, a) in &b_glyphs {
+                if g.size_px[0] > 0.0 {
+                    out.push(CellInstance::glyph(
+                        bx + g.offset_px[0],
+                        b_ty + g.offset_px[1],
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv,
+                        bg_of(pill_ink),
+                        bg_of(pill_bg),
+                        g.color,
+                    ));
+                }
+                bx += *a;
+            }
+            right = (b_x - 8.0 * k).max(left);
+        }
+    }
     if pane_zoomed {
         let label = "ZOOMED";
         let mut z_glyphs = Vec::with_capacity(label.len());
@@ -2737,6 +2811,68 @@ pub fn build_pane_header(
                 ));
             }
             tx += *a;
+        }
+    }
+
+    out
+}
+
+/// Build the high-visibility amber perimeter warning frame + per-pane top accent bars
+/// when Broadcast Input (#193) is armed on the active tab.
+///
+/// Drawn un-scissored over the terminal area (`0..viewport_w`, `strip_h..viewport_h`)
+/// so accidental destructive commands across multi-host SSH splits are visually unmistakable.
+pub fn build_broadcast_frame(
+    viewport_w: f32,
+    viewport_h: f32,
+    strip_h: f32,
+    dpi_scale: f32,
+    target_rects: &[mica_core::layout::Rect],
+) -> Vec<CellInstance> {
+    let body_h = (viewport_h - strip_h).max(0.0);
+    if viewport_w <= 0.0 || body_h <= 0.0 {
+        return Vec::new();
+    }
+    let k = dpi_scale.max(0.5);
+    let border = (3.0 * k).round().max(2.0);
+    let accent_h = (2.0 * k).round().max(2.0);
+    // Vivid amber (#F59E0B) perimeter border; slightly warmer tint (#FBBF24) for per-pane accent.
+    let amber = CellInstance::pack_rgb([245, 158, 11]);
+    let pane_amber = CellInstance::pack_rgb([251, 191, 36]);
+    let mut out = Vec::with_capacity(4 + target_rects.len());
+
+    // 4-edge perimeter border enclosing the full terminal region below the tab strip.
+    out.push(CellInstance::solid(
+        0.0, strip_h, viewport_w, border, amber, amber,
+    ));
+    out.push(CellInstance::solid(
+        0.0,
+        (viewport_h - border).max(strip_h),
+        viewport_w,
+        border,
+        amber,
+        amber,
+    ));
+    out.push(CellInstance::solid(
+        0.0, strip_h, border, body_h, amber, amber,
+    ));
+    out.push(CellInstance::solid(
+        (viewport_w - border).max(0.0),
+        strip_h,
+        border,
+        body_h,
+        amber,
+        amber,
+    ));
+
+    // When multiple split panes are targeted, stamp a crisp amber top bar on each targeted pane.
+    if target_rects.len() > 1 {
+        for r in target_rects {
+            if r.w > 0.0 && r.h > 0.0 {
+                out.push(CellInstance::solid(
+                    r.x, r.y, r.w, accent_h, pane_amber, pane_amber,
+                ));
+            }
         }
     }
 
@@ -5730,6 +5866,79 @@ mod tests {
                 .iter()
                 .any(|q| !q.is_glyph() && q.is_rounded() && (q.size[1] - 2.0).abs() < 0.01),
             "expected 2px height progress bar in Row 2 tab capsule"
+        );
+    }
+
+    #[test]
+    fn broadcast_pill_and_amber_warning_frame_render_cleanly() {
+        let mut router = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 8.0,
+            glyph_h: 14.0,
+            wide: |_| false,
+        };
+        let mut hint = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 7.0,
+            glyph_h: 12.0,
+            wide: |_| false,
+        };
+        let metrics = metrics_8x16();
+        let sm = StripMetrics::default();
+        let base = strip_quads(
+            &[("ssh-prod", true)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(860.0),
+                focus: 1.0,
+                ..Default::default()
+            },
+        );
+        let with_broadcast = strip_quads(
+            &[("ssh-prod", true)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(860.0),
+                focus: 1.0,
+                broadcast_panes: 3,
+                ..Default::default()
+            },
+        );
+        assert!(
+            with_broadcast.len() > base.len() + 10,
+            "expected BROADCAST · 3 PANES capsule + dot + glyphs"
+        );
+        let amber_packed = CellInstance::pack_rgb([245, 158, 11]);
+        assert!(
+            with_broadcast
+                .iter()
+                .any(|q| !q.is_glyph() && q.is_rounded() && q.bg == amber_packed),
+            "expected bright amber rounded warning capsule in Row 1"
+        );
+
+        let rects = [
+            mica_core::layout::Rect::new(8.0, 40.0, 390.0, 500.0),
+            mica_core::layout::Rect::new(402.0, 40.0, 390.0, 500.0),
+        ];
+        let frame = build_broadcast_frame(800.0, 600.0, 32.0, 1.0, &rects);
+        assert_eq!(
+            frame.len(),
+            6,
+            "4 perimeter edges + 2 per-pane accent bars expected"
+        );
+        assert!(
+            frame.iter().take(4).all(|q| q.fg == amber_packed),
+            "perimeter edges must use vivid amber"
         );
     }
 }

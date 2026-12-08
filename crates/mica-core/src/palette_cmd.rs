@@ -281,6 +281,12 @@ pub fn builtin_action_entries(km: &Keymap) -> Vec<PaletteEntry> {
             Action::JumpNextAttention,
             km,
         ),
+        PaletteEntry::action(
+            "Toggle Broadcast Input",
+            "sync send input all split panes broadcast",
+            Action::ToggleBroadcast,
+            km,
+        ),
         PaletteEntry::action("Scroll to Top", "history home", Action::ScrollTop, km),
         PaletteEntry::action("Scroll to Bottom", "history end", Action::ScrollBottom, km),
     ]
@@ -430,5 +436,18 @@ mod tests {
         assert_eq!(st.selected, st.total_matches() - 1);
         st.move_selection(1, 8);
         assert_eq!(st.selected, 0);
+    }
+
+    #[test]
+    fn broadcast_query_matches_toggle_broadcast_with_shortcut() {
+        let km = Keymap::wt_default();
+        let mut st = PaletteState::default();
+        st.open_with(builtin_action_entries(&km));
+        for c in "broadcast".chars() {
+            st.push_char(c);
+        }
+        let top = st.selected_entry().expect("matched broadcast");
+        assert_eq!(top.target, PaletteTarget::Action(Action::ToggleBroadcast));
+        assert_eq!(top.shortcut.as_deref(), Some("Ctrl+Alt+B"));
     }
 }

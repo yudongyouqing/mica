@@ -21,6 +21,9 @@ pub const EVENT_RING_CAPACITY: usize = 1000;
 /// Maximum single NDJSON frame size on the control plane (1 MiB).
 pub const MAX_CTL_LINE_BYTES: usize = 1024 * 1024;
 
+/// Maximum number of panes addressable by one `pane.broadcast_send` fan-out (#193).
+pub const MAX_BROADCAST_PANES: usize = 64;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MicaDomainKind {
@@ -367,6 +370,16 @@ pub struct PaneCloseParams {
 #[derive(Debug, Clone, Deserialize)]
 pub struct PaneSendParams {
     pub pane_id: u64,
+    pub text: String,
+    #[serde(default)]
+    pub literal: bool,
+}
+
+/// `pane.broadcast_send` parameters (#193): fan one input payload out to
+/// multiple panes in a single request (ids deduplicated server-side, order kept).
+#[derive(Debug, Clone, Deserialize)]
+pub struct PaneBroadcastSendParams {
+    pub pane_ids: Vec<u64>,
     pub text: String,
     #[serde(default)]
     pub literal: bool,

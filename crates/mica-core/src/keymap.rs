@@ -146,6 +146,8 @@ pub enum Action {
     CommandPalette,
     /// 跨标签/分屏轮跳下一个待处理 Attention 会话(#195 / #210,默认 Ctrl+Shift+U)。
     JumpNextAttention,
+    /// 开关当前标签多窗格同步广播输入(#193,默认 Ctrl+Alt+B)。
+    ToggleBroadcast,
 }
 
 /// 键位表:用户条目在前(优先),默认表垫底。
@@ -323,6 +325,7 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "break_pane_to_tab" => Some(Action::BreakPaneToTab),
         "command_palette" | "toggle_command_palette" => Some(Action::CommandPalette),
         "jump_next_attention" => Some(Action::JumpNextAttention),
+        "toggle_broadcast" => Some(Action::ToggleBroadcast),
         _ => {
             // goto_tab_1 ..= goto_tab_9
             let n = name.strip_prefix("goto_tab_")?;
@@ -385,6 +388,7 @@ mod tests {
             ("ctrl+shift+e", Action::EqualizeSplits),
             ("ctrl+shift+p", Action::CommandPalette),
             ("ctrl+shift+u", Action::JumpNextAttention),
+            ("ctrl+alt+b", Action::ToggleBroadcast),
         ];
         assert_eq!(keymap.binds.len(), expected.len() + 9);
         for (source, action) in expected {

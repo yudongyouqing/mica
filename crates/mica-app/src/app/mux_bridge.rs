@@ -280,6 +280,7 @@ unsafe fn hydrate_snapshot(
                 panes: tab_panes,
                 layout: tab_snap.layout,
                 focused,
+                broadcast: mica_core::broadcast::BroadcastState::default(),
             });
         }
     }
@@ -302,6 +303,7 @@ unsafe fn hydrate_snapshot(
             panes: vec![pane],
             layout: TabLayout::leaf(pane_id),
             focused: 0,
+            broadcast: mica_core::broadcast::BroadcastState::default(),
         });
     }
 
@@ -610,6 +612,7 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                                 panes: vec![ps],
                                 layout: TabLayout::leaf(new_id),
                                 focused: 0,
+                                broadcast: mica_core::broadcast::BroadcastState::default(),
                             });
                             TAB_COUNT.with(|cnt| cnt.set(guard.len()));
                             idx
@@ -647,6 +650,7 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                             } else {
                                 tab.layout.remove(pane_id);
                                 tab.focused = tab.focused.min(tab.panes.len() - 1);
+                                tab.prune_broadcast_after_close();
                                 for p in tab.panes.iter_mut() {
                                     p.terminal.force_full = true;
                                 }

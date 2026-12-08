@@ -433,10 +433,21 @@ pub(super) fn draw_frame() {
         let area = terminal_area(area_w, area_h + sh, sh);
         let divider_width = DPI_SCALE.with(std::cell::Cell::get).round().max(1.0);
         let pane_zoomed = active.layout.is_zoomed();
+        let broadcast_panes = active.broadcast_active_count();
         let header_h = pane_header_height(active.panes.len(), pane_zoomed);
         let (raw_rects, dividers) = active
             .layout
             .effective_rects_and_dividers(area, divider_width);
+        let broadcast_target_rects: Vec<Rect> = if broadcast_panes > 0 {
+            let ids = active.broadcast_target_ids();
+            raw_rects
+                .iter()
+                .filter(|(id, _)| ids.contains(id))
+                .map(|(_, r)| *r)
+                .collect()
+        } else {
+            Vec::new()
+        };
         let rects: Vec<(u64, Rect)> = raw_rects
             .iter()
             .map(|(id, r)| (*id, pane_content_rect(*r, header_h)))
@@ -757,6 +768,7 @@ pub(super) fn draw_frame() {
                 ex.hover = HOVER_STRIP.with(std::cell::Cell::get);
                 ex.zoomed = WINDOW_MAXIMIZED.get();
                 ex.pane_zoomed = pane_zoomed;
+                ex.broadcast_panes = broadcast_panes;
                 ex.focus = FOCUS_PHASE.with(std::cell::Cell::get);
                 ex.capsule_dx = capsule_dx_now();
                 ex.drag = DRAG_TAB.with(std::cell::Cell::get).map(|i| {
@@ -978,6 +990,15 @@ pub(super) fn draw_frame() {
             }
         }
         strip_buf.extend(search_overlay);
+        if broadcast_panes > 0 {
+            strip_buf.extend(mica_render::frame::build_broadcast_frame(
+                area_w,
+                area_h + sh,
+                sh,
+                DPI_SCALE.get(),
+                &broadcast_target_rects,
+            ));
+        }
         if palette::is_open()
             && let Some(t) = active.active_pane()
         {

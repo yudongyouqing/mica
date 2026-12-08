@@ -93,6 +93,7 @@ impl<R> TabState<R> {
             layout: self.layout,
             dirty: true,
             panes,
+            broadcast: self.broadcast,
         }
     }
 }
