@@ -1045,6 +1045,33 @@ pub(super) fn draw_frame() {
                     batch.offset,
                     batch.opacity,
                 );
+                // #199 Part 2: Kitty Graphics / Sixel inline images composited in z-order
+                // inside the same RenderPass, clipped to this pane's scissor rect.
+                // Zero overhead when the pane has no active images.
+                if p.terminal.term.has_images() {
+                    let mut visible = p.terminal.term.visible_images();
+                    visible.sort_by_key(|v| (v.z_index, v.placement_id));
+                    let cw = p.terminal.metrics.cell_width;
+                    let lh = p.terminal.metrics.line_height;
+                    let [ox, oy] = batch.offset;
+                    for vis in visible {
+                        if let Some(stored) = p.terminal.term.image_data(vis.image_id) {
+                            let dest = [
+                                ox + vis.col as f32 * cw,
+                                oy + vis.row as f32 * lh,
+                                vis.cols as f32 * cw,
+                                vis.rows as f32 * lh,
+                            ];
+                            gpu.renderer.draw_stored_image(
+                                *pane_id,
+                                stored,
+                                dest,
+                                Some(*scissor),
+                                batch.opacity,
+                            );
+                        }
+                    }
+                }
             });
         }
         // strip + 搜索 overlay:焦点图集,无 scissor(strip 在 pane 区外)

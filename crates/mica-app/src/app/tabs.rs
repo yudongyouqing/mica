@@ -707,6 +707,11 @@ pub(super) fn close_pane_action() {
         }
         if let Some(pos) = tab.panes.iter().position(|p| p.id == pid) {
             let removed = tab.panes.remove(pos);
+            GPU.with(|g| {
+                if let Some(gpu) = g.borrow_mut().as_mut() {
+                    gpu.renderer.release_pane_images(removed.id);
+                }
+            });
             lifecycle::close_terminal(removed.terminal);
         }
         tab.focused = tab.focused.min(tab.panes.len() - 1);
