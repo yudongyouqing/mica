@@ -159,6 +159,10 @@ thread_local! {
     static RENAME_IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// #78 配置的透明档 alpha(255.0*background_opacity;1.0 = 未配置→0.85 默认)
     static WINDOW_ALPHA_DIM: std::cell::Cell<u8> = const { std::cell::Cell::new(217) };
+    /// 原生 Win11 DWM 材质模式(`none | mica | acrylic`)与当前背景配置透明度
+    static WINDOW_BACKDROP: std::cell::Cell<mica_core::config::settings::WindowBackdrop> =
+        const { std::cell::Cell::new(mica_core::config::settings::WindowBackdrop::None) };
+    static WINDOW_BG_OPACITY: std::cell::Cell<f32> = const { std::cell::Cell::new(1.0) };
     /// 鼠标捕获进行中(应用启用 DECSET 1000 族,按下到抬起间全部上报)
     static MOUSE_CAPTURED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// keymap 消费了字母/数字键(ctrl+shift+t 等):TranslateMessage 生成

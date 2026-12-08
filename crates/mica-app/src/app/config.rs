@@ -267,14 +267,18 @@ pub(super) unsafe fn reload_config(hwnd: HWND) {
         (settings.background_opacity.clamp(0.05, 1.0) * 255.0) as u8
     };
     WINDOW_ALPHA_DIM.with(|a| a.set(dim));
-    // 热重载改透明度:立即生效
-    if (settings.background_opacity - 1.0).abs() >= f32::EPSILON {
-        WINDOW_TRANSLUCENT.with(|t| t.set(true));
-        apply_window_alpha(hwnd, true);
-    } else if WINDOW_TRANSLUCENT.with(std::cell::Cell::get) {
-        // 改回 1.0:若处于透明档(配置进的,非 toggle),回不透明
-        WINDOW_TRANSLUCENT.with(|t| t.set(false));
-        apply_window_alpha(hwnd, false);
+    // 原生 Win11 材质与整窗透明度热重载:启用原生材质(mica/acrylic)时走逐像素 DWM 磨砂,
+    // 跳过旧版整窗 LWA_ALPHA(避免文字发虚);切回 none 时按 background-opacity 恢复整窗透明度。
+    window::apply_window_backdrop(hwnd, settings.window_backdrop, settings.background_opacity);
+    if settings.window_backdrop == mica_core::config::settings::WindowBackdrop::None {
+        if (settings.background_opacity - 1.0).abs() >= f32::EPSILON {
+            WINDOW_TRANSLUCENT.with(|t| t.set(true));
+            apply_window_alpha(hwnd, true);
+        } else if WINDOW_TRANSLUCENT.with(std::cell::Cell::get) {
+            // 改回 1.0:若处于透明档(配置进的,非 toggle),回不透明
+            WINDOW_TRANSLUCENT.with(|t| t.set(false));
+            apply_window_alpha(hwnd, false);
+        }
     }
     TAB_SEED.with(|s| *s.borrow_mut() = (settings.font_families.clone(), settings.font_size_pt));
     SESSION_COMMAND.with(|s| *s.borrow_mut() = settings.command.clone());

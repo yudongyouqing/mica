@@ -544,6 +544,7 @@ const DEFAULTS = {
   "faint-opacity": 0.5,
   "background-image": "",
   "background-opacity": 1,
+  "window-backdrop": "none",
   "unfocused-split-opacity": 0.94,
 
   // Terminal & Window
@@ -607,6 +608,7 @@ const DEFAULTS = {
   "strip-tab-border-mix": 0.21,
   "strip-shortcut-hint-mix": 0.33,
   "strip-button-hover-mix": 0.08,
+  "chrome-style": "flat",
   "strip-animation-duration": 120,
   "strip-new-tab-animation-duration": 200,
   "strip-focus-animation-duration": 150,
@@ -951,15 +953,29 @@ function render(now = performance.now()) {
   const fg3 = hexToRgb(pal.fg);
   const wash = cfg["strip-bar-wash"] + (cfg["strip-bar-wash-unfocused"] - cfg["strip-bar-wash"]) * (1 - focus);
   const bar = optColor(cfg["strip-bar-color"], mix(bg3, [0, 0, 0], wash));
+  const darkBar = relativeLuminance(bar) < 0.5;
   const white = optColor(cfg["strip-text-color"], fg3);
   const activeFace = optColor(cfg["strip-active-tab-color"], mix(bar, fg3, cfg["strip-active-tab-mix"]));
   const dimMix = relativeLuminance(bg3) > 0.5 ? 0.10 : 0.35;
   const ink2 = optColor(cfg["strip-dim-color"], mix(white, bar, dimMix));
-  const inactiveFace = mix(bar, white, cfg["strip-rail-mix"]);
+  const chromeStyle = cfg["chrome-style"] || "flat";
+  const inactiveFace = chromeStyle === "tactile"
+    ? mix(bar, [0, 0, 0], darkBar ? 0.18 : 0.07)
+    : chromeStyle === "neumorph"
+      ? mix(bar, [0, 0, 0], darkBar ? 0.22 : 0.08)
+      : mix(bar, white, cfg["strip-rail-mix"]);
   const hoverFace = mix(inactiveFace, white, cfg["strip-hover-tab-mix"]);
   const btnHoverFace = mix(bar, white, cfg["strip-button-hover-mix"]);
   const folderColor = hexToRgb(pal.p4);
   const redColor = hexToRgb(pal.p1);
+  const backdropMode = cfg["window-backdrop"] || "none";
+  const bgOpacity = Number(cfg["background-opacity"]);
+  const rgbaStr = ([r, g, b], a) => `rgba(${r}, ${g}, ${b}, ${a.toFixed(3)})`;
+  const surfaceAlpha = backdropMode === "mica"
+    ? (Math.abs(bgOpacity - 1) < 1e-4 ? 0.80 : Math.max(0.45, Math.min(0.96, bgOpacity)))
+    : backdropMode === "acrylic"
+      ? (Math.abs(bgOpacity - 1) < 1e-4 ? 0.68 : Math.max(0.35, Math.min(0.94, bgOpacity)))
+      : 1.0;
 
   const anim = getNewTabProgress(now);
   const single = sm.hide_single && n <= 1;
@@ -973,15 +989,26 @@ function render(now = performance.now()) {
   dom.win.classList.toggle("maximized", preview.zoomed);
   dom.win.style.width = `${physW}px`;
   dom.win.style.height = `${winH}px`;
-  dom.win.style.background = rgbToHex(bg3);
-  dom.win.style.opacity = String(cfg["background-opacity"]);
+  if (backdropMode === "none") {
+    dom.win.style.background = rgbToHex(bg3);
+    dom.win.style.opacity = String(cfg["background-opacity"]);
+    dom.win.style.backdropFilter = "none";
+    dom.win.style.webkitBackdropFilter = "none";
+    dom.strip.style.background = rgbToHex(bar);
+  } else {
+    dom.win.style.background = rgbaStr(bg3, surfaceAlpha);
+    dom.win.style.opacity = "1";
+    const blur = backdropMode === "acrylic" ? "blur(26px) saturate(1.5)" : "blur(40px) saturate(1.25)";
+    dom.win.style.backdropFilter = blur;
+    dom.win.style.webkitBackdropFilter = blur;
+    dom.strip.style.background = rgbaStr(bar, surfaceAlpha);
+  }
   dom.shell.style.width = `${physW / k}px`;
   dom.shell.style.height = `${winH / k}px`;
   dom.win.style.transform = `scale(${1 / k})`;
   dom.win.style.transformOrigin = "top left";
 
   dom.strip.style.height = `${visualH}px`;
-  dom.strip.style.background = rgbToHex(bar);
 
   // Row 1: Titlebar
   const uiFam = cfg["window-title-font-family"] || "Segoe UI";
@@ -1083,11 +1110,16 @@ function render(now = performance.now()) {
       const contentX = Math.min(labelLeft + Math.max(0, fullAvail - lW) * 0.5, Math.max(labelLeft, textRight - lW));
       const hintInk = mix(backdrop, ink, cfg["strip-shortcut-hint-mix"]);
 
+      const pillChromeShadow = chromeStyle === "tactile"
+        ? `box-shadow: 0 ${1*k}px ${2*k}px rgba(0,0,0,${darkBar ? 0.45 : 0.16}), inset 0 ${1*k}px 0 rgba(255,255,255,${darkBar ? 0.22 : 0.72});`
+        : chromeStyle === "neumorph"
+          ? `box-shadow: ${1.5*k}px ${1.5*k}px ${3*k}px rgba(0,0,0,${darkBar ? 0.55 : 0.2}), ${-1.2*k}px ${-1.2*k}px ${2.5*k}px rgba(255,255,255,${darkBar ? 0.14 : 0.8});`
+          : "";
       tabsHtml += `
         <div class="tab-item" data-tab="${i}" style="left:${x0 - x0Base}px;top:${pillY}px;width:${w}px;height:${pillH}px;z-index:${active?2:1};">
           ${(active || hovered) ? `
-            <div class="tab-border" style="background:${rgbToHex(border)};border-radius:${radius}px;"></div>
-            <div class="tab-face" style="left:${inset}px;top:${inset}px;width:${Math.max(0,w-2*inset)}px;height:${Math.max(0,pillH-2*inset)}px;background:${rgbToHex(backdrop)};border-radius:${Math.max(0,radius-inset)}px;"></div>
+            ${chromeStyle === "flat" ? `<div class="tab-border" style="background:${rgbToHex(border)};border-radius:${radius}px;"></div>` : ""}
+            <div class="tab-face" style="left:${chromeStyle === "flat" ? inset : 0}px;top:${chromeStyle === "flat" ? inset : 0}px;width:${Math.max(0,w-(chromeStyle === "flat" ? 2*inset : 0))}px;height:${Math.max(0,pillH-(chromeStyle === "flat" ? 2*inset : 0))}px;background:${rgbToHex(backdrop)};border-radius:${Math.max(0,radius-(chromeStyle === "flat" ? inset : 0))}px;${pillChromeShadow}"></div>
           ` : ""}
           <div class="tab-close-zone" data-close="${i}" style="width:${sm.tab_close_w}px;">${hovered ? iconSvg("close", Math.min(closeEdge, sm.tab_close_w), rgbToHex(ink)) : ""}</div>
           <div class="tab-center-group" style="left:${contentX - x0}px;max-width:${avail}px;">
@@ -1099,11 +1131,25 @@ function render(now = performance.now()) {
 
     const btnSize = Math.min(sm.plus_btn_size, sm.plus_w, tabD);
     const plusIcon = Math.min(sm.plus_icon_size, btnSize);
+    const railShadow = chromeStyle === "tactile"
+      ? `box-shadow: inset 0 ${1*k}px ${2*k}px rgba(0,0,0,${darkBar ? 0.42 : 0.14}), 0 ${1*k}px 0 rgba(255,255,255,${darkBar ? 0.08 : 0.55});`
+      : chromeStyle === "neumorph"
+        ? `box-shadow: inset ${1.2*k}px ${1.2*k}px ${2.5*k}px rgba(0,0,0,${darkBar ? 0.48 : 0.16}), inset ${-1*k}px ${-1*k}px ${2*k}px rgba(255,255,255,${darkBar ? 0.09 : 0.65});`
+        : "";
+    const showPlusBg = preview.hover.plus || chromeStyle !== "flat";
+    const plusFaceRgb = chromeStyle === "flat"
+      ? btnHoverFace
+      : mix(bar, white, preview.hover.plus ? (cfg["strip-button-hover-mix"] + 0.08) : 0.06);
+    const plusShadow = chromeStyle === "tactile"
+      ? `box-shadow: 0 ${1*k}px ${2*k}px rgba(0,0,0,${darkBar ? 0.4 : 0.15}), inset 0 ${1*k}px 0 rgba(255,255,255,${darkBar ? 0.2 : 0.65});`
+      : chromeStyle === "neumorph"
+        ? `box-shadow: ${1.5*k}px ${1.5*k}px ${3*k}px rgba(0,0,0,${darkBar ? 0.5 : 0.18}), ${-1.2*k}px ${-1.2*k}px ${2.5*k}px rgba(255,255,255,${darkBar ? 0.12 : 0.75});`
+        : "";
     dom.tabRow.innerHTML = `
-      <div class="tab-rail" style="left:${x0Base - 2*k}px;top:${railY}px;width:${Math.max(0, rightTab - x0Base + 4*k)}px;height:${railH}px;background:${rgbToHex(inactiveFace)};border-radius:${railH*0.5}px;"></div>
+      <div class="tab-rail" style="left:${x0Base - 2*k}px;top:${railY}px;width:${Math.max(0, rightTab - x0Base + 4*k)}px;height:${railH}px;background:${rgbToHex(inactiveFace)};border-radius:${railH*0.5}px;${railShadow}"></div>
       <div class="tab-viewport" style="left:${x0Base}px;width:${Math.max(0, rightTab - x0Base)}px;">${tabsHtml}</div>
       <button class="plus-hit" id="plusBtn" style="left:${pX}px;width:${sm.plus_w}px;height:${tabD}px;">
-        ${preview.hover.plus ? `<span class="plus-hover-bg" style="width:${btnSize}px;height:${btnSize}px;background:${rgbToHex(btnHoverFace)};border-radius:${sm.plus_btn_r}px;"></span>` : ""}
+        ${showPlusBg ? `<span class="plus-hover-bg" style="width:${btnSize}px;height:${btnSize}px;background:${rgbToHex(plusFaceRgb)};border-radius:${sm.plus_btn_r}px;${plusShadow}"></span>` : ""}
         ${iconSvg("plus", plusIcon, rgbToHex(white))}
       </button>`;
 
@@ -1154,6 +1200,7 @@ function render(now = performance.now()) {
     <div class="readout-item"><span class="k">当前主题</span><span class="v">${escapeHtml(cfg["theme"] || "Mica Default")}</span></div>
     <div class="readout-item"><span class="k">背景 / 前景</span><span class="v"><i class="swatch" style="background:${pal.bg}"></i>${pal.bg} · <i class="swatch" style="background:${pal.fg}"></i>${pal.fg}</span></div>
     <div class="readout-item"><span class="k">条底 / 轨道 / 活跃面</span><span class="v"><i class="swatch" style="background:${rgbToHex(bar)}"></i>${rgbToHex(bar)} · <i class="swatch" style="background:${rgbToHex(inactiveFace)}"></i>${rgbToHex(inactiveFace)} · <i class="swatch" style="background:${rgbToHex(activeFace)}"></i>${rgbToHex(activeFace)}</span></div>
+    <div class="readout-item"><span class="k">材质 / 顶栏风格</span><span class="v">${escapeHtml(backdropMode)} · ${escapeHtml(chromeStyle)}</span></div>
     <div class="readout-item"><span class="k">背景图 / 透明度</span><span class="v">${bgImgPath ? "已设置" : "无"} · ${Math.round(cfg["background-opacity"]*100)}%</span></div>`;
 
   if (document.activeElement !== dom.rawEditor) {
@@ -1209,8 +1256,16 @@ function buildPanels() {
     </div>
 
     <div class="card">
-      <div class="card-hd"><span>背景图与透明度</span></div>
+      <div class="card-hd"><span>原生材质、背景图与透明度</span></div>
       <div class="card-bd">
+        <div class="field-row">
+          <label for="f_window-backdrop">window-backdrop（Win11 原生材质）</label>
+          <select id="f_window-backdrop" data-key="window-backdrop" style="width:165px">
+            <option value="none">none（纯色原生）</option>
+            <option value="mica">mica（Win11 云母）</option>
+            <option value="acrylic">acrylic（毛玻璃亚克力）</option>
+          </select>
+        </div>
         ${renderText("background-image", "background-image（图片绝对路径）", "例如 C:\\Users\\me\\Pictures\\wallpaper.png")}
         <div style="display:flex;gap:6px;">
           <button class="btn" id="btnPreviewLocalImg" style="flex:1">选择本地图片预览</button>
@@ -1239,8 +1294,16 @@ function buildPanels() {
   // Pane 2: Titlebar & Tab Strip (ALL public keys!)
   document.getElementById("paneStrip").innerHTML = `
     <div class="card">
-      <div class="card-hd"><span>条底与表面配色 / 混合系数</span></div>
+      <div class="card-hd"><span>条底与表面配色 / 材质风格</span></div>
       <div class="card-bd">
+        <div class="field-row">
+          <label for="f_chrome-style">chrome-style（纯 wgpu 表面风格）</label>
+          <select id="f_chrome-style" data-key="chrome-style" style="width:165px">
+            <option value="flat">flat（平面极简）</option>
+            <option value="tactile">tactile（触感微立体）</option>
+            <option value="neumorph">neumorph（柔和拟态）</option>
+          </select>
+        </div>
         ${renderAutoColor("strip-bar-color", "strip-bar-color", "#22252c")}
         ${renderAutoColor("strip-active-tab-color", "strip-active-tab-color", "#484d59")}
         ${renderAutoColor("strip-text-color", "strip-text-color", "#ffffff")}
