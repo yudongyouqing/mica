@@ -411,6 +411,106 @@ fn subscribe_screen_streams_initial_full_and_throttled_live_frames() {
     srv.shutdown();
 }
 
+/// OSC 9;4 emitted by a child process surfaces as `progress_changed` events with the
+/// #199 payload schema, and the final clear resets `pane.list` progress to null.
+#[test]
+fn osc94_progress_surfaces_as_progress_changed_events() {
+    let ep = unique_endpoint("progress");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("conflux", false).expect("hello").ok);
+
+    let sub = client
+        .call(
+            "events.subscribe",
+            json!({ "events": ["progress_changed"] }),
+            Duration::from_secs(3),
+        )
+        .expect("subscribe progress_changed");
+    assert!(sub.ok);
+
+    // Child emits set(normal, 65), waits (separate PTY read chunks so each change
+    // is observed), then clears. One chunk holding both would collapse to the
+    // final state — progress is a state snapshot, not an event queue.
+    let progress_argv: Vec<&str> = {
+        #[cfg(windows)]
+        {
+            vec![
+                "powershell.exe",
+                "-NoProfile",
+                "-Command",
+                "[Console]::Write(([char]27) + ']9;4;1;65' + ([char]7)); \
+                 Start-Sleep -Milliseconds 400; \
+                 [Console]::Write(([char]27) + ']9;4;0' + ([char]7))",
+            ]
+        }
+        #[cfg(not(windows))]
+        {
+            vec![
+                "/bin/sh",
+                "-c",
+                "printf '\\033]9;4;1;65\\007'; sleep 0.4; printf '\\033]9;4;0\\007'",
+            ]
+        }
+    };
+
+    let spawned = client
+        .call(
+            "pane.spawn",
+            json!({ "mode": "headless", "argv": progress_argv }),
+            Duration::from_secs(10),
+        )
+        .expect("spawn progress emitter");
+    assert!(spawned.ok, "spawn failed: {:?}", spawned.error);
+    let pane: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+
+    // Expect the two transitions in order: normal(65) then none(null).
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut seen: Vec<serde_json::Value> = Vec::new();
+    while seen.len() < 2 && Instant::now() < deadline {
+        if let Some(ev) = client.recv_event(Duration::from_millis(250)).expect("recv") {
+            assert_eq!(ev.event, "progress_changed");
+            assert_eq!(ev.data["pane_id"], json!(pane.pane_id));
+            seen.push(ev.data["progress"].clone());
+        }
+    }
+    assert_eq!(
+        seen.first(),
+        Some(&json!({ "state": "normal", "value": 65 })),
+        "first transition must be normal(65)"
+    );
+    assert_eq!(
+        seen.get(1),
+        Some(&json!({ "state": "none", "value": null })),
+        "clear must arrive as explicit none(null)"
+    );
+
+    // Final state is also visible through pane.list (MicaPaneInfo.progress).
+    let list: Vec<MicaPaneInfo> = serde_json::from_value(
+        client
+            .call("pane.list", json!({}), Duration::from_secs(3))
+            .expect("pane.list")
+            .result
+            .unwrap(),
+    )
+    .expect("parse pane list");
+    assert_eq!(
+        list.iter()
+            .find(|p| p.pane_id == pane.pane_id)
+            .map(|p| p.progress),
+        Some(None),
+        "cleared progress must report null in pane.list"
+    );
+
+    srv.shutdown();
+}
+
 #[test]
 fn events_subscribe_replays_after_seq_and_emits_resync_required_on_gap() {
     let ep = unique_endpoint("events");

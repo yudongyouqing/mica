@@ -11,7 +11,7 @@ use std::io::{self, Read, Write};
 use mica_core::ipc::{PaneBadge, SplitDirection};
 use serde::{Deserialize, Serialize};
 
-use crate::protocol::{MicaPaneInfo, MicaPaneOwner};
+use crate::protocol::{MicaPaneInfo, MicaPaneOwner, MicaProgressState};
 use crate::snapshot::SessionSnapshot;
 
 /// Maximum binary GUI frame payload (16 MiB).
@@ -146,11 +146,13 @@ pub enum MuxToGui {
     PaneExited { pane_id: u64, exit_code: u32 },
     /// Pane closed (via control plane `pane.close` or another GUI window).
     PaneClosed { pane_id: u64, reason: String },
-    /// Metadata update from control plane (`pane.set_title` / `pane.set_badge`).
+    /// Metadata update (`pane.set_title` / `pane.set_badge` / OSC 9;4 progress changes).
     PaneMetaUpdated {
         pane_id: u64,
         title: String,
         badge: Option<PaneBadge>,
+        /// OSC 9;4 progress snapshot (#199); `None` until the pane first reports one.
+        progress: Option<MicaProgressState>,
     },
     /// Control-plane `pane.focus(pane_id, attach_gui=true)` directive to focus/restore window.
     FocusPane { pane_id: u64 },
@@ -311,6 +313,9 @@ struct PaneMetaWire {
     pane_id: u64,
     title: String,
     badge: Option<PaneBadge>,
+    /// Older daemons omit this field; `serde(default)` keeps decoding backwards-compatible.
+    #[serde(default)]
+    progress: Option<MicaProgressState>,
 }
 
 pub fn write_gui_to_mux<W: Write>(w: &mut W, msg: &GuiToMux) -> io::Result<()> {
@@ -492,11 +497,13 @@ pub fn write_mux_to_gui<W: Write>(w: &mut W, msg: &MuxToGui) -> io::Result<()> {
             pane_id,
             title,
             badge,
+            progress,
         } => {
             let p = to_json_bytes(&PaneMetaWire {
                 pane_id: *pane_id,
                 title: title.clone(),
                 badge: badge.clone(),
+                progress: *progress,
             })?;
             write_raw_frame(w, TAG_M2G_PANE_META, &p)
         }
@@ -570,6 +577,7 @@ pub fn read_mux_to_gui<R: Read>(r: &mut R) -> io::Result<Option<MuxToGui>> {
                 pane_id: w.pane_id,
                 title: w.title,
                 badge: w.badge,
+                progress: w.progress,
             }
         }
         TAG_M2G_FOCUS_PANE => {
@@ -654,6 +662,73 @@ mod tests {
             Some(GuiToMux::Detach { window_id: 7 })
         ));
         assert!(read_gui_to_mux(&mut cur).unwrap().is_none());
+    }
+
+    #[test]
+    fn pane_meta_updated_roundtrips_progress_and_decodes_legacy_frames() {
+        use crate::protocol::MicaProgressKind;
+
+        // Roundtrip with a progress payload (#199).
+        let mut wire = Vec::new();
+        write_mux_to_gui(
+            &mut wire,
+            &MuxToGui::PaneMetaUpdated {
+                pane_id: 42,
+                title: "deploy".into(),
+                badge: None,
+                progress: Some(MicaProgressState {
+                    state: MicaProgressKind::Normal,
+                    value: Some(65),
+                }),
+            },
+        )
+        .unwrap();
+        let mut cur = Cursor::new(wire);
+        assert!(matches!(
+            read_mux_to_gui(&mut cur).unwrap(),
+            Some(MuxToGui::PaneMetaUpdated {
+                pane_id: 42,
+                title,
+                badge: None,
+                progress: Some(MicaProgressState {
+                    state: MicaProgressKind::Normal,
+                    value: Some(65),
+                }),
+            }) if title == "deploy"
+        ));
+        assert!(read_mux_to_gui(&mut cur).unwrap().is_none());
+
+        // Cleared-progress frame still roundtrips (explicit none-state).
+        let mut wire = Vec::new();
+        write_mux_to_gui(
+            &mut wire,
+            &MuxToGui::PaneMetaUpdated {
+                pane_id: 42,
+                title: "deploy".into(),
+                badge: None,
+                progress: Some(MicaProgressState {
+                    state: MicaProgressKind::None,
+                    value: None,
+                }),
+            },
+        )
+        .unwrap();
+        let mut cur = Cursor::new(wire);
+        assert!(matches!(
+            read_mux_to_gui(&mut cur).unwrap(),
+            Some(MuxToGui::PaneMetaUpdated {
+                progress: Some(MicaProgressState {
+                    state: MicaProgressKind::None,
+                    value: None,
+                }),
+                ..
+            })
+        ));
+
+        // Legacy daemon frames without `progress` decode to None (serde default).
+        let legacy = br#"{"pane_id":42,"title":"old","badge":null}"#;
+        let w: PaneMetaWire = serde_json::from_slice(legacy).expect("legacy PaneMetaWire");
+        assert_eq!(w.progress, None);
     }
 
     #[test]
