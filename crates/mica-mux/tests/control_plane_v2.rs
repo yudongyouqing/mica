@@ -87,6 +87,7 @@ fn domain_list_hello_and_reconnect_emit_domain_state_changed() {
         endpoint: ep.clone(),
         extra_domains: vec![synthetic_wsl_domain(MicaDomainState::Disconnected)],
         discover_wsl: false,
+        discover_ssh: false,
         idle_grace: Duration::from_secs(30),
         ..MuxConfig::default()
     })
@@ -376,6 +377,7 @@ fn headless_spawn_injects_non_overridable_mica_pane_id_and_supports_metadata_cru
     let mut srv = server::start(MuxConfig {
         endpoint: ep.clone(),
         discover_wsl: false,
+        discover_ssh: false,
         idle_grace: Duration::from_secs(30),
         ..MuxConfig::default()
     })

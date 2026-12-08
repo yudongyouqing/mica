@@ -76,39 +76,117 @@ fn collect_entries() -> Vec<PaletteEntry> {
         }
     });
 
-    // 2) Live `mica-mux` background/Conflux panes (fast read-only probe, never spawns daemon).
+    // 2) Live `mica-mux` background/Conflux panes + registered Domains (fast read-only probe, never spawns daemon).
     let ctl_ep = mica_mux::endpoint::ctl_endpoint();
+    let mut domains: Vec<mica_mux::protocol::MicaDomainInfo> = Vec::new();
     if mica_mux::transport::probe_running(&ctl_ep)
         && let Ok(mut client) = mica_mux::client::MuxClient::connect(&ctl_ep)
         && client.hello("mica-palette", false).is_ok()
-        && let Ok(resp) = client.call(
+    {
+        if let Ok(resp) = client.call(
             "pane.list",
             serde_json::json!({}),
             Duration::from_millis(250),
-        )
-        && resp.ok
-        && let Ok(panes) = serde_json::from_value::<Vec<mica_mux::protocol::MicaPaneInfo>>(
-            resp.result.unwrap_or_default(),
-        )
-    {
-        for p in panes {
-            if seen_pane_ids.contains(&p.pane_id) {
-                continue;
+        ) && resp.ok
+            && let Ok(panes) = serde_json::from_value::<Vec<mica_mux::protocol::MicaPaneInfo>>(
+                resp.result.unwrap_or_default(),
+            )
+        {
+            for p in panes {
+                if seen_pane_ids.contains(&p.pane_id) {
+                    continue;
+                }
+                let owner_tag = if p.owner == mica_mux::protocol::MicaPaneOwner::Conflux {
+                    "[Conflux] "
+                } else {
+                    "[Mux] "
+                };
+                let title = format!("{owner_tag}#{} {}", p.pane_id, p.title);
+                entries.push(PaletteEntry {
+                    category: PaletteCategory::Session,
+                    title,
+                    keywords: format!("mux session conflux pane {} {}", p.pane_id, p.domain_id),
+                    shortcut: Some("Focus".into()),
+                    target: PaletteTarget::FocusMuxPane(p.pane_id),
+                });
             }
-            let owner_tag = if p.owner == mica_mux::protocol::MicaPaneOwner::Conflux {
-                "[Conflux] "
-            } else {
-                "[Mux] "
-            };
-            let title = format!("{owner_tag}#{} {}", p.pane_id, p.title);
-            entries.push(PaletteEntry {
-                category: PaletteCategory::Session,
-                title,
-                keywords: format!("mux session conflux pane {} {}", p.pane_id, p.domain_id),
-                shortcut: Some("Focus".into()),
-                target: PaletteTarget::FocusMuxPane(p.pane_id),
+        }
+        if let Ok(resp) = client.call(
+            "domain.list",
+            serde_json::json!({}),
+            Duration::from_millis(250),
+        ) && resp.ok
+            && let Ok(list) = serde_json::from_value::<Vec<mica_mux::protocol::MicaDomainInfo>>(
+                resp.result.unwrap_or_default(),
+            )
+        {
+            domains = list;
+        }
+    } else {
+        // Daemon not running yet: read local ~/.ssh/config fast (no subprocess spawn on UI thread).
+        for host in mica_mux::domain::ssh_config::discover_ssh_hosts() {
+            let domain_id = format!("ssh:{}", host.alias);
+            domains.push(mica_mux::protocol::MicaDomainInfo {
+                domain_id,
+                kind: mica_mux::protocol::MicaDomainKind::SshRaw,
+                state: mica_mux::protocol::MicaDomainState::Disconnected,
+                os: "linux".into(),
+                path_style: mica_mux::protocol::MicaPathStyle::Posix,
+                hostname: host.hostname.or(Some(host.alias)),
+                rtt_ms: None,
+                capabilities: mica_mux::protocol::MicaDomainCapabilities {
+                    env_injection: false,
+                    lossless_reconnect: false,
+                    kitty_graphics: false,
+                    process_inspect: false,
+                },
             });
         }
+    }
+
+    // 2b) Discovered WSL & SSH Domains (#198): quick connect + reconnect entries.
+    for d in domains {
+        if d.domain_id == "local" {
+            continue;
+        }
+        let kind_hint = match d.kind {
+            mica_mux::protocol::MicaDomainKind::Wsl => "wsl",
+            mica_mux::protocol::MicaDomainKind::SshMux => "ssh mux",
+            mica_mux::protocol::MicaDomainKind::SshRaw => "raw ssh",
+            mica_mux::protocol::MicaDomainKind::Local => "local",
+        };
+        let state_hint = match d.state {
+            mica_mux::protocol::MicaDomainState::Connected => "connected",
+            mica_mux::protocol::MicaDomainState::Reconnecting => "reconnecting",
+            mica_mux::protocol::MicaDomainState::Disconnected => "disconnected",
+        };
+        let rtt_suffix = d.rtt_ms.map(|ms| format!(" · {ms}ms")).unwrap_or_default();
+        let host_label = d.hostname.as_deref().unwrap_or("");
+        let title = if !host_label.is_empty() && !d.domain_id.ends_with(host_label) {
+            format!(
+                "Connect: {} ({host_label} · {state_hint}{rtt_suffix})",
+                d.domain_id
+            )
+        } else {
+            format!("Connect: {} ({state_hint}{rtt_suffix})", d.domain_id)
+        };
+        entries.push(PaletteEntry {
+            category: PaletteCategory::Domain,
+            title,
+            keywords: format!(
+                "domain remote connect {kind_hint} {} {host_label}",
+                d.domain_id
+            ),
+            shortcut: Some("Open".into()),
+            target: PaletteTarget::OpenDomain(d.domain_id.clone()),
+        });
+        entries.push(PaletteEntry {
+            category: PaletteCategory::Domain,
+            title: format!("Reconnect: {}", d.domain_id),
+            keywords: format!("domain reconnect {kind_hint} {} {host_label}", d.domain_id),
+            shortcut: Some("Retry".into()),
+            target: PaletteTarget::ReconnectDomain(d.domain_id),
+        });
     }
 
     // 3) Shell Profiles.
@@ -260,6 +338,47 @@ fn execute_target(target: PaletteTarget, hwnd: HWND) {
                 );
             }
         }
+        PaletteTarget::OpenDomain(domain_id) => {
+            // Run SSH/WSL probe + spawn off the Win32 UI thread so probing never stalls frames.
+            let _ = std::thread::Builder::new()
+                .name("palette-open-domain".into())
+                .spawn(move || {
+                    let Some(mut client) = connect_or_start_mux_for_palette() else {
+                        return;
+                    };
+                    if let Ok(resp) = client.call(
+                        "pane.spawn",
+                        serde_json::json!({ "domain_id": domain_id, "mode": "tab" }),
+                        Duration::from_secs(20),
+                    ) && resp.ok
+                        && let Some(pane_id) = resp
+                            .result
+                            .as_ref()
+                            .and_then(|v| v.get("pane_id"))
+                            .and_then(|v| v.as_u64())
+                    {
+                        let _ = client.call(
+                            "pane.focus",
+                            serde_json::json!({ "pane_id": pane_id, "attach_gui": true }),
+                            Duration::from_secs(5),
+                        );
+                    }
+                });
+        }
+        PaletteTarget::ReconnectDomain(domain_id) => {
+            let _ = std::thread::Builder::new()
+                .name("palette-reconnect-domain".into())
+                .spawn(move || {
+                    let Some(mut client) = connect_or_start_mux_for_palette() else {
+                        return;
+                    };
+                    let _ = client.call(
+                        "domain.reconnect",
+                        serde_json::json!({ "domain_id": domain_id }),
+                        Duration::from_secs(20),
+                    );
+                });
+        }
         PaletteTarget::OpenProfile(name) => {
             let cwd = active_reported_cwd();
             unsafe {
@@ -289,6 +408,30 @@ fn execute_target(target: PaletteTarget, hwnd: HWND) {
             }
         }
     }
+}
+
+fn connect_or_start_mux_for_palette() -> Option<mica_mux::client::MuxClient> {
+    let ctl_ep = mica_mux::endpoint::ctl_endpoint();
+    if !mica_mux::transport::probe_running(&ctl_ep)
+        && let Ok(exe) = std::env::current_exe()
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = std::process::Command::new(exe)
+            .args(["mux", "start", "--daemon"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < deadline {
+            if mica_mux::transport::probe_running(&ctl_ep) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+    let mut client = mica_mux::client::MuxClient::connect(&ctl_ep).ok()?;
+    client.hello("mica-palette", false).ok()?;
+    Some(client)
 }
 
 pub(super) fn build_overlay(

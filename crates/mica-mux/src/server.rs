@@ -13,22 +13,25 @@ use mica_core::pty::{PtySession, PtyWriterHandle, command_from_str, default_shel
 use mica_core::surface::{ScreenSize, Surface};
 use portable_pty::CommandBuilder;
 
+use crate::domain::ssh::{SshConfig, SshProbeOutcome, SshTransport, SystemSshTransport};
 use crate::domain::{DomainRegistry, wsl};
 use crate::gui_proto::{
     AttachedPaneState, GuiSpawnRequest, GuiToMux, MuxToGui, PANE_REPLAY_RING_BYTES, RawOutputRing,
     read_gui_to_mux, write_mux_to_gui,
 };
 use crate::protocol::{
-    DomainReconnectParams, EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams, MicaDomainInfo,
-    MicaDomainKind, MicaDomainState, MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressKind,
-    MicaProgressState, PROTOCOL_VERSION, PaneCloseParams, PaneCloseReason, PaneFocusParams,
-    PaneListParams, PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams,
-    RpcEvent, RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams,
-    ShutdownParams, SpawnMode, SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
+    DomainReconnectParams, EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams,
+    MicaDomainCapabilities, MicaDomainInfo, MicaDomainKind, MicaDomainState, MicaPaneInfo,
+    MicaPaneOwner, MicaPathStyle, MicaProgressKind, MicaProgressState, PROTOCOL_VERSION,
+    PaneCloseParams, PaneCloseReason, PaneFocusParams, PaneListParams, PaneReadParams,
+    PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams, RpcEvent, RpcRequest,
+    RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams, ShutdownParams, SpawnMode,
+    SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
 };
 use crate::screen::ScreenSubState;
 use crate::snapshot::{self, SessionSnapshot};
 use crate::transport::{self, ConnReader, ConnWriter};
+use crate::tunnel::{TunnelFrame, read_tunnel_frame, write_tunnel_frame};
 
 /// Outbound queue capacity per connected control-plane client.
 const CLIENT_TX_CAP: usize = 512;
@@ -96,6 +99,14 @@ pub struct MuxConfig {
     /// Whether to discover real WSL distros at startup (Windows only; tests
     /// set `false` or inject `extra_domains` for determinism).
     pub discover_wsl: bool,
+    /// Whether to register `~/.ssh/config` hosts as `ssh:<alias>` domains at
+    /// startup (tests set `false` or inject `extra_domains` for determinism).
+    pub discover_ssh: bool,
+    /// Injectable SSH transport override (tests simulate bridges / `__MICA_NO_MUX__`
+    /// / permanent drops); `None` uses the production system `ssh` transport.
+    pub ssh_transport: Option<Arc<dyn SshTransport>>,
+    /// SSH tunnel keep-alive / reconnect tuning (short delays in tests).
+    pub ssh: SshConfig,
 }
 
 impl std::fmt::Debug for MuxConfig {
@@ -108,6 +119,9 @@ impl std::fmt::Debug for MuxConfig {
             .field("idle_grace", &self.idle_grace)
             .field("extra_domains", &self.extra_domains)
             .field("discover_wsl", &self.discover_wsl)
+            .field("discover_ssh", &self.discover_ssh)
+            .field("has_ssh_transport", &self.ssh_transport.is_some())
+            .field("ssh", &self.ssh)
             .finish()
     }
 }
@@ -122,6 +136,9 @@ impl Default for MuxConfig {
             idle_grace: Duration::from_secs(30),
             extra_domains: Vec::new(),
             discover_wsl: true,
+            discover_ssh: true,
+            ssh_transport: None,
+            ssh: SshConfig::default(),
         }
     }
 }
@@ -132,21 +149,21 @@ enum PaneBackend {
         session: PtySession,
         writer: PtyWriterHandle,
     },
-    /// WSL pane: the PTY child is a local `wsl.exe` relay, so the pane is
-    /// tagged with its Linux domain (env injection, POSIX paths, PID isolation).
+    /// WSL / `ssh_raw` pane: the PTY child is a local relay (`wsl.exe` or
+    /// `ssh -tt`), so the pane is tagged with its remote domain (POSIX paths,
+    /// PID isolation, no env injection guarantees).
     TunneledPty {
-        /// Self-describing domain tag; read by the P1-3 tunnel reconnect path
-        /// once backends can outlive their `ManagedPane`.
-        #[allow(dead_code)]
+        /// Self-describing domain tag; read by the P1-3 raw-fallback
+        /// `domain_lost` path when the relay exits unexpectedly.
         domain_id: String,
         session: PtySession,
         writer: PtyWriterHandle,
     },
-    /// Remote `mica-mux` tunnel pane (SSH); wired in Slice P1-3.
-    #[allow(dead_code)]
+    /// `ssh_mux` pane: IO routes through the domain's stdio tunnel to the
+    /// remote daemon's pane (`remote_pane_id`); no local child exists.
     RemoteMux {
-        domain_id: String,
         remote_pane_id: u64,
+        cmd_tx: mpsc::SyncSender<TunnelFrame>,
     },
 }
 
@@ -156,10 +173,21 @@ impl PaneBackend {
             PaneBackend::Local { writer, .. } | PaneBackend::TunneledPty { writer, .. } => {
                 writer.write(data)
             }
-            PaneBackend::RemoteMux { .. } => Err(io::Error::new(
-                io::ErrorKind::Unsupported,
-                "remote-mux pane IO lands in Slice P1-3",
-            )),
+            PaneBackend::RemoteMux {
+                remote_pane_id,
+                cmd_tx,
+                ..
+            } => cmd_tx
+                .try_send(TunnelFrame::GuiMsg(GuiToMux::PaneInput {
+                    pane_id: *remote_pane_id,
+                    bytes: data.to_vec(),
+                }))
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!("ssh tunnel unavailable: {e}"),
+                    )
+                }),
         }
     }
 
@@ -168,9 +196,17 @@ impl PaneBackend {
             PaneBackend::Local { session, .. } | PaneBackend::TunneledPty { session, .. } => {
                 session.resize(cols, rows)
             }
-            PaneBackend::RemoteMux { .. } => {
-                anyhow::bail!("remote-mux pane resize lands in Slice P1-3")
-            }
+            PaneBackend::RemoteMux {
+                remote_pane_id,
+                cmd_tx,
+                ..
+            } => cmd_tx
+                .try_send(TunnelFrame::GuiMsg(GuiToMux::PaneResize {
+                    pane_id: *remote_pane_id,
+                    cols,
+                    rows,
+                }))
+                .map_err(|e| anyhow::anyhow!("ssh tunnel unavailable: {e}")),
         }
     }
 
@@ -179,7 +215,17 @@ impl PaneBackend {
             PaneBackend::Local { session, .. } | PaneBackend::TunneledPty { session, .. } => {
                 session.kill_child();
             }
-            PaneBackend::RemoteMux { .. } => {}
+            PaneBackend::RemoteMux {
+                remote_pane_id,
+                cmd_tx,
+                ..
+            } => {
+                // Ask the remote daemon to close its pane; the mirrored
+                // `pane_closed` event is dropped locally as unmapped.
+                let _ = cmd_tx.try_send(TunnelFrame::GuiMsg(GuiToMux::ClosePane {
+                    pane_id: *remote_pane_id,
+                }));
+            }
         }
     }
 
@@ -353,6 +399,96 @@ struct GuiClientState {
     tx: mpsc::SyncSender<MuxToGui>,
 }
 
+/// Shared SSH transport + tuning injected at startup (from `MuxConfig`).
+struct SshEnv {
+    transport: Arc<dyn SshTransport>,
+    cfg: Arc<SshConfig>,
+}
+
+/// Per-`ssh:<alias>` domain tunnel lifecycle (#198 P1-3A).
+struct SshRuntime {
+    phase: SshPhase,
+    /// Bumped per tunnel generation; stale session threads exit silently.
+    generation: u64,
+    /// Outbound tunnel frames for the live generation (`None` while down).
+    cmd_tx: Option<mpsc::SyncSender<TunnelFrame>>,
+    /// `remote_pane_id` ↔ `local_pane_id` routing for tunnelled panes.
+    remote_to_local: HashMap<u64, u64>,
+    local_to_remote: HashMap<u64, u64>,
+    /// RPC threads blocked on tunnelled `CtlRequest` responses, by request id.
+    pending_ctl: HashMap<u64, mpsc::Sender<RpcResponse>>,
+    next_ctl_id: u64,
+    /// Set by `domain.reconnect` to skip the current reconnect backoff sleep.
+    nudge: Arc<AtomicBool>,
+}
+
+enum SshPhase {
+    /// Never probed / released after a lost domain.
+    Idle,
+    /// Probe + handshake in flight; spawning RPCs wait on the completion channel.
+    Connecting,
+    /// Tier-1 `ssh_mux` tunnel established.
+    Mux,
+    /// Tier-2 `ssh_raw` fallback active (plain `ssh -tt` PTYs).
+    Raw,
+    /// Tunnel died with live panes; a background retry loop is running.
+    Reconnecting,
+}
+
+impl SshRuntime {
+    fn new() -> Self {
+        Self {
+            phase: SshPhase::Idle,
+            generation: 0,
+            cmd_tx: None,
+            remote_to_local: HashMap::new(),
+            local_to_remote: HashMap::new(),
+            pending_ctl: HashMap::new(),
+            next_ctl_id: 1,
+            nudge: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn tunnel_sender(&self) -> Option<mpsc::SyncSender<TunnelFrame>> {
+        if matches!(self.phase, SshPhase::Mux) {
+            self.cmd_tx.clone()
+        } else {
+            None
+        }
+    }
+}
+
+/// Tier selected by the adaptive probe for one `ssh:` domain.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SshTier {
+    Mux,
+    Raw,
+}
+
+/// PTY-backed `pane.spawn` routing (the `ssh_mux` tier returns early instead).
+enum SpawnRoute {
+    Local,
+    Wsl(String),
+    SshRaw(String),
+}
+
+/// Tunnel serve-loop position relative to the remote `Snapshot` reconcile.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum SshStage {
+    AwaitSnapshot,
+    Serving,
+}
+
+/// How one `ssh_mux` tunnel session ended.
+enum SshSessionEnd {
+    /// Tunnel broke while installed and still current — caller should reconnect.
+    Died,
+    /// Superseded by a newer generation / runtime torn down — end silently.
+    Superseded,
+    /// Failed before installing (handshake / setup error).
+    Failed,
+}
+
 struct ServerState {
     ctl_endpoint: String,
     panes: BTreeMap<u64, ManagedPane>,
@@ -366,6 +502,10 @@ struct ServerState {
     shutting_down: bool,
     had_any_pane: bool,
     zero_since: Option<Instant>,
+    /// SSH transport + tuning shared with tunnel session threads.
+    ssh_env: Arc<SshEnv>,
+    /// Live per-domain tunnel state (`ssh:<alias>` → runtime).
+    ssh_runtimes: HashMap<String, SshRuntime>,
 }
 
 impl ServerState {
@@ -374,6 +514,7 @@ impl ServerState {
         snapshot_path: PathBuf,
         gui_launcher: Option<GuiLauncher>,
         domains: DomainRegistry,
+        ssh_env: Arc<SshEnv>,
     ) -> Self {
         let layout_snapshot = snapshot::load(&snapshot_path).ok().flatten();
         Self {
@@ -389,7 +530,15 @@ impl ServerState {
             shutting_down: false,
             had_any_pane: false,
             zero_since: None,
+            ssh_env,
+            ssh_runtimes: HashMap::new(),
         }
+    }
+
+    fn ssh_runtime_mut(&mut self, domain_id: &str) -> &mut SshRuntime {
+        self.ssh_runtimes
+            .entry(domain_id.to_string())
+            .or_insert_with(SshRuntime::new)
     }
 
     fn broadcast_gui(&self, msg: MuxToGui) {
@@ -580,15 +729,22 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
         .unwrap_or_else(snapshot::default_snapshot_path);
     let mut listener = transport::bind(&config.endpoint, Arc::clone(&stop))?;
     let mut gui_listener = transport::bind(&gui_ep, Arc::clone(&stop))?;
-    let mut domains = DomainRegistry::new_with_discovery(config.discover_wsl);
+    let mut domains = DomainRegistry::new_with_options(config.discover_wsl, config.discover_ssh);
     for info in config.extra_domains {
         domains.register(info);
     }
+    let ssh_env = Arc::new(SshEnv {
+        transport: config
+            .ssh_transport
+            .unwrap_or_else(|| Arc::new(SystemSshTransport::default())),
+        cfg: Arc::new(config.ssh),
+    });
     let state = Arc::new(Mutex::new(ServerState::new(
         config.endpoint.clone(),
         snapshot_path,
         config.gui_launcher,
         domains,
+        ssh_env,
     )));
     let next_pane_id = Arc::new(AtomicU64::new(1));
     let next_client_id = Arc::new(AtomicU64::new(1));
@@ -696,12 +852,59 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
             exited_events.push((pane.id, code));
         }
     }
-    for (pane_id, exit_code) in exited_events {
+    for &(pane_id, exit_code) in &exited_events {
         guard.emit(
             "pane_exited",
             serde_json::json!({ "pane_id": pane_id, "exit_code": exit_code }),
         );
         guard.broadcast_gui(MuxToGui::PaneExited { pane_id, exit_code });
+    }
+
+    // 1b) `ssh_raw` panes that exited without `pane.close` (#198 P1-3A): the
+    // `ssh -tt` relay itself died → `pane_closed(domain_lost)`, and the domain
+    // drops to `disconnected` when that was its last live pane.
+    let raw_lost: Vec<u64> = exited_events
+        .iter()
+        .filter(|(pid, _)| {
+            guard.panes.get(pid).is_some_and(|p| {
+                p.domain_kind == MicaDomainKind::SshRaw
+                    && matches!(p.backend, PaneBackend::TunneledPty { .. })
+            })
+        })
+        .map(|(pid, _)| *pid)
+        .collect();
+    if !raw_lost.is_empty() {
+        let mut by_domain: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+        for pid in &raw_lost {
+            if let Some(p) = guard.panes.get(pid)
+                && let PaneBackend::TunneledPty { domain_id, .. } = &p.backend
+            {
+                by_domain.entry(domain_id.clone()).or_default().push(*pid);
+            }
+        }
+        for (domain_id, pids) in by_domain {
+            for pid in &pids {
+                remove_pane_and_emit_closed(&mut guard, *pid, PaneCloseReason::DomainLost);
+            }
+            let others_live = guard.panes.values().any(|p| p.domain_id == domain_id);
+            if !others_live {
+                if let Some(rt) = guard.ssh_runtimes.get_mut(&domain_id) {
+                    rt.phase = SshPhase::Idle;
+                    rt.cmd_tx = None;
+                }
+                let _ = guard
+                    .domains
+                    .set_state(&domain_id, MicaDomainState::Disconnected);
+                guard.emit(
+                    "domain_state_changed",
+                    serde_json::json!({
+                        "domain_id": domain_id,
+                        "state": "disconnected",
+                        "affected_pane_ids": pids,
+                    }),
+                );
+            }
+        }
     }
 
     // 2) Flush due `pane.subscribe_screen` frames (strictly per-subscriber throttle & rev change).
@@ -1287,20 +1490,24 @@ fn handle_hello(client_id: u64, req: RpcRequest, state: &Arc<Mutex<ServerState>>
     )
 }
 
-/// `domain.reconnect` (#198 Part 1): refresh a registered domain to `connected`,
-/// flip every pane on it, and broadcast `domain_state_changed`.
+/// `domain.reconnect` (#198 Part 1 / P1-3A): refresh a registered domain to
+/// `connected`, flip every pane on it, and broadcast `domain_state_changed`.
+/// `ssh:<alias>` domains actively probe/reconnect through their transport and
+/// answer `domain_disconnected` when unreachable.
 fn handle_domain_reconnect(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
     let params: DomainReconnectParams = match serde_json::from_value(req.params) {
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    if guard.domains.get(&params.domain_id).is_none() {
-        return RpcResponse::err(
-            req.id,
-            err_code::BAD_TARGET,
-            format!("unknown domain `{}`", params.domain_id),
-        );
+    {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.domains.get(&params.domain_id).is_none() {
+            return RpcResponse::err(
+                req.id,
+                err_code::BAD_TARGET,
+                format!("unknown domain `{}`", params.domain_id),
+            );
+        }
     }
     if params.domain_id == "local" {
         // The local domain is always live; nothing to reconnect.
@@ -1309,6 +1516,22 @@ fn handle_domain_reconnect(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> 
             serde_json::to_value(MicaDomainInfo::local()).unwrap_or_default(),
         );
     }
+    if let Some(alias) = DomainRegistry::ssh_alias_of(&params.domain_id) {
+        let alias = alias.to_string();
+        return match ensure_ssh_connected(state, &params.domain_id, &alias) {
+            Ok(_) => {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                let info = guard
+                    .domains
+                    .get(&params.domain_id)
+                    .cloned()
+                    .unwrap_or_else(MicaDomainInfo::local);
+                RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
+            }
+            Err(msg) => RpcResponse::err(req.id, err_code::DOMAIN_DISCONNECTED, msg),
+        };
+    }
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(info) = guard
         .domains
         .set_state(&params.domain_id, MicaDomainState::Connected)
@@ -1388,11 +1611,11 @@ fn handle_pane_spawn(
         );
     }
 
-    // Domain dispatch (#198 Part 1): `local` and `wsl:<distro>` are wired;
-    // anything else is rejected until its slice lands.
+    // Domain dispatch (#198 Part 1 + P1-3A): `local`, `wsl:<distro>` and
+    // `ssh:<alias>` are wired; anything else is rejected.
     let domain_id = params.domain_id.clone().unwrap_or_else(|| "local".into());
-    let wsl_distro: Option<String> = if domain_id == "local" {
-        None
+    let route = if domain_id == "local" {
+        SpawnRoute::Local
     } else if let Some(distro) = DomainRegistry::wsl_distro_of(&domain_id) {
         {
             let guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1404,13 +1627,36 @@ fn handle_pane_spawn(
                 );
             }
         }
-        Some(distro.to_string())
+        SpawnRoute::Wsl(distro.to_string())
+    } else if let Some(alias) = DomainRegistry::ssh_alias_of(&domain_id) {
+        {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.domains.get(&domain_id).is_none() {
+                return RpcResponse::err(
+                    req.id,
+                    err_code::DOMAIN_UNSUPPORTED,
+                    format!("domain `{domain_id}` is not registered"),
+                );
+            }
+        }
+        // Adaptive dual-tier probe: tier-1 tunnels to the remote daemon,
+        // tier-2 falls back to a plain `ssh -tt` PTY with honest capabilities.
+        let alias = alias.to_string();
+        match ensure_ssh_connected(state, &domain_id, &alias) {
+            Err(msg) => {
+                return RpcResponse::err(req.id, err_code::DOMAIN_DISCONNECTED, msg);
+            }
+            Ok(SshTier::Mux) => {
+                return spawn_remote_mux_pane(req.id, params, state, &domain_id, next_pane_id);
+            }
+            Ok(SshTier::Raw) => SpawnRoute::SshRaw(alias),
+        }
     } else {
         return RpcResponse::err(
             req.id,
             err_code::DOMAIN_UNSUPPORTED,
             format!(
-                "domain `{domain_id}` is not supported (local and wsl:<distro> are wired; remote SSH lands in P1-3)"
+                "domain `{domain_id}` is not supported (local, wsl:<distro> and ssh:<alias> are wired)"
             ),
         );
     };
@@ -1419,8 +1665,8 @@ fn handle_pane_spawn(
     let cols = params.cols.unwrap_or(100).clamp(10, 500);
     let rows = params.rows.unwrap_or(30).clamp(4, 200);
 
-    let (cmd, domain_kind, path_style, host_mapped_cwd, initial_title) = match &wsl_distro {
-        None => {
+    let (cmd, domain_kind, path_style, host_mapped_cwd, initial_title) = match &route {
+        SpawnRoute::Local => {
             let mut cmd = match params.argv.as_deref() {
                 Some([prog, rest @ ..]) => {
                     let mut c = CommandBuilder::new(prog);
@@ -1436,8 +1682,10 @@ fn handle_pane_spawn(
             for (k, v) in &params.env {
                 cmd.env(k, v);
             }
-            // Always inject non-overridable MICA_PANE_ID.
-            cmd.env("MICA_PANE_ID", pane_id.to_string());
+            // Always inject non-overridable MICA_PANE_ID (tunnel spawns may
+            // pin the caller-side pane id via `injected_mica_pane_id`).
+            let env_pane_id = params.injected_mica_pane_id.unwrap_or(pane_id);
+            cmd.env("MICA_PANE_ID", env_pane_id.to_string());
             let path_style = if cfg!(windows) {
                 MicaPathStyle::Windows
             } else {
@@ -1457,15 +1705,16 @@ fn handle_pane_spawn(
                 });
             (cmd, MicaDomainKind::Local, path_style, None, initial_title)
         }
-        Some(distro) => {
+        SpawnRoute::Wsl(distro) => {
             // WSL tunneled PTY: env crosses via `env K=V`, MICA_PANE_ID injected
             // by the builder; cwd only as POSIX `--cd` + host UNC mapping.
+            let env_pane_id = params.injected_mica_pane_id.unwrap_or(pane_id);
             let cmd = wsl::build_wsl_command(
                 distro,
                 params.argv.as_deref(),
                 params.cwd.as_deref(),
                 &params.env,
-                pane_id,
+                env_pane_id,
             );
             let host_mapped_cwd = params
                 .cwd
@@ -1485,6 +1734,31 @@ fn handle_pane_spawn(
                 initial_title,
             )
         }
+        SpawnRoute::SshRaw(alias) => {
+            // Tier-2 zero-install fallback: `ssh -tt` PTY. Honest capabilities
+            // (no env injection) — cwd/argv cross via a single-quoted POSIX cmd.
+            let cmd = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.ssh_env.transport.build_raw_command(
+                    alias,
+                    params.cwd.as_deref(),
+                    params.argv.as_deref(),
+                )
+            };
+            let initial_title = params
+                .argv
+                .as_deref()
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or_else(|| alias.clone());
+            (
+                cmd,
+                MicaDomainKind::SshRaw,
+                MicaPathStyle::Posix,
+                None,
+                initial_title,
+            )
+        }
     };
 
     let (session, reader) = match PtySession::spawn(cmd, cols, rows) {
@@ -1497,12 +1771,12 @@ fn handle_pane_spawn(
             );
         }
     };
-    let backend = match &wsl_distro {
-        None => PaneBackend::Local {
+    let backend = match &route {
+        SpawnRoute::Local => PaneBackend::Local {
             writer: session.writer_handle(),
             session,
         },
-        Some(_) => PaneBackend::TunneledPty {
+        SpawnRoute::Wsl(_) | SpawnRoute::SshRaw(_) => PaneBackend::TunneledPty {
             domain_id: domain_id.clone(),
             writer: session.writer_handle(),
             session,
@@ -1542,31 +1816,1157 @@ fn handle_pane_spawn(
 
     let info = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        let attach_to_gui = params.mode != SpawnMode::Headless && !guard.gui_clients.is_empty();
-        let mut pane = pane;
-        if attach_to_gui {
-            pane.gui_attached = true;
-            pane.window_id = guard.gui_clients.values().next().map(|g| g.window_id);
-        }
-        let info = pane.info();
-        let attached = pane.attached_state();
-        guard.panes.insert(pane_id, pane);
-        guard.update_idle_tracker();
-        guard.emit("pane_created", serde_json::json!({ "pane": info }));
-        if attach_to_gui {
-            guard.broadcast_gui(MuxToGui::PaneCreated {
-                request_id: None,
-                pane: Box::new(attached),
-                split_from: params.split_from,
-                direction: params.direction,
-            });
-        }
-        info
+        insert_pane_and_announce(
+            &mut guard,
+            pane,
+            params.mode,
+            params.split_from,
+            params.direction,
+        )
     };
 
     spawn_pty_reader_thread(pane_id, reader, Arc::clone(state));
 
     RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
+}
+
+/// Insert a fully built pane, emit `pane_created`, and attach the GUI when the
+/// spawn mode asks for it (shared by local / WSL / ssh_raw / ssh_mux spawns).
+fn insert_pane_and_announce(
+    guard: &mut ServerState,
+    mut pane: ManagedPane,
+    mode: SpawnMode,
+    split_from: Option<u64>,
+    direction: Option<mica_core::ipc::SplitDirection>,
+) -> MicaPaneInfo {
+    let attach_to_gui = mode != SpawnMode::Headless && !guard.gui_clients.is_empty();
+    if attach_to_gui {
+        pane.gui_attached = true;
+        pane.window_id = guard.gui_clients.values().next().map(|g| g.window_id);
+    }
+    let info = pane.info();
+    let attached = pane.attached_state();
+    guard.panes.insert(pane.id, pane);
+    guard.update_idle_tracker();
+    guard.emit("pane_created", serde_json::json!({ "pane": info }));
+    if attach_to_gui {
+        guard.broadcast_gui(MuxToGui::PaneCreated {
+            request_id: None,
+            pane: Box::new(attached),
+            split_from,
+            direction,
+        });
+    }
+    info
+}
+
+// ---------------------------------------------------------------------------
+// SSH dual-tier domains (#198 P1-3A): adaptive probe, `ssh_mux` stdio tunnel,
+// lossless reconnect, and the `ssh_raw` zero-install fallback.
+// ---------------------------------------------------------------------------
+
+/// Deliver the one-shot connect result to a waiting RPC thread (best-effort).
+fn complete_ssh_connect(
+    completion: &Option<mpsc::Sender<Result<SshTier, String>>>,
+    result: Result<SshTier, String>,
+) {
+    if let Some(tx) = completion {
+        let _ = tx.send(result);
+    }
+}
+
+/// Ensure an `ssh:` domain has a live tier. The probe/handshake runs on a
+/// session thread; this helper polls shared state and never holds the lock
+/// while blocking, so concurrent `pane.spawn` / `domain.reconnect` callers
+/// queue behind the `Connecting` phase instead of racing a second probe.
+fn ensure_ssh_connected(
+    state: &Arc<Mutex<ServerState>>,
+    domain_id: &str,
+    alias: &str,
+) -> Result<SshTier, String> {
+    let deadline = Instant::now()
+        + Duration::from_millis(
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .ssh_env
+                .cfg
+                .connect_timeout_ms
+                .max(500),
+        );
+    loop {
+        let launch_generation = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = guard.ssh_runtime_mut(domain_id);
+            match rt.phase {
+                SshPhase::Mux => return Ok(SshTier::Mux),
+                SshPhase::Raw => return Ok(SshTier::Raw),
+                SshPhase::Connecting => None,
+                SshPhase::Reconnecting => {
+                    // Ask the retry loop to skip its current backoff sleep.
+                    rt.nudge.store(true, Ordering::Release);
+                    None
+                }
+                SshPhase::Idle => {
+                    rt.phase = SshPhase::Connecting;
+                    rt.generation += 1;
+                    Some(rt.generation)
+                }
+            }
+        };
+        if let Some(generation) = launch_generation {
+            let (tx, rx) = mpsc::channel();
+            std::thread::Builder::new()
+                .name(format!("mica-ssh-connect-{alias}"))
+                .spawn({
+                    let state = Arc::clone(state);
+                    let domain_id = domain_id.to_string();
+                    let alias = alias.to_string();
+                    move || {
+                        ssh_connect_and_serve(state, domain_id, alias, generation, Some(tx));
+                    }
+                })
+                .expect("spawn ssh connect thread");
+            return match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(Ok(tier)) => Ok(tier),
+                Ok(Err(msg)) => Err(msg),
+                Err(_) => Err(format!(
+                    "ssh domain `{domain_id}` did not connect within its budget"
+                )),
+            };
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("ssh domain `{domain_id}` is still connecting"));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+}
+
+/// Probe one `ssh:` domain and hand off to the right tier. The connect thread
+/// becomes the reconnect controller for the tunnel's whole lifetime.
+fn ssh_connect_and_serve(
+    state: Arc<Mutex<ServerState>>,
+    domain_id: String,
+    alias: String,
+    generation: u64,
+    completion: Option<mpsc::Sender<Result<SshTier, String>>>,
+) {
+    let (transport, cfg) = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        (
+            Arc::clone(&guard.ssh_env.transport),
+            Arc::clone(&guard.ssh_env.cfg),
+        )
+    };
+    match transport.probe_connect(&alias) {
+        Ok(SshProbeOutcome::Mux { reader, writer }) => {
+            let (end, _) = run_ssh_mux_session(
+                Arc::clone(&state),
+                &domain_id,
+                &alias,
+                Arc::clone(&cfg),
+                generation,
+                reader,
+                writer,
+                completion,
+            );
+            if matches!(end, SshSessionEnd::Died) {
+                ssh_reconnect_loop(state, domain_id, alias, cfg);
+            }
+        }
+        Ok(SshProbeOutcome::NoMux { hostname }) => {
+            if ssh_establish_raw(&state, &domain_id, &hostname, Some(generation)) {
+                complete_ssh_connect(&completion, Ok(SshTier::Raw));
+            } else {
+                complete_ssh_connect(
+                    &completion,
+                    Err(format!("ssh domain `{domain_id}` connect was superseded")),
+                );
+            }
+        }
+        Err(e) => {
+            abort_ssh_session(&state, &domain_id, generation);
+            complete_ssh_connect(
+                &completion,
+                Err(format!("ssh probe for `{alias}` failed: {e}")),
+            );
+        }
+    }
+}
+
+/// Flip a domain to the honest tier-2 baseline (`SshRaw`, all-false capabilities).
+/// Returns `false` when the generation is stale (a newer connect won).
+fn ssh_establish_raw(
+    state: &Arc<Mutex<ServerState>>,
+    domain_id: &str,
+    hostname: &str,
+    expect_generation: Option<u64>,
+) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) else {
+        return false;
+    };
+    if let Some(expected_gen) = expect_generation
+        && rt.generation != expected_gen
+    {
+        return false;
+    }
+    let was_down = matches!(
+        rt.phase,
+        SshPhase::Idle | SshPhase::Connecting | SshPhase::Reconnecting
+    );
+    rt.phase = SshPhase::Raw;
+    rt.cmd_tx = None;
+    if let Some(mut info) = guard.domains.get(domain_id).cloned() {
+        info.kind = MicaDomainKind::SshRaw;
+        info.state = MicaDomainState::Connected;
+        if !hostname.is_empty() {
+            info.hostname = Some(hostname.to_string());
+        }
+        info.rtt_ms = None;
+        info.capabilities = MicaDomainCapabilities {
+            env_injection: false,
+            lossless_reconnect: false,
+            kitty_graphics: false,
+            process_inspect: false,
+        };
+        guard.domains.register(info);
+    }
+    if was_down {
+        let affected: Vec<u64> = ssh_tunnel_pane_ids(&guard, domain_id);
+        guard.emit(
+            "domain_state_changed",
+            serde_json::json!({
+                "domain_id": domain_id,
+                "state": "connected",
+                "affected_pane_ids": affected,
+            }),
+        );
+    }
+    true
+}
+
+/// Release a failed connect attempt back to `Idle` (stale generations lose).
+fn abort_ssh_session(state: &Arc<Mutex<ServerState>>, domain_id: &str, generation: u64) {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // A `Reconnecting` phase is left untouched — its retry loop owns the state.
+    if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id)
+        && rt.generation == generation
+        && matches!(rt.phase, SshPhase::Connecting | SshPhase::Mux)
+    {
+        rt.phase = SshPhase::Idle;
+        rt.cmd_tx = None;
+        let _ = guard
+            .domains
+            .set_state(domain_id, MicaDomainState::Disconnected);
+    }
+}
+
+/// Tunnel-dependent (`ssh_mux`) panes on a domain — raw `ssh -tt` panes are
+/// independent of the tunnel and must survive its loss.
+fn ssh_tunnel_pane_ids(guard: &ServerState, domain_id: &str) -> Vec<u64> {
+    guard
+        .panes
+        .iter()
+        .filter(|(_, p)| {
+            p.domain_id == domain_id && matches!(p.backend, PaneBackend::RemoteMux { .. })
+        })
+        .map(|(&id, _)| id)
+        .collect()
+}
+
+/// One `ssh_mux` tunnel lifetime: handshake → install → serve → (die).
+/// Returns how the session ended plus how long it stayed installed.
+#[allow(clippy::too_many_arguments)]
+fn run_ssh_mux_session(
+    state: Arc<Mutex<ServerState>>,
+    domain_id: &str,
+    alias: &str,
+    cfg: Arc<SshConfig>,
+    generation: u64,
+    reader: crate::domain::ssh::SshTunnelRead,
+    writer: crate::domain::ssh::SshTunnelWrite,
+    completion: Option<mpsc::Sender<Result<SshTier, String>>>,
+) -> (SshSessionEnd, Duration) {
+    let started = Instant::now();
+    let fail = |msg: String| -> (SshSessionEnd, Duration) {
+        abort_ssh_session(&state, domain_id, generation);
+        complete_ssh_connect(&completion, Err(msg));
+        (SshSessionEnd::Failed, started.elapsed())
+    };
+
+    // ---- Phase A: handshake (Hello + one Ping/Pong round-trip) ----
+    let mut writer = writer;
+    let ping_ts = now_ms();
+    for frame in [
+        TunnelFrame::Hello {
+            protocol_version: PROTOCOL_VERSION,
+            hostname: crate::protocol::local_hostname(),
+            os: crate::protocol::host_os().to_string(),
+        },
+        TunnelFrame::Ping { ts_ms: ping_ts },
+    ] {
+        if let Err(e) = write_tunnel_frame(&mut writer, &frame) {
+            return fail(format!("ssh tunnel write failed: {e}"));
+        }
+    }
+    let mut br = BufReader::new(reader);
+    let mut peer: Option<(Option<String>, String)> = None;
+    let mut rtt_ms: Option<u64> = None;
+    let handshake_deadline = Instant::now() + Duration::from_millis(cfg.connect_timeout_ms);
+    loop {
+        match read_tunnel_frame(&mut br) {
+            Ok(TunnelFrame::Hello { hostname, os, .. }) => peer = Some((hostname, os)),
+            Ok(TunnelFrame::Pong { ts_ms }) if ts_ms == ping_ts => {
+                rtt_ms = Some(now_ms().saturating_sub(ts_ms));
+            }
+            Ok(_) => {}
+            Err(e) => return fail(format!("ssh tunnel handshake failed: {e}")),
+        }
+        if peer.is_some() && rtt_ms.is_some() {
+            break;
+        }
+        if Instant::now() >= handshake_deadline {
+            return fail("ssh tunnel handshake timed out".into());
+        }
+    }
+
+    // ---- Phase B: install writer + heartbeat threads ----
+    let (cmd_tx, cmd_rx) = mpsc::sync_channel::<TunnelFrame>(1024);
+    let last_pong_ms = Arc::new(AtomicU64::new(now_ms()));
+    let tunnel_dead = Arc::new(AtomicBool::new(false));
+    {
+        let state = Arc::clone(&state);
+        let domain_id = domain_id.to_string();
+        let tunnel_dead = Arc::clone(&tunnel_dead);
+        std::thread::Builder::new()
+            .name(format!("mica-ssh-w-{alias}"))
+            .spawn(move || {
+                let mut writer = writer;
+                loop {
+                    match cmd_rx.recv_timeout(Duration::from_millis(50)) {
+                        Ok(frame) => {
+                            if write_tunnel_frame(&mut writer, &frame).is_err() {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            // Watchdog verdict or a superseding generation: drop the
+                            // writer so ssh's stdin closes and the reader unblocks.
+                            if tunnel_dead.load(Ordering::Acquire) {
+                                break;
+                            }
+                            let stale = state
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .ssh_runtimes
+                                .get(&domain_id)
+                                .is_none_or(|rt| {
+                                    rt.generation != generation
+                                        || !matches!(rt.phase, SshPhase::Mux)
+                                });
+                            if stale {
+                                break;
+                            }
+                        }
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                }
+            })
+            .expect("spawn ssh tunnel writer thread");
+    }
+    {
+        let state = Arc::clone(&state);
+        let domain_id = domain_id.to_string();
+        let cmd_tx = cmd_tx.clone();
+        let last_pong_ms = Arc::clone(&last_pong_ms);
+        let period = crate::domain::ssh::heartbeat_period(&cfg);
+        let hb_cfg = Arc::clone(&cfg);
+        std::thread::Builder::new()
+            .name(format!("mica-ssh-hb-{alias}"))
+            .spawn(move || {
+                let timeout = Duration::from_millis(hb_cfg.ping_timeout_ms.max(1000));
+                let mut next_ping = Instant::now() + period;
+                loop {
+                    std::thread::sleep(Duration::from_millis(100));
+                    let stale = state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .ssh_runtimes
+                        .get(&domain_id)
+                        .is_none_or(|rt| {
+                            rt.generation != generation || !matches!(rt.phase, SshPhase::Mux)
+                        });
+                    if stale {
+                        return;
+                    }
+                    let now = Instant::now();
+                    if now >= next_ping {
+                        if cmd_tx
+                            .try_send(TunnelFrame::Ping { ts_ms: now_ms() })
+                            .is_err()
+                        {
+                            return;
+                        }
+                        next_ping = now + period;
+                    }
+                    if now_ms().saturating_sub(last_pong_ms.load(Ordering::Relaxed))
+                        > timeout.as_millis() as u64
+                    {
+                        tunnel_dead.store(true, Ordering::Release);
+                    }
+                }
+            })
+            .expect("spawn ssh heartbeat thread");
+    }
+
+    // ---- Phase C: install runtime state + remote subscriptions ----
+    let has_mapped_panes = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) else {
+            return fail("ssh runtime disappeared during handshake".into());
+        };
+        if rt.generation != generation {
+            return fail("ssh connect superseded by a newer attempt".into());
+        }
+        rt.phase = SshPhase::Mux;
+        rt.cmd_tx = Some(cmd_tx.clone());
+        let mapped = !rt.local_to_remote.is_empty();
+        // Re-point existing RemoteMux pane backends at the fresh tunnel.
+        for pane in guard
+            .panes
+            .values_mut()
+            .filter(|p| p.domain_id == domain_id)
+        {
+            if let PaneBackend::RemoteMux {
+                cmd_tx: pane_tx, ..
+            } = &mut pane.backend
+            {
+                *pane_tx = cmd_tx.clone();
+            }
+        }
+        if let Some(mut info) = guard.domains.get(domain_id).cloned() {
+            info.kind = MicaDomainKind::SshMux;
+            info.state = MicaDomainState::Connected;
+            if let Some((hostname, os)) = &peer {
+                if hostname.as_deref().is_some_and(|h| !h.is_empty()) {
+                    info.hostname = hostname.clone();
+                }
+                info.os = os.clone();
+            }
+            info.rtt_ms = rtt_ms.map(|r| r as u32);
+            info.capabilities = MicaDomainCapabilities {
+                env_injection: true,
+                lossless_reconnect: true,
+                kitty_graphics: true,
+                process_inspect: true,
+            };
+            guard.domains.register(info);
+        }
+        if !mapped {
+            // Fresh connect: announce immediately (reconnects announce after
+            // the remote Snapshot reconcile below).
+            let affected = ssh_tunnel_pane_ids(&guard, domain_id);
+            guard.emit(
+                "domain_state_changed",
+                serde_json::json!({
+                    "domain_id": domain_id,
+                    "state": "connected",
+                    "affected_pane_ids": affected,
+                }),
+            );
+        }
+        mapped
+    };
+    {
+        // Control-plane hello + all-events subscription + GUI registration so
+        // remote panes stream PaneOutput/PaneExited/PaneClosed + events back.
+        let (ctl_hello_id, ctl_sub_id) = {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            let rt = guard.ssh_runtime_mut(domain_id);
+            let a = rt.next_ctl_id;
+            rt.next_ctl_id += 1;
+            let b = rt.next_ctl_id;
+            rt.next_ctl_id += 1;
+            (a, b)
+        };
+        let _ = cmd_tx.try_send(TunnelFrame::CtlRequest(RpcRequest {
+            id: ctl_hello_id,
+            method: "hello".into(),
+            params: serde_json::json!({
+                "protocol_version": PROTOCOL_VERSION,
+                "client_name": "mica-ssh-tunnel",
+                "client_version": env!("CARGO_PKG_VERSION"),
+            }),
+        }));
+        let _ = cmd_tx.try_send(TunnelFrame::CtlRequest(RpcRequest {
+            id: ctl_sub_id,
+            method: "events.subscribe".into(),
+            params: serde_json::json!({ "events": ["*"] }),
+        }));
+        // Synthetic window id: unique per generation, never a real GUI window.
+        let window_id = 0x5353_4857_0000_0000u64.wrapping_add(generation);
+        let _ = cmd_tx.try_send(TunnelFrame::GuiMsg(GuiToMux::Hello {
+            window_id,
+            focus_pane_id: None,
+        }));
+    }
+    let mut stage = if has_mapped_panes {
+        SshStage::AwaitSnapshot
+    } else {
+        complete_ssh_connect(&completion, Ok(SshTier::Mux));
+        SshStage::Serving
+    };
+    let snapshot_deadline =
+        Instant::now() + Duration::from_millis(cfg.connect_timeout_ms.min(5000));
+
+    // ---- Phase D: serve frames until EOF / error / supersession ----
+    let mut end = SshSessionEnd::Superseded;
+    loop {
+        let frame = match read_tunnel_frame(&mut br) {
+            Ok(f) => f,
+            Err(_) => {
+                end = SshSessionEnd::Died;
+                break;
+            }
+        };
+        last_pong_ms.store(now_ms(), Ordering::Relaxed);
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = guard
+            .ssh_runtimes
+            .get(domain_id)
+            .is_none_or(|rt| rt.generation != generation || !matches!(rt.phase, SshPhase::Mux));
+        if stale {
+            break;
+        }
+        if stage == SshStage::AwaitSnapshot && Instant::now() > snapshot_deadline {
+            // Snapshot never landed; keep the panes rather than looping forever.
+            stage = SshStage::Serving;
+            finish_reconnect_flip(&mut guard, domain_id);
+        }
+        handle_ssh_tunnel_frame(
+            &mut guard,
+            domain_id,
+            &cmd_tx,
+            &last_pong_ms,
+            &mut stage,
+            frame,
+        );
+    }
+    (end, started.elapsed())
+}
+
+/// Mark a domain + its tunnel panes `reconnecting` and emit the event.
+/// Returns `false` when no tunnel panes exist (domain drops to `disconnected`).
+fn enter_reconnecting(state: &Arc<Mutex<ServerState>>, domain_id: &str) -> bool {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let affected = ssh_tunnel_pane_ids(&guard, domain_id);
+    // Read the idempotency check before taking the runtime mutably.
+    let already = guard
+        .ssh_runtimes
+        .get(domain_id)
+        .is_some_and(|rt| matches!(rt.phase, SshPhase::Reconnecting))
+        && guard
+            .domains
+            .get(domain_id)
+            .is_some_and(|d| d.state == MicaDomainState::Reconnecting);
+    let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) else {
+        return false;
+    };
+    if affected.is_empty() {
+        rt.phase = SshPhase::Idle;
+        rt.cmd_tx = None;
+        let _ = guard
+            .domains
+            .set_state(domain_id, MicaDomainState::Disconnected);
+        guard.emit(
+            "domain_state_changed",
+            serde_json::json!({
+                "domain_id": domain_id,
+                "state": "disconnected",
+                "affected_pane_ids": [],
+            }),
+        );
+        return false;
+    }
+    rt.phase = SshPhase::Reconnecting;
+    rt.cmd_tx = None;
+    for pane in guard.panes.values_mut() {
+        if affected.contains(&pane.id) {
+            pane.domain_state = MicaDomainState::Reconnecting;
+        }
+    }
+    let _ = guard
+        .domains
+        .set_state(domain_id, MicaDomainState::Reconnecting);
+    if !already {
+        guard.emit(
+            "domain_state_changed",
+            serde_json::json!({
+                "domain_id": domain_id,
+                "state": "reconnecting",
+                "affected_pane_ids": affected,
+            }),
+        );
+    }
+    true
+}
+
+/// Exponential-backoff reconnect loop for a dead `ssh_mux` tunnel. Runs on the
+/// dead session's thread; each successful probe installs a fresh session
+/// inline, and its death loops back around for the next attempt.
+fn ssh_reconnect_loop(
+    state: Arc<Mutex<ServerState>>,
+    domain_id: String,
+    alias: String,
+    cfg: Arc<SshConfig>,
+) {
+    let transport = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        Arc::clone(&guard.ssh_env.transport)
+    };
+    let delays = if cfg.reconnect_delays_ms.is_empty() {
+        vec![1000]
+    } else {
+        cfg.reconnect_delays_ms.clone()
+    };
+    let nudge = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.ssh_runtime_mut(&domain_id).nudge.clone()
+    };
+    let mut attempt = 0usize;
+    loop {
+        if !enter_reconnecting(&state, &domain_id) {
+            return;
+        }
+        let delay = Duration::from_millis(delays[attempt.min(delays.len() - 1)]);
+        attempt += 1;
+        let start = Instant::now();
+        while start.elapsed() < delay {
+            if nudge.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        nudge.store(false, Ordering::Release);
+        match transport.probe_connect(&alias) {
+            Ok(SshProbeOutcome::Mux { reader, writer }) => {
+                let generation = {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    let rt = guard.ssh_runtime_mut(&domain_id);
+                    rt.generation += 1;
+                    rt.generation
+                };
+                let (end, lived) = run_ssh_mux_session(
+                    Arc::clone(&state),
+                    &domain_id,
+                    &alias,
+                    Arc::clone(&cfg),
+                    generation,
+                    reader,
+                    writer,
+                    None,
+                );
+                match end {
+                    SshSessionEnd::Died | SshSessionEnd::Failed => {
+                        // A session that lived a while deserves a fresh budget.
+                        if matches!(end, SshSessionEnd::Died) && lived >= Duration::from_secs(10) {
+                            attempt = 0;
+                        }
+                        continue;
+                    }
+                    SshSessionEnd::Superseded => return,
+                }
+            }
+            Ok(SshProbeOutcome::NoMux { hostname }) => {
+                // The remote lost its daemon: every tunnel pane is gone, but the
+                // host itself is reachable — downgrade honestly to tier 2.
+                {
+                    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                    close_ssh_tunnel_panes(&mut guard, &domain_id);
+                }
+                ssh_establish_raw(&state, &domain_id, &hostname, None);
+                return;
+            }
+            Err(_) if attempt < delays.len() => continue,
+            Err(_) => {
+                ssh_exhaust_reconnect(&state, &domain_id);
+                return;
+            }
+        }
+    }
+}
+
+/// Reconnect budget exhausted: domain `disconnected` + `pane_closed(domain_lost)`
+/// for every tunnel pane.
+fn ssh_exhaust_reconnect(state: &Arc<Mutex<ServerState>>, domain_id: &str) {
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let affected = close_ssh_tunnel_panes(&mut guard, domain_id);
+    if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) {
+        rt.phase = SshPhase::Idle;
+        rt.cmd_tx = None;
+    }
+    let _ = guard
+        .domains
+        .set_state(domain_id, MicaDomainState::Disconnected);
+    guard.emit(
+        "domain_state_changed",
+        serde_json::json!({
+            "domain_id": domain_id,
+            "state": "disconnected",
+            "affected_pane_ids": affected,
+        }),
+    );
+}
+
+/// Remove every tunnel pane on a domain with `pane_closed(domain_lost)`.
+fn close_ssh_tunnel_panes(guard: &mut ServerState, domain_id: &str) -> Vec<u64> {
+    let ids = ssh_tunnel_pane_ids(guard, domain_id);
+    for pid in &ids {
+        remove_pane_and_emit_closed(guard, *pid, PaneCloseReason::DomainLost);
+    }
+    ids
+}
+
+/// Remove one pane (any backend), cleaning subscriptions + SSH mappings, and
+/// emit `pane_closed` + GUI broadcast with the mapped wire reason.
+fn remove_pane_and_emit_closed(guard: &mut ServerState, pane_id: u64, reason: PaneCloseReason) {
+    let Some(mut pane) = guard.panes.remove(&pane_id) else {
+        return;
+    };
+    let domain_id = pane.domain_id.clone();
+    if let PaneBackend::RemoteMux { remote_pane_id, .. } = pane.backend
+        && let Some(rt) = guard.ssh_runtimes.get_mut(&domain_id)
+    {
+        rt.remote_to_local.remove(&remote_pane_id);
+        rt.local_to_remote.remove(&pane_id);
+    }
+    pane.backend.kill();
+    for client in guard.clients.values_mut() {
+        client.screen_subs.remove(&pane_id);
+    }
+    guard.update_idle_tracker();
+    guard.emit(
+        "pane_closed",
+        serde_json::json!({ "pane_id": pane_id, "reason": reason }),
+    );
+    guard.broadcast_gui(MuxToGui::PaneClosed {
+        pane_id,
+        reason: close_reason_wire(reason).to_string(),
+    });
+}
+
+fn close_reason_wire(reason: PaneCloseReason) -> &'static str {
+    match reason {
+        PaneCloseReason::UserClosed => "user_closed",
+        PaneCloseReason::ProcessExit => "process_exit",
+        PaneCloseReason::ServerShutdown => "server_shutdown",
+        PaneCloseReason::DomainLost => "domain_lost",
+    }
+}
+
+fn map_remote_close_reason(reason: &str) -> PaneCloseReason {
+    match reason {
+        "user_closed" => PaneCloseReason::UserClosed,
+        "server_shutdown" => PaneCloseReason::ServerShutdown,
+        "domain_lost" => PaneCloseReason::DomainLost,
+        _ => PaneCloseReason::ProcessExit,
+    }
+}
+
+/// Flip a reconnected domain + surviving tunnel panes to `connected` and emit.
+fn finish_reconnect_flip(guard: &mut ServerState, domain_id: &str) {
+    let affected = ssh_tunnel_pane_ids(guard, domain_id);
+    for pane in guard.panes.values_mut() {
+        if affected.contains(&pane.id) {
+            pane.domain_state = MicaDomainState::Connected;
+        }
+    }
+    if let Some(mut info) = guard.domains.get(domain_id).cloned() {
+        info.state = MicaDomainState::Connected;
+        guard.domains.register(info);
+    }
+    guard.emit(
+        "domain_state_changed",
+        serde_json::json!({
+            "domain_id": domain_id,
+            "state": "connected",
+            "affected_pane_ids": affected,
+        }),
+    );
+}
+
+/// Reconcile mapped panes against the remote `Snapshot`: survivors flip back
+/// to `connected` (their `PaneReplay` follows), vanished ones close with
+/// `domain_lost`.
+fn reconcile_remote_snapshot(
+    guard: &mut ServerState,
+    domain_id: &str,
+    remote_panes: &[AttachedPaneState],
+) {
+    let survivors: HashSet<u64> = remote_panes.iter().map(|p| p.info.pane_id).collect();
+    let mapped: Vec<(u64, u64)> = guard
+        .ssh_runtimes
+        .get(domain_id)
+        .map(|rt| rt.local_to_remote.iter().map(|(&l, &r)| (l, r)).collect())
+        .unwrap_or_default();
+    for (local_id, remote_id) in mapped {
+        if survivors.contains(&remote_id) {
+            if let Some(pane) = guard.panes.get_mut(&local_id) {
+                pane.domain_state = MicaDomainState::Connected;
+            }
+        } else {
+            remove_pane_and_emit_closed(guard, local_id, PaneCloseReason::DomainLost);
+        }
+    }
+    finish_reconnect_flip(guard, domain_id);
+}
+
+/// Route one inbound tunnel frame into local state.
+fn handle_ssh_tunnel_frame(
+    guard: &mut ServerState,
+    domain_id: &str,
+    cmd_tx: &mpsc::SyncSender<TunnelFrame>,
+    last_pong_ms: &AtomicU64,
+    stage: &mut SshStage,
+    frame: TunnelFrame,
+) {
+    match frame {
+        TunnelFrame::Hello { .. } => {}
+        TunnelFrame::Ping { ts_ms } => {
+            let _ = cmd_tx.try_send(TunnelFrame::Pong { ts_ms });
+        }
+        TunnelFrame::Pong { ts_ms } => {
+            last_pong_ms.store(now_ms(), Ordering::Relaxed);
+            let rtt = now_ms().saturating_sub(ts_ms) as u32;
+            if let Some(mut info) = guard.domains.get(domain_id).cloned() {
+                info.rtt_ms = Some(rtt);
+                guard.domains.register(info);
+            }
+        }
+        TunnelFrame::CtlResponse(resp) => {
+            if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id)
+                && let Some(tx) = rt.pending_ctl.remove(&resp.id)
+            {
+                let _ = tx.send(resp);
+            }
+        }
+        TunnelFrame::CtlEvent(ev) => handle_remote_ctl_event(guard, domain_id, ev),
+        TunnelFrame::GuiMsg(_) | TunnelFrame::CtlRequest(_) => {}
+        TunnelFrame::MuxMsg(msg) => handle_remote_mux_msg(guard, domain_id, msg, stage),
+    }
+}
+
+/// Remote control-plane events: only pane lifecycle is mirrored — metadata
+/// events (cwd/title/progress/…) regenerate locally from the same byte stream
+/// fed through the pane's own Surface, so translating them would duplicate.
+fn handle_remote_ctl_event(guard: &mut ServerState, domain_id: &str, ev: RpcEvent) {
+    let mapped_local = |guard: &ServerState, data: &serde_json::Value| -> Option<u64> {
+        let rid = data.get("pane_id")?.as_u64()?;
+        guard
+            .ssh_runtimes
+            .get(domain_id)
+            .and_then(|rt| rt.remote_to_local.get(&rid))
+            .copied()
+    };
+    match ev.event.as_str() {
+        "pane_exited" => {
+            let Some(pid) = mapped_local(guard, &ev.data) else {
+                return;
+            };
+            let code = ev
+                .data
+                .get("exit_code")
+                .and_then(|c| c.as_u64())
+                .unwrap_or(0) as u32;
+            if let Some(pane) = guard.panes.get_mut(&pid) {
+                pane.exited = Some(code);
+                pane.last_exit_code = Some(code as i32);
+            }
+            guard.emit(
+                "pane_exited",
+                serde_json::json!({ "pane_id": pid, "exit_code": code }),
+            );
+            guard.broadcast_gui(MuxToGui::PaneExited {
+                pane_id: pid,
+                exit_code: code,
+            });
+        }
+        "pane_closed" => {
+            let Some(pid) = mapped_local(guard, &ev.data) else {
+                return;
+            };
+            let reason = ev
+                .data
+                .get("reason")
+                .and_then(|r| r.as_str())
+                .map(map_remote_close_reason)
+                .unwrap_or(PaneCloseReason::ProcessExit);
+            remove_pane_and_emit_closed(guard, pid, reason);
+        }
+        _ => {}
+    }
+}
+
+/// Remote GUI-channel messages: pane byte streams feed the local Surface (and
+/// local GUI clients) with ids remapped; lifecycle mirrors local events.
+fn handle_remote_mux_msg(
+    guard: &mut ServerState,
+    domain_id: &str,
+    msg: MuxToGui,
+    stage: &mut SshStage,
+) {
+    let mapped_local = |guard: &ServerState, rid: u64| -> Option<u64> {
+        guard
+            .ssh_runtimes
+            .get(domain_id)
+            .and_then(|rt| rt.remote_to_local.get(&rid))
+            .copied()
+    };
+    match msg {
+        MuxToGui::Snapshot { ref panes, .. } => {
+            if *stage == SshStage::AwaitSnapshot {
+                *stage = SshStage::Serving;
+                reconcile_remote_snapshot(guard, domain_id, panes);
+            }
+        }
+        MuxToGui::PaneReplay {
+            pane_id: rid,
+            bytes,
+        } => {
+            if let Some(lid) = mapped_local(guard, rid) {
+                // Clean-slate replay: reset the Surface so the fresh VT stream
+                // cannot double-echo pre-drop state.
+                feed_pane_output_chunk(guard, lid, &bytes, true);
+            }
+        }
+        MuxToGui::PaneOutput {
+            pane_id: rid,
+            bytes,
+        } => {
+            if let Some(lid) = mapped_local(guard, rid) {
+                feed_pane_output_chunk(guard, lid, &bytes, false);
+            }
+        }
+        MuxToGui::PaneExited {
+            pane_id: rid,
+            exit_code,
+        } => {
+            if let Some(lid) = mapped_local(guard, rid) {
+                if let Some(pane) = guard.panes.get_mut(&lid) {
+                    pane.exited = Some(exit_code);
+                    pane.last_exit_code = Some(exit_code as i32);
+                }
+                guard.emit(
+                    "pane_exited",
+                    serde_json::json!({ "pane_id": lid, "exit_code": exit_code }),
+                );
+                guard.broadcast_gui(MuxToGui::PaneExited {
+                    pane_id: lid,
+                    exit_code,
+                });
+            }
+        }
+        MuxToGui::PaneClosed {
+            pane_id: rid,
+            reason,
+        } => {
+            if let Some(lid) = mapped_local(guard, rid) {
+                remove_pane_and_emit_closed(guard, lid, map_remote_close_reason(&reason));
+            }
+        }
+        MuxToGui::PaneMetaUpdated {
+            pane_id: rid,
+            title,
+            badge,
+            progress,
+        } => {
+            if let Some(lid) = mapped_local(guard, rid)
+                && let Some(pane) = guard.panes.get_mut(&lid)
+            {
+                // Mirror remote custom titles as custom (surface-derived titles
+                // keep flowing normally underneath).
+                pane.custom_title = Some(title.clone());
+                pane.badge = badge.clone();
+                pane.progress = progress;
+                guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
+                    pane_id: lid,
+                    title,
+                    badge,
+                    progress,
+                });
+            }
+        }
+        MuxToGui::FocusPane { .. }
+        | MuxToGui::PaneCreated { .. }
+        | MuxToGui::SpawnError { .. }
+        | MuxToGui::ServerShutdown => {}
+    }
+}
+
+/// Spawn a pane on the remote daemon over the established `ssh_mux` tunnel
+/// and mirror it locally (`RemoteMux` backend, POSIX paths, no host PID).
+fn spawn_remote_mux_pane(
+    req_id: u64,
+    params: PaneSpawnParams,
+    state: &Arc<Mutex<ServerState>>,
+    domain_id: &str,
+    next_pane_id: &Arc<AtomicU64>,
+) -> RpcResponse {
+    let pane_id = next_pane_id.fetch_add(1, Ordering::Relaxed);
+    let cols = params.cols.unwrap_or(100).clamp(10, 500);
+    let rows = params.rows.unwrap_or(30).clamp(4, 200);
+
+    let (ctl_id, cmd_tx, ctl_timeout) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) else {
+            return RpcResponse::err(
+                req_id,
+                err_code::BAD_TARGET,
+                "ssh runtime missing for registered domain",
+            );
+        };
+        let Some(cmd_tx) = rt.tunnel_sender() else {
+            return RpcResponse::err(
+                req_id,
+                err_code::DOMAIN_DISCONNECTED,
+                format!("domain `{domain_id}` tunnel is down"),
+            );
+        };
+        let id = rt.next_ctl_id;
+        rt.next_ctl_id += 1;
+        (
+            id,
+            cmd_tx,
+            Duration::from_millis(guard.ssh_env.cfg.ctl_timeout_ms.max(500)),
+        )
+    };
+    let (tx, rx) = mpsc::channel::<RpcResponse>();
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) {
+            rt.pending_ctl.insert(ctl_id, tx);
+        }
+    }
+    // Remote pane runs on the remote daemon's `local` domain; its shell sees
+    // OUR pane id via `injected_mica_pane_id` (public `env.MICA_PANE_ID`
+    // overrides still fail with `invalid_params` on both sides).
+    let spawn_params = serde_json::json!({
+        "domain_id": "local",
+        "argv": params.argv,
+        "cwd": params.cwd,
+        "env": params.env,
+        "mode": "headless",
+        "owner": params.owner,
+        "cols": cols,
+        "rows": rows,
+        "injected_mica_pane_id": pane_id,
+    });
+    let send_result = cmd_tx.try_send(TunnelFrame::CtlRequest(RpcRequest {
+        id: ctl_id,
+        method: "pane.spawn".into(),
+        params: spawn_params,
+    }));
+    let resp = match send_result
+        .map_err(|e| io::Error::new(io::ErrorKind::BrokenPipe, e.to_string()))
+        .and_then(|()| {
+            rx.recv_timeout(ctl_timeout)
+                .map_err(|e| io::Error::new(io::ErrorKind::TimedOut, e.to_string()))
+        }) {
+        Ok(resp) => resp,
+        Err(e) => {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) {
+                rt.pending_ctl.remove(&ctl_id);
+            }
+            return RpcResponse::err(
+                req_id,
+                err_code::SPAWN_FAILED,
+                format!("remote pane.spawn over ssh tunnel failed: {e}"),
+            );
+        }
+    };
+    {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) {
+            rt.pending_ctl.remove(&ctl_id);
+        }
+    }
+    if !resp.ok {
+        let msg = resp
+            .error
+            .as_ref()
+            .map(|e| format!("{}: {}", e.code, e.message))
+            .unwrap_or_else(|| "unknown remote error".into());
+        return RpcResponse::err(req_id, err_code::SPAWN_FAILED, msg);
+    }
+    let Some(remote_pane_id) = resp
+        .result
+        .as_ref()
+        .and_then(|v| v.get("pane_id"))
+        .and_then(|v| v.as_u64())
+    else {
+        return RpcResponse::err(
+            req_id,
+            err_code::SPAWN_FAILED,
+            "remote pane.spawn response lacked pane_id",
+        );
+    };
+
+    let alias_title = DomainRegistry::ssh_alias_of(domain_id).unwrap_or(domain_id);
+    let initial_title = params
+        .argv
+        .as_deref()
+        .and_then(|a| a.first())
+        .cloned()
+        .unwrap_or_else(|| alias_title.to_string());
+    let pane = ManagedPane {
+        id: pane_id,
+        domain_id: domain_id.to_string(),
+        domain_kind: MicaDomainKind::SshMux,
+        domain_state: MicaDomainState::Connected,
+        path_style: MicaPathStyle::Posix,
+        gui_attached: false,
+        window_id: None,
+        tab_index: None,
+        workspace_group: params.workspace_group,
+        owner: params.owner,
+        metadata: params.metadata,
+        pid: None,
+        cwd: params.cwd,
+        host_mapped_cwd: None,
+        title: initial_title,
+        custom_title: None,
+        prompt_state: PromptState::Unknown,
+        last_exit_code: None,
+        exited: None,
+        badge: None,
+        progress: None,
+        surface: Surface::new(ScreenSize::new(cols as usize, rows as usize)),
+        cols,
+        rows,
+        replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
+        screen_rev: 1,
+        backend: PaneBackend::RemoteMux {
+            remote_pane_id,
+            cmd_tx: cmd_tx.clone(),
+        },
+    };
+    let info = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) {
+            rt.remote_to_local.insert(remote_pane_id, pane_id);
+            rt.local_to_remote.insert(pane_id, remote_pane_id);
+        }
+        insert_pane_and_announce(
+            &mut guard,
+            pane,
+            params.mode,
+            params.split_from,
+            params.direction,
+        )
+    };
+    RpcResponse::ok(req_id, serde_json::to_value(info).unwrap_or_default())
 }
 
 /// `mica-core` OSC 9;4 progress → control-plane / GUI-channel progress state (#199).
@@ -1596,191 +2996,216 @@ fn spawn_pty_reader_thread(
         .spawn(move || {
             while let Some(chunk) = reader.recv_block() {
                 let mut guard = feed_state.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(pane) = guard.panes.get_mut(&pane_id) else {
+                if !guard.panes.contains_key(&pane_id) {
                     break;
-                };
-                pane.surface.feed(&chunk);
-                pane.replay.push(&chunk);
-                pane.screen_rev = pane.screen_rev.wrapping_add(1);
-                // Always drain DSR/OSC query replies back to PTY immediately so ConPTY never stalls.
-                for reply in pane.surface.take_pty_writes() {
-                    let _ = pane.backend.write_bytes(reply.as_bytes());
                 }
-                let new_title = pane.surface.take_title();
-                let new_cwd = pane.surface.cwd().map(str::to_owned);
-                let new_prompt = pane.surface.prompt_state();
-                let last_exit = pane.surface.last_exit_code().flatten();
-                let notifications = pane.surface.take_notifications();
-                let ps = pane.path_style;
-
-                let mut cwd_ev: Option<(String, Option<String>)> = None;
-                if let Some(c) = new_cwd
-                    && pane.cwd.as_deref() != Some(c.as_str())
-                {
-                    pane.cwd = Some(c.clone());
-                    // WSL panes keep the host UNC mapping in lockstep with the
-                    // distro-side cwd (`mica-conflux-v2-spec.md` §5).
-                    pane.host_mapped_cwd = if pane.domain_kind == MicaDomainKind::Wsl
-                        && let Some(distro) = DomainRegistry::wsl_distro_of(&pane.domain_id)
-                    {
-                        wsl::wsl_posix_to_host_mapped_cwd(distro, &c)
-                    } else {
-                        None
-                    };
-                    cwd_ev = Some((c, pane.host_mapped_cwd.clone()));
-                }
-                let mut title_ev = None;
-                if let Some(t) = new_title
-                    && pane.title != t
-                {
-                    pane.title = t.clone();
-                    if pane.custom_title.is_none() {
-                        title_ev = Some(t);
-                    }
-                }
-                let mut prompt_ev = None;
-                if pane.prompt_state != new_prompt || pane.last_exit_code != last_exit {
-                    pane.prompt_state = new_prompt;
-                    pane.last_exit_code = last_exit;
-                    prompt_ev = Some((new_prompt, last_exit));
-                }
-
-                // Update pane attention badge from OSC 9/777 unless a sticky badge is pinned.
-                let mut notif_badge_update: Option<(String, Option<PaneBadge>)> = None;
-                if let Some(last_notif) = notifications.last() {
-                    let sticky = pane.badge.as_ref().is_some_and(|b| b.sticky);
-                    if !sticky {
-                        let summary = if !last_notif.title.is_empty() && !last_notif.body.is_empty()
-                        {
-                            format!("{}: {}", last_notif.title, last_notif.body)
-                        } else if !last_notif.body.is_empty() {
-                            last_notif.body.clone()
-                        } else {
-                            last_notif.title.clone()
-                        };
-                        let badge = PaneBadge::new(
-                            BadgeState::Attention,
-                            Some(summary.chars().take(64).collect()),
-                            false,
-                        );
-                        pane.badge = Some(badge.clone());
-                        let eff_title = pane
-                            .custom_title
-                            .clone()
-                            .unwrap_or_else(|| pane.title.clone());
-                        notif_badge_update = Some((eff_title, Some(badge)));
-                    }
-                }
-
-                // OSC 9;4 progress (#199 P1-1A): drain the change once. A clear arrives as an
-                // explicit `state=none` wire value so downstream consumers drop their progress UI.
-                let mut progress_ev = None;
-                if let Some(changed) = pane.surface.take_progress_change() {
-                    let wire = match changed {
-                        Some(p) => {
-                            let w = to_progress_state(p);
-                            pane.progress = Some(w);
-                            w
-                        }
-                        None => {
-                            pane.progress = None;
-                            MicaProgressState {
-                                state: MicaProgressKind::None,
-                                value: None,
-                            }
-                        }
-                    };
-                    progress_ev = Some((
-                        pane.custom_title
-                            .clone()
-                            .unwrap_or_else(|| pane.title.clone()),
-                        pane.badge.clone(),
-                        wire,
-                    ));
-                }
-                // pane 的可变借用到此为止;后续 broadcast_gui/emit 只用预取的局部值。
-                let pane_progress = pane.progress;
-
-                if !guard.gui_clients.is_empty() {
-                    guard.broadcast_gui(MuxToGui::PaneOutput {
-                        pane_id,
-                        bytes: chunk,
-                    });
-                    if let Some((eff_title, badge)) = notif_badge_update.clone() {
-                        guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
-                            pane_id,
-                            title: eff_title,
-                            badge,
-                            progress: pane_progress,
-                        });
-                    }
-                    if let Some((eff_title, badge, progress)) = progress_ev.clone() {
-                        guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
-                            pane_id,
-                            title: eff_title,
-                            badge,
-                            progress: Some(progress),
-                        });
-                    }
-                }
-
-                if let Some((cwd, host_mapped_cwd)) = cwd_ev {
-                    guard.emit(
-                        "cwd_changed",
-                        serde_json::json!({
-                            "pane_id": pane_id,
-                            "cwd": cwd,
-                            "path_style": ps,
-                            "host_mapped_cwd": host_mapped_cwd,
-                        }),
-                    );
-                }
-                if let Some(title) = title_ev {
-                    guard.emit(
-                        "title_changed",
-                        serde_json::json!({ "pane_id": pane_id, "title": title }),
-                    );
-                }
-                if let Some((prompt_state, last_exit_code)) = prompt_ev {
-                    guard.emit(
-                        "prompt_state_changed",
-                        serde_json::json!({
-                            "pane_id": pane_id,
-                            "prompt_state": prompt_state,
-                            "last_exit_code": last_exit_code,
-                        }),
-                    );
-                }
-                if let Some((_, badge)) = notif_badge_update {
-                    guard.emit(
-                        "badge_changed",
-                        serde_json::json!({ "pane_id": pane_id, "badge": badge }),
-                    );
-                }
-                if let Some((_, _, progress)) = progress_ev {
-                    guard.emit(
-                        "progress_changed",
-                        serde_json::json!({ "pane_id": pane_id, "progress": progress }),
-                    );
-                }
-                if !notifications.is_empty() {
-                    let suppressed = guard.suppress_native_toast_active();
-                    for n in notifications {
-                        guard.emit(
-                            "osc_notification",
-                            serde_json::json!({
-                                "pane_id": pane_id,
-                                "title": n.title,
-                                "body": n.body,
-                                "source": n.source.wire_str(),
-                                "native_toast_suppressed": suppressed,
-                            }),
-                        );
-                    }
-                }
+                feed_pane_output_chunk(&mut guard, pane_id, &chunk, false);
             }
         })
         .expect("spawn mica-mux pty reader");
+}
+
+/// Feed one raw VT output chunk into a pane's Surface / replay ring / GUI
+/// clients / control-plane events. Shared by local PTY readers and the SSH
+/// tunnel (`MuxMsg::PaneOutput` live chunks, `MuxMsg::PaneReplay` after a
+/// lossless reconnect — replay first resets the Surface so the fresh stream
+/// cannot double-echo pre-drop state).
+fn feed_pane_output_chunk(guard: &mut ServerState, pane_id: u64, chunk: &[u8], replay: bool) {
+    let Some(pane) = guard.panes.get_mut(&pane_id) else {
+        return;
+    };
+    if replay {
+        pane.surface = Surface::new(ScreenSize::new(pane.cols as usize, pane.rows as usize));
+        pane.replay = RawOutputRing::new(PANE_REPLAY_RING_BYTES);
+    }
+    pane.surface.feed(chunk);
+    pane.replay.push(chunk);
+    pane.screen_rev = pane.screen_rev.wrapping_add(1);
+    // Always drain DSR/OSC query replies back to the PTY (or SSH tunnel)
+    // immediately so ConPTY never stalls.
+    for reply in pane.surface.take_pty_writes() {
+        let _ = pane.backend.write_bytes(reply.as_bytes());
+    }
+    let new_title = pane.surface.take_title();
+    let new_cwd = pane.surface.cwd().map(str::to_owned);
+    let new_prompt = pane.surface.prompt_state();
+    let last_exit = pane.surface.last_exit_code().flatten();
+    let notifications = pane.surface.take_notifications();
+    let ps = pane.path_style;
+
+    let mut cwd_ev: Option<(String, Option<String>)> = None;
+    if let Some(c) = new_cwd.clone()
+        && pane.cwd.as_deref() != Some(c.as_str())
+    {
+        // WSL panes keep the host UNC mapping in lockstep with the
+        // distro-side cwd (`mica-conflux-v2-spec.md` §5).
+        pane.host_mapped_cwd = if pane.domain_kind == MicaDomainKind::Wsl
+            && let Some(distro) = DomainRegistry::wsl_distro_of(&pane.domain_id)
+        {
+            wsl::wsl_posix_to_host_mapped_cwd(distro, &c)
+        } else {
+            None
+        };
+        cwd_ev = Some((c, pane.host_mapped_cwd.clone()));
+    }
+    if let Some(c) = new_cwd {
+        pane.cwd = Some(c);
+    }
+    let mut title_ev = None;
+    if let Some(t) = new_title
+        && pane.title != t
+    {
+        pane.title = t.clone();
+        if pane.custom_title.is_none() {
+            title_ev = Some(t);
+        }
+    }
+    let mut prompt_ev = None;
+    if pane.prompt_state != new_prompt || pane.last_exit_code != last_exit {
+        pane.prompt_state = new_prompt;
+        pane.last_exit_code = last_exit;
+        prompt_ev = Some((new_prompt, last_exit));
+    }
+
+    // Update pane attention badge from OSC 9/777 unless a sticky badge is pinned.
+    let mut notif_badge_update: Option<(String, Option<PaneBadge>)> = None;
+    if let Some(last_notif) = notifications.last() {
+        let sticky = pane.badge.as_ref().is_some_and(|b| b.sticky);
+        if !sticky {
+            let summary = if !last_notif.title.is_empty() && !last_notif.body.is_empty() {
+                format!("{}: {}", last_notif.title, last_notif.body)
+            } else if !last_notif.body.is_empty() {
+                last_notif.body.clone()
+            } else {
+                last_notif.title.clone()
+            };
+            let badge = PaneBadge::new(
+                BadgeState::Attention,
+                Some(summary.chars().take(64).collect()),
+                false,
+            );
+            pane.badge = Some(badge.clone());
+            let eff_title = pane
+                .custom_title
+                .clone()
+                .unwrap_or_else(|| pane.title.clone());
+            notif_badge_update = Some((eff_title, Some(badge)));
+        }
+    }
+
+    // OSC 9;4 progress (#199 P1-1A): drain the change once. A clear arrives as an
+    // explicit `state=none` wire value so downstream consumers drop their progress UI.
+    let mut progress_ev = None;
+    if let Some(changed) = pane.surface.take_progress_change() {
+        let wire = match changed {
+            Some(p) => {
+                let w = to_progress_state(p);
+                pane.progress = Some(w);
+                w
+            }
+            None => {
+                pane.progress = None;
+                MicaProgressState {
+                    state: MicaProgressKind::None,
+                    value: None,
+                }
+            }
+        };
+        progress_ev = Some((
+            pane.custom_title
+                .clone()
+                .unwrap_or_else(|| pane.title.clone()),
+            pane.badge.clone(),
+            wire,
+        ));
+    }
+    // pane 的可变借用到此为止;后续 broadcast_gui/emit 只用预取的局部值。
+    let pane_progress = pane.progress;
+
+    if !guard.gui_clients.is_empty() {
+        if replay {
+            guard.broadcast_gui(MuxToGui::PaneReplay {
+                pane_id,
+                bytes: chunk.to_vec(),
+            });
+        } else {
+            guard.broadcast_gui(MuxToGui::PaneOutput {
+                pane_id,
+                bytes: chunk.to_vec(),
+            });
+        }
+        if let Some((eff_title, badge)) = notif_badge_update.clone() {
+            guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
+                pane_id,
+                title: eff_title,
+                badge,
+                progress: pane_progress,
+            });
+        }
+        if let Some((eff_title, badge, progress)) = progress_ev.clone() {
+            guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
+                pane_id,
+                title: eff_title,
+                badge,
+                progress: Some(progress),
+            });
+        }
+    }
+
+    if let Some((cwd, host_mapped_cwd)) = cwd_ev {
+        guard.emit(
+            "cwd_changed",
+            serde_json::json!({
+                "pane_id": pane_id,
+                "cwd": cwd,
+                "path_style": ps,
+                "host_mapped_cwd": host_mapped_cwd,
+            }),
+        );
+    }
+    if let Some(title) = title_ev {
+        guard.emit(
+            "title_changed",
+            serde_json::json!({ "pane_id": pane_id, "title": title }),
+        );
+    }
+    if let Some((prompt_state, last_exit_code)) = prompt_ev {
+        guard.emit(
+            "prompt_state_changed",
+            serde_json::json!({
+                "pane_id": pane_id,
+                "prompt_state": prompt_state,
+                "last_exit_code": last_exit_code,
+            }),
+        );
+    }
+    if let Some((_, badge)) = notif_badge_update {
+        guard.emit(
+            "badge_changed",
+            serde_json::json!({ "pane_id": pane_id, "badge": badge }),
+        );
+    }
+    if let Some((_, _, progress)) = progress_ev {
+        guard.emit(
+            "progress_changed",
+            serde_json::json!({ "pane_id": pane_id, "progress": progress }),
+        );
+    }
+    if !notifications.is_empty() {
+        let suppressed = guard.suppress_native_toast_active();
+        for n in notifications {
+            guard.emit(
+                "osc_notification",
+                serde_json::json!({
+                    "pane_id": pane_id,
+                    "title": n.title,
+                    "body": n.body,
+                    "source": n.source.wire_str(),
+                    "native_toast_suppressed": suppressed,
+                }),
+            );
+        }
+    }
 }
 
 fn handle_pane_focus(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
@@ -1891,6 +3316,14 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
     let Some(mut pane) = guard.panes.remove(&params.pane_id) else {
         return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane already closed");
     };
+    // Drop the tunnel pane mapping so the mirrored remote `pane_closed` event
+    // arrives unmapped and is ignored instead of double-closing.
+    if let PaneBackend::RemoteMux { remote_pane_id, .. } = pane.backend
+        && let Some(rt) = guard.ssh_runtimes.get_mut(&pane.domain_id)
+    {
+        rt.remote_to_local.remove(&remote_pane_id);
+        rt.local_to_remote.remove(&params.pane_id);
+    }
     pane.backend.kill();
     // Clean any screen subscriptions targeting this closed pane.
     for client in guard.clients.values_mut() {
