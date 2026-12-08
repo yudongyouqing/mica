@@ -75,15 +75,6 @@ pub struct MicaDomainInfo {
 
 impl MicaDomainInfo {
     pub fn local() -> Self {
-        let os = if cfg!(windows) {
-            "windows"
-        } else if cfg!(target_os = "macos") {
-            "macos"
-        } else if cfg!(target_os = "linux") {
-            "linux"
-        } else {
-            "unknown"
-        };
         let path_style = if cfg!(windows) {
             MicaPathStyle::Windows
         } else {
@@ -93,7 +84,7 @@ impl MicaDomainInfo {
             domain_id: "local".into(),
             kind: MicaDomainKind::Local,
             state: MicaDomainState::Connected,
-            os: os.into(),
+            os: host_os().into(),
             path_style,
             hostname: local_hostname(),
             rtt_ms: Some(0),
@@ -107,7 +98,21 @@ impl MicaDomainInfo {
     }
 }
 
-fn local_hostname() -> Option<String> {
+/// Host OS wire name (`windows` / `macos` / `linux` / `unknown`).
+pub(crate) fn host_os() -> &'static str {
+    if cfg!(windows) {
+        "windows"
+    } else if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "linux") {
+        "linux"
+    } else {
+        "unknown"
+    }
+}
+
+/// Best-effort local machine name for `hello` / domain descriptors.
+pub(crate) fn local_hostname() -> Option<String> {
     std::env::var("COMPUTERNAME")
         .or_else(|_| std::env::var("HOSTNAME"))
         .ok()
@@ -299,6 +304,12 @@ pub struct PaneListParams {
     pub domain_id: Option<String>,
     #[serde(default)]
     pub owner: Option<MicaPaneOwner>,
+}
+
+/// `domain.reconnect` parameters (#198 Part 1).
+#[derive(Debug, Clone, Deserialize)]
+pub struct DomainReconnectParams {
+    pub domain_id: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]

@@ -21,19 +21,20 @@ use alacritty_terminal::term::{Config, Term, TermDamage, TermMode};
 /// 消费方按 Block/Underline/Beam 三类归一)。
 pub use alacritty_terminal::vte::ansi::CursorShape;
 
-/// OSC 7 `file://host/path` → 本机路径。T07 修复两处:
+/// OSC 7 `file://host/path` → 本机路径。T07 修复 + P1-2A POSIX 修复:
 /// - 百分号解码先产**字节**再按 UTF-8 解码(旧实现逐字节转 char,中文
 ///   路径的 %E4%B8%AD 变 latin-1 乱码"ä¸…");
 /// - Windows 盘符前的 '/' 剥除(`file:///C:/x` → `C:/x`,与计划用例的
-///   接口约定一致)。
+///   接口约定一致);
+/// - POSIX 前导 '/' 保留(`file://host/home/a` → `/home/a`,不再剥成
+///   `home/a`——盘符剥除只认 `/C:` 形态)。
 ///
 /// 非 UTF-8 字节序列(坏广播)lossy 降级为 U+FFFD,不阻塞。
 fn osc7_to_path(url: &str) -> String {
     let rest = url.strip_prefix("file://").unwrap_or(url);
-    // 剥 authority(到第一个 '/';无 authority(///)则空)
+    // 剥 authority 但保留首个 '/':`host/home/a` → `/home/a`(POSIX 根形态)
     let path = match rest.find('/') {
-        Some(0) => rest,
-        Some(i) => &rest[i + 1..],
+        Some(i) => &rest[i..],
         None => rest,
     };
     // 盘符形 `/C:` → `C:`(host 侧根形式;UNC `//server/share` 保留)
@@ -954,6 +955,60 @@ mod tests {
         let mut s = Surface::new(ScreenSize::new(10, 3));
         s.feed(b"\x1b]0;my title\x07");
         assert_eq!(s.take_title(), Some("my title".to_string()));
+    }
+
+    // ---- OSC 7 → 本机路径(P1-2A:POSIX 前导 '/' 保留,盘符形态才剥) ----
+
+    #[test]
+    fn osc7_to_path_preserves_posix_leading_slash_with_and_without_host() {
+        // 带主机名:旧实现误剥前导 '/',得到 "home/alice/proj"
+        assert_eq!(
+            osc7_to_path("file://myhost/home/alice/proj"),
+            "/home/alice/proj"
+        );
+        // 空 authority(file:///)同样保留根
+        assert_eq!(osc7_to_path("file:///home/alice/proj"), "/home/alice/proj");
+        // 根路径本体
+        assert_eq!(osc7_to_path("file://myhost/"), "/");
+        assert_eq!(osc7_to_path("file:///"), "/");
+    }
+
+    #[test]
+    fn osc7_to_path_strips_slash_only_before_windows_drive_letter() {
+        assert_eq!(osc7_to_path("file:///C:/Users/alice"), "C:/Users/alice");
+        assert_eq!(
+            osc7_to_path("file://myhost/C:/Users/alice"),
+            "C:/Users/alice"
+        );
+        // 单字母目录不是盘符:前导 '/' 保留
+        assert_eq!(osc7_to_path("file://myhost/a/dir"), "/a/dir");
+    }
+
+    #[test]
+    fn osc7_to_path_percent_decodes_utf8_identically_for_posix_and_windows() {
+        // POSIX:中文目录解码后仍带前导 '/'
+        assert_eq!(
+            osc7_to_path("file://myhost/home/%E4%B8%AD%E6%96%87"),
+            "/home/中文"
+        );
+        assert_eq!(
+            osc7_to_path("file:///home/%E7%9B%AE%E5%BD%95"),
+            "/home/目录"
+        );
+        // Windows:盘符形态 + 中文同样适用
+        assert_eq!(osc7_to_path("file:///C:/%E4%B8%AD"), "C:/中");
+        assert_eq!(
+            osc7_to_path("file://myhost/D:/%E9%A1%B9%E7%9B%AE"),
+            "D:/项目"
+        );
+    }
+
+    #[test]
+    fn osc7_cwd_broadcast_lands_in_surface_with_leading_slash() {
+        // 端到端:sidecar → osc7_to_path → surface.cwd
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        s.feed(b"\x1b]7;file://myhost/home/alice/proj\x07");
+        assert_eq!(s.cwd(), Some("/home/alice/proj"));
     }
 
     #[test]

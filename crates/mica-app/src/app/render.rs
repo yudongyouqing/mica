@@ -335,6 +335,23 @@ pub(super) fn draw_frame() {
         {
             taskbar::sync_taskbar_progress(HWND(raw as _), window_progress);
         }
+        let active_domain = guard
+            .get(ACTIVE.get())
+            .and_then(|tab| tab.active_pane_ref())
+            .map(|t| (t.domain_id.as_str(), t.domain_kind));
+        let want_domain = if mux_bridge::is_attached() {
+            active_domain.map(|(id, kind)| match kind {
+                mica_mux::protocol::MicaDomainKind::Local => "local · mux".to_string(),
+                mica_mux::protocol::MicaDomainKind::Wsl
+                | mica_mux::protocol::MicaDomainKind::SshMux => format!("⚡ {id} · mux"),
+                mica_mux::protocol::MicaDomainKind::SshRaw => {
+                    let alias = id.strip_prefix("ssh:").unwrap_or(id);
+                    format!("○ ssh://{alias} · raw ssh")
+                }
+            })
+        } else {
+            None
+        };
         STRIP_EXTRAS_BUF.with(|buf| {
             let mut ex = buf.borrow_mut();
             ex.tab_colors.clear();
@@ -345,8 +362,7 @@ pub(super) fn draw_frame() {
                 taskbar::highest_progress(tab.panes.iter().map(|p| p.terminal.effective_progress()))
             }));
             ex.attention_count = attention_count;
-            let want_domain = mux_bridge::is_attached().then_some("local · mux");
-            match (&mut ex.domain_label, want_domain) {
+            match (&mut ex.domain_label, want_domain.as_deref()) {
                 (Some(dst), Some(src)) => {
                     if dst.as_str() != src {
                         dst.clear();

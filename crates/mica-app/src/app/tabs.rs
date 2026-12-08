@@ -964,6 +964,8 @@ pub(super) unsafe fn create_pane_with_options(
         term,
         pane_id,
         mux_backed: false,
+        domain_id: "local".to_string(),
+        domain_kind: mica_mux::protocol::MicaDomainKind::Local,
         initial_cwd: initial_cwd.clone(),
         extra_env,
         badge: None,

@@ -4,6 +4,7 @@
 //! so the exact same crate compiles for Windows local daemon and Linux/macOS remote SSH hosts.
 
 pub mod client;
+pub mod domain;
 pub mod endpoint;
 pub mod gui_client;
 pub mod gui_proto;
@@ -12,3 +13,4 @@ pub mod screen;
 pub mod server;
 pub mod snapshot;
 pub mod transport;
+pub mod tunnel;
