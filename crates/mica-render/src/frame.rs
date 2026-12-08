@@ -12,6 +12,7 @@ use alacritty_terminal::vte::ansi::Rgb;
 use mica_core::config::palette::Palette;
 use mica_core::config::settings::{ChromeStyle, StripCfg};
 use mica_core::ipc::BadgeState;
+use mica_core::protocol::sidecar::{OscProgress, OscProgressKind};
 use mica_core::surface::{CursorShape, Damage, Surface};
 
 use crate::color::{mix, relative_luminance, resolve, rgb3};
@@ -679,6 +680,8 @@ pub struct StripExtras {
     pub tab_shortcuts: Vec<Option<String>>,
     /// Highest-priority pane badge for each tab.
     pub tab_badges: Vec<BadgeState>,
+    /// Highest-priority OSC 9;4 progress state for each tab (#199).
+    pub tab_progress: Vec<Option<OscProgress>>,
     /// D37 OSC 133 exit 状态点
     pub exit_dot: Option<ExitDot>,
     /// T8 系统按钮区起点(客户区坐标)
@@ -928,6 +931,7 @@ pub fn strip_quads_into(
         ref tab_colors,
         ref tab_shortcuts,
         ref tab_badges,
+        ref tab_progress,
         exit_dot,
         caption_x,
         layout,
@@ -1830,6 +1834,50 @@ pub fn strip_quads_into(
                     ));
                 }
             }
+            // #199 OSC 9;4: 2px progress micro-bar along the bottom edge of the tab capsule.
+            if let Some(prog) = tab_progress
+                .get(i)
+                .copied()
+                .flatten()
+                .filter(|p| p.state != OscProgressKind::None)
+            {
+                let bar_h = (2.0 * k).round().max(2.0);
+                let pad = (sm.tab_top_r * 0.55).min(w * 0.25);
+                let track_w = (w - 2.0 * pad).max(0.0);
+                if track_w >= 4.0 * k {
+                    let bar_y = pill_y + pill_h - bar_h - k;
+                    let col_idx = match prog.state {
+                        OscProgressKind::Error => 1,
+                        OscProgressKind::Paused => 3,
+                        _ => 4,
+                    };
+                    let col = enforce_contrast(
+                        rgb3(palette.colors[col_idx]),
+                        backdrop,
+                        palette.minimum_contrast,
+                    );
+                    let (seg_x, seg_w) = match prog.state {
+                        OscProgressKind::Indeterminate => {
+                            let sw = (track_w * 0.35).max(8.0 * k).min(track_w);
+                            (x0 + pad + (track_w - sw) * 0.5, sw)
+                        }
+                        _ => {
+                            let pct = f32::from(prog.value.unwrap_or(100).min(100)) / 100.0;
+                            let sw = (track_w * pct).max(4.0 * k).min(track_w);
+                            (x0 + pad, sw)
+                        }
+                    };
+                    out.push(rounded(
+                        seg_x,
+                        bar_y,
+                        seg_w,
+                        bar_h,
+                        col,
+                        backdrop,
+                        (bar_h * 0.5, bar_h * 0.5),
+                    ));
+                }
+            }
             // Clip every tab to the same visible domain used by hit testing.
             // Texture coordinates track geometry clipping so glyphs stay sharp.
             for quad in &mut out[tab_start..] {
@@ -2440,6 +2488,7 @@ pub struct PaneHeaderView<'a> {
     pub title: &'a str,
     pub badge: BadgeState,
     pub badge_text: Option<&'a str>,
+    pub progress: Option<OscProgress>,
     pub focused: bool,
 }
 
@@ -2493,6 +2542,40 @@ pub fn build_pane_header(
         bg_of(border),
         bg_of(border),
     ));
+    // #199 OSC 9;4: slim 2px progress bar on the bottom edge of multi-pane headers.
+    let active_prog = view.progress.filter(|p| p.state != OscProgressKind::None);
+    if let Some(prog) = active_prog {
+        let bar_h = (2.0 * k).round().max(2.0).min(h);
+        let col_idx = match prog.state {
+            OscProgressKind::Error => 1,
+            OscProgressKind::Paused => 3,
+            _ => 4,
+        };
+        let col = enforce_contrast(
+            rgb3(palette.colors[col_idx]),
+            bar_bg,
+            palette.minimum_contrast,
+        );
+        let (seg_x, seg_w) = match prog.state {
+            OscProgressKind::Indeterminate => {
+                let sw = (w * 0.35).max(8.0 * k).min(w);
+                (x + (w - sw) * 0.5, sw)
+            }
+            _ => {
+                let pct = f32::from(prog.value.unwrap_or(100).min(100)) / 100.0;
+                let sw = (w * pct).max(4.0 * k).min(w);
+                (x, sw)
+            }
+        };
+        out.push(CellInstance::solid(
+            seg_x,
+            (y + h - bar_h).max(y),
+            seg_w,
+            bar_h,
+            bg_of(col),
+            bg_of(col),
+        ));
+    }
     if view.focused {
         let accent = rgb3(palette.colors[4]);
         out.push(CellInstance::solid(
@@ -2539,7 +2622,20 @@ pub fn build_pane_header(
     };
 
     let mut right_limit = x + w - pad_x;
-    if let Some(note) = view.badge_text.filter(|s| !s.is_empty()) {
+    let prog_label = active_prog.map(|p| match (p.state, p.value) {
+        (OscProgressKind::Indeterminate, _) => "...".to_string(),
+        (OscProgressKind::Error, Some(v)) => format!("Err {v}%"),
+        (OscProgressKind::Error, None) => "Err".to_string(),
+        (OscProgressKind::Paused, Some(v)) => format!("{v}%"),
+        (OscProgressKind::Paused, None) => "Paused".to_string(),
+        (_, Some(v)) => format!("{v}%"),
+        (_, None) => String::new(),
+    });
+    let right_note = view
+        .badge_text
+        .filter(|s| !s.is_empty())
+        .or_else(|| prog_label.as_deref().filter(|s| !s.is_empty()));
+    if let Some(note) = right_note {
         let mut b_glyphs = Vec::with_capacity(note.len().min(32));
         let mut b_w = 0.0f32;
         let max_badge_w = (w * 0.42).max(0.0);
@@ -2555,14 +2651,28 @@ pub fn build_pane_header(
         if !b_glyphs.is_empty() && right_limit - b_w > dot_x + dot_d + 24.0 * k {
             let bx_start = right_limit - b_w;
             let b_ty = y + (h - metrics.line_height) * 0.5;
-            let badge_ink = match view.badge {
-                BadgeState::Attention => {
-                    enforce_contrast(rgb3(palette.colors[3]), bar_bg, palette.minimum_contrast)
+            let badge_ink = if view.badge_text.is_some_and(|s| !s.is_empty()) {
+                match view.badge {
+                    BadgeState::Attention => {
+                        enforce_contrast(rgb3(palette.colors[3]), bar_bg, palette.minimum_contrast)
+                    }
+                    BadgeState::Running => {
+                        enforce_contrast(rgb3(palette.colors[4]), bar_bg, palette.minimum_contrast)
+                    }
+                    _ => mix(bar_bg, fg, 0.58),
                 }
-                BadgeState::Running => {
-                    enforce_contrast(rgb3(palette.colors[4]), bar_bg, palette.minimum_contrast)
+            } else {
+                match active_prog.map(|p| p.state) {
+                    Some(OscProgressKind::Error) => {
+                        enforce_contrast(rgb3(palette.colors[1]), bar_bg, palette.minimum_contrast)
+                    }
+                    Some(OscProgressKind::Paused) => {
+                        enforce_contrast(rgb3(palette.colors[3]), bar_bg, palette.minimum_contrast)
+                    }
+                    _ => {
+                        enforce_contrast(rgb3(palette.colors[4]), bar_bg, palette.minimum_contrast)
+                    }
                 }
-                _ => mix(bar_bg, fg, 0.58),
             };
             let mut bx = bx_start;
             for (g, a) in &b_glyphs {
@@ -5479,6 +5589,10 @@ mod tests {
                 title: "claude-code",
                 badge: BadgeState::Attention,
                 badge_text: Some("Waiting"),
+                progress: Some(OscProgress {
+                    state: OscProgressKind::Normal,
+                    value: Some(68),
+                }),
                 focused: true,
             },
         );
@@ -5552,6 +5666,70 @@ mod tests {
         assert!(
             neumorph.len() > flat.len(),
             "neumorph style must emit additional dual-shadow quads"
+        );
+    }
+
+    #[test]
+    fn tab_strip_emits_2px_osc94_progress_micro_bar() {
+        let mut router = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 8.0,
+            glyph_h: 16.0,
+            wide: |_| false,
+        };
+        let mut hint = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 7.0,
+            glyph_h: 14.0,
+            wide: |_| false,
+        };
+        let metrics = metrics_8x16();
+        let sm = StripMetrics::from_scale(1.0);
+        let base = strip_quads(
+            &[("build", true), ("shell", false)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(860.0),
+                focus: 1.0,
+                ..Default::default()
+            },
+        );
+        let with_prog = strip_quads(
+            &[("build", true), ("shell", false)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(860.0),
+                focus: 1.0,
+                tab_progress: vec![
+                    Some(OscProgress {
+                        state: OscProgressKind::Normal,
+                        value: Some(60),
+                    }),
+                    None,
+                ],
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            with_prog.len(),
+            base.len() + 1,
+            "expected exactly one 2px rounded progress bar quad"
+        );
+        assert!(
+            with_prog
+                .iter()
+                .any(|q| !q.is_glyph() && q.is_rounded() && (q.size[1] - 2.0).abs() < 0.01),
+            "expected 2px height progress bar in Row 2 tab capsule"
         );
     }
 }

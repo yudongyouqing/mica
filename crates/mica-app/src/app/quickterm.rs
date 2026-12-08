@@ -230,6 +230,7 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
         initial_cwd: initial_cwd.clone(),
         extra_env: Default::default(),
         badge: None,
+        mux_progress: None,
         observed_cwd: initial_cwd,
         observed_prompt: (mica_core::ipc::PromptState::Unknown, None),
         observed_title: shell_command.clone(),

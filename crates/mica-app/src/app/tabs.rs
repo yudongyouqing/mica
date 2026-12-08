@@ -967,6 +967,7 @@ pub(super) unsafe fn create_pane_with_options(
         initial_cwd: initial_cwd.clone(),
         extra_env,
         badge: None,
+        mux_progress: None,
         observed_cwd: initial_cwd,
         observed_prompt: (mica_core::ipc::PromptState::Unknown, None),
         observed_title: shell_command.to_string(),

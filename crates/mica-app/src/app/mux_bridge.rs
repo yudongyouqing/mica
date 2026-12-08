@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 
 use mica_core::ipc::SplitDirection;
 use mica_core::layout::{SplitDir, TabLayout};
+use mica_core::protocol::sidecar::{OscProgress, OscProgressKind};
 use mica_core::pty::PtySession;
 use mica_core::surface::{ScreenSize, Surface};
 use mica_mux::gui_client::{GuiClient, GuiSender};
 use mica_mux::gui_proto::{AttachedPaneState, GuiSpawnRequest, GuiToMux, MuxToGui};
-use mica_mux::protocol::MicaPaneOwner;
+use mica_mux::protocol::{MicaPaneOwner, MicaProgressKind, MicaProgressState};
 use mica_mux::snapshot::{PaneSnapshot, SNAPSHOT_VERSION, SessionSnapshot, TabSnapshot};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -111,6 +112,21 @@ pub(super) unsafe fn attach(
     Ok(true)
 }
 
+fn from_mux_progress(p: Option<MicaProgressState>) -> Option<OscProgress> {
+    let p = p?;
+    let state = match p.state {
+        MicaProgressKind::None => return None,
+        MicaProgressKind::Normal => OscProgressKind::Normal,
+        MicaProgressKind::Error => OscProgressKind::Error,
+        MicaProgressKind::Indeterminate => OscProgressKind::Indeterminate,
+        MicaProgressKind::Paused => OscProgressKind::Paused,
+    };
+    Some(OscProgress {
+        state,
+        value: p.value,
+    })
+}
+
 unsafe fn build_mux_pane_state(
     hwnd: HWND,
     client: &Rc<GuiClient>,
@@ -194,6 +210,7 @@ unsafe fn build_mux_pane_state(
         initial_cwd: attached.info.cwd.clone(),
         extra_env: BTreeMap::new(),
         badge: attached.info.badge.clone(),
+        mux_progress: from_mux_progress(attached.info.progress),
         observed_cwd: attached.info.cwd.clone(),
         observed_prompt: (attached.info.prompt_state, attached.info.last_exit_code),
         observed_title: title.clone(),
@@ -651,12 +668,14 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                 pane_id,
                 title,
                 badge,
+                progress,
             } => {
                 TABS.with(|tabs| {
                     for tab in tabs.borrow_mut().iter_mut() {
                         let is_active_pane = tab.active_pane_id() == Some(pane_id);
                         if let Some(p) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
                             p.terminal.badge = badge;
+                            p.terminal.mux_progress = from_mux_progress(progress);
                             if !title.is_empty() {
                                 p.terminal.observed_title = title.clone();
                                 if is_active_pane {

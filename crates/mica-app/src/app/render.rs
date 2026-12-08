@@ -318,11 +318,32 @@ pub(super) fn draw_frame() {
                     .is_some_and(|b| b.state == mica_core::ipc::BadgeState::Attention)
             })
             .count();
+        let active_progress = guard
+            .get(ACTIVE.get())
+            .and_then(|tab| tab.active_pane_ref())
+            .and_then(|t| t.effective_progress());
+        let window_progress = taskbar::aggregate_window_progress(
+            active_progress,
+            guard
+                .iter()
+                .flat_map(|tab| tab.panes.iter())
+                .map(|p| p.terminal.effective_progress()),
+        );
+        if let Some(raw) = SHARED_HWND
+            .with(|s| s.borrow().clone())
+            .and_then(|slot| slot.lock().ok().and_then(|g| *g))
+        {
+            taskbar::sync_taskbar_progress(HWND(raw as _), window_progress);
+        }
         STRIP_EXTRAS_BUF.with(|buf| {
             let mut ex = buf.borrow_mut();
             ex.tab_colors.clear();
             ex.tab_colors.extend(guard.iter().map(|tab| tab.color));
             super::strip::fill_tab_badges(&guard, &mut ex.tab_badges);
+            ex.tab_progress.clear();
+            ex.tab_progress.extend(guard.iter().map(|tab| {
+                taskbar::highest_progress(tab.panes.iter().map(|p| p.terminal.effective_progress()))
+            }));
             ex.attention_count = attention_count;
             let want_domain = mux_bridge::is_attached().then_some("local · mux");
             match (&mut ex.domain_label, want_domain) {
@@ -406,13 +427,15 @@ pub(super) fn draw_frame() {
             .collect();
         let focused_pane_id = active.active_pane_id().unwrap_or(0);
         let unfocused_opacity = UNFOCUSED_SPLIT_OPACITY.with(std::cell::Cell::get);
-        let pane_headers: Vec<(
-            Rect,
-            String,
-            mica_core::ipc::BadgeState,
-            Option<String>,
-            bool,
-        )> = if header_h > 0.0 {
+        struct PaneHeaderItem {
+            rect: Rect,
+            title: String,
+            badge: mica_core::ipc::BadgeState,
+            badge_text: Option<String>,
+            progress: Option<mica_core::protocol::sidecar::OscProgress>,
+            focused: bool,
+        }
+        let pane_headers: Vec<PaneHeaderItem> = if header_h > 0.0 {
             active
                 .panes
                 .iter()
@@ -439,13 +462,14 @@ pub(super) fn draw_frame() {
                         .as_ref()
                         .map(|b| (b.state, b.text.clone()))
                         .unwrap_or((mica_core::ipc::BadgeState::None, None));
-                    Some((
-                        Rect::new(raw.x, raw.y, raw.w, header_h.min(raw.h)),
+                    Some(PaneHeaderItem {
+                        rect: Rect::new(raw.x, raw.y, raw.w, header_h.min(raw.h)),
                         title,
                         badge,
                         badge_text,
-                        pane.id == focused_pane_id,
-                    ))
+                        progress: pane.terminal.effective_progress(),
+                        focused: pane.id == focused_pane_id,
+                    })
                 })
                 .collect()
         } else {
@@ -659,21 +683,22 @@ pub(super) fn draw_frame() {
                 .into_iter()
                 .map(|r| mica_render::frame::CellInstance::solid(r.x, r.y, r.w, r.h, line, line)),
         );
-        for (hr, htitle, hbadge, htext, hfocused) in &pane_headers {
+        for item in &pane_headers {
             strip_buf.extend(mica_render::frame::build_pane_header(
-                hr.x,
-                hr.y,
-                hr.w,
-                hr.h,
+                item.rect.x,
+                item.rect.y,
+                item.rect.w,
+                item.rect.h,
                 sm.k,
                 &t.palette,
                 strip_r,
                 &ui_m,
                 &mica_render::frame::PaneHeaderView {
-                    title: htitle.as_str(),
-                    badge: *hbadge,
-                    badge_text: htext.as_deref(),
-                    focused: *hfocused,
+                    title: item.title.as_str(),
+                    badge: item.badge,
+                    badge_text: item.badge_text.as_deref(),
+                    progress: item.progress,
+                    focused: item.focused,
                 },
             ));
         }
