@@ -82,9 +82,25 @@ pub(super) unsafe fn init_window_gpu_with_size(
         let surface = create_surface_for_hwnd(shared.instance(), hwnd)?;
         (shared, surface)
     } else {
-        // 首次启动或 device-lost 后由首个到达窗口重建进程级 SharedGpu
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let surface = create_surface_for_hwnd(&instance, hwnd)?;
+        // 首次启动或 device-lost 后由首个到达窗口重建进程级 SharedGpu。
+        // DX12 默认尝试 DirectComposition visual swapchain(DxgiFromVisual),
+        // 使同一窗口可随时在 Opaque 与 PreMultiplied(原生 Win11 Mica/Acrylic)间零重启切换;
+        // 若系统不支持 dcomp.dll 则静默回退传统 HWND swapchain。
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backend_options.dx12.presentation_system =
+            wgpu::Dx12SwapchainKind::DxgiFromVisual.with_env();
+        let (instance, surface) = {
+            let visual_inst = wgpu::Instance::new(desc);
+            match create_surface_for_hwnd(&visual_inst, hwnd) {
+                Ok(surf) => (visual_inst, surf),
+                Err(_) => {
+                    let fallback =
+                        wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+                    let surf = create_surface_for_hwnd(&fallback, hwnd)?;
+                    (fallback, surf)
+                }
+            }
+        };
         let ctx = pollster::block_on(create_context(&instance, Some(&surface)))?;
         // device lost 回调(M5b/T2 + #187):无锁递增纪元号,不碰互斥量,避免回调线程死锁;
         // 每个存活窗口在下次 draw_frame 时对比 epoch 独立重建各自 Surface + Renderer。
@@ -105,8 +121,8 @@ pub(super) unsafe fn init_window_gpu_with_size(
     let mut config = wgpu_surface
         .get_default_config(&ctx.adapter, width.max(1), height.max(1))
         .ok_or_else(|| anyhow::anyhow!("surface unsupported by adapter"))?;
+    let caps = wgpu_surface.get_capabilities(&ctx.adapter);
     if config.format.is_srgb() {
-        let caps = wgpu_surface.get_capabilities(&ctx.adapter);
         config.format = caps
             .formats
             .iter()
@@ -114,8 +130,24 @@ pub(super) unsafe fn init_window_gpu_with_size(
             .find(|f| !f.is_srgb())
             .ok_or_else(|| anyhow::anyhow!("no non-srgb surface format"))?;
     }
+    let backdrop = WINDOW_BACKDROP.with(std::cell::Cell::get);
+    let want_premul = backdrop != mica_core::config::settings::WindowBackdrop::None
+        && caps
+            .alpha_modes
+            .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+    config.alpha_mode = if want_premul {
+        wgpu::CompositeAlphaMode::PreMultiplied
+    } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+        wgpu::CompositeAlphaMode::Opaque
+    } else {
+        config.alpha_mode
+    };
     shared.configure_surface(&wgpu_surface, &config);
-    let renderer = Renderer::new_shared(&shared, config.format)?;
+    let mut renderer = Renderer::new_shared(&shared, config.format)?;
+    if want_premul {
+        let opacity = WINDOW_BG_OPACITY.with(std::cell::Cell::get);
+        renderer.set_surface_alpha(effective_backdrop_alpha(backdrop, opacity));
+    }
     Ok(WindowGpu {
         shared,
         epoch: cur_epoch,
@@ -150,6 +182,11 @@ fn rebuild_gpu_after_loss() {
             sync_background_image(&mut gpu.renderer);
         }
         GPU.with(|g| *g.borrow_mut() = Some(gpu));
+        apply_window_backdrop(
+            HWND(raw as _),
+            WINDOW_BACKDROP.with(std::cell::Cell::get),
+            WINDOW_BG_OPACITY.with(std::cell::Cell::get),
+        );
     }
     TABS.with(|tabs| {
         for tab in tabs.borrow_mut().iter_mut() {

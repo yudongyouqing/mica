@@ -915,6 +915,8 @@ pub struct Renderer {
     atlas_degraded: bool,
     last_limit_log: Option<std::time::Instant>,
     clear_color: wgpu::Color,
+    base_clear_rgb: [f64; 3],
+    surface_alpha: f32,
     /// #77 背景图纹理(持有供 bind group;None = 无图)
     bg_texture: Option<wgpu::Texture>,
     bg_view: Option<wgpu::TextureView>,
@@ -1181,9 +1183,14 @@ impl Renderer {
             atlas_degraded: false,
             last_limit_log: None,
             clear_color: bg_clear_color(&Palette::DEFAULT),
+            base_clear_rgb: {
+                let c = bg_clear_color(&Palette::DEFAULT);
+                [c.r, c.g, c.b]
+            },
+            surface_alpha: 1.0,
             bg_texture: None,
             bg_view: None,
-            bg_param: [0.0, 1.0, 1.0, 0.0],
+            bg_param: [0.0, 1.0, 1.0, 1.0],
             frame: None,
             frame_extent: (0, 0),
             frame_globals: Vec::with_capacity(globals_stride * 4),
@@ -1195,7 +1202,32 @@ impl Renderer {
     /// 换肤时同步清屏色(app 在 `surface.set_palette` 后调用);
     /// 与格子背景同源,边缘残余像素才不会露出旧主题色。
     pub fn set_clear_color(&mut self, palette: &Palette) {
-        self.clear_color = bg_clear_color(palette);
+        let c = bg_clear_color(palette);
+        self.base_clear_rgb = [c.r, c.g, c.b];
+        self.refresh_clear_color();
+    }
+
+    /// Configure per-pixel surface backdrop alpha (`1.0` = opaque, `< 1.0` = premultiplied
+    /// translucent background for native Win11 DWM Mica/Acrylic while keeping text opaque).
+    pub fn set_surface_alpha(&mut self, alpha: f32) {
+        let a = if alpha.is_finite() {
+            alpha.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+        self.surface_alpha = a;
+        self.bg_param[3] = a;
+        self.refresh_clear_color();
+    }
+
+    fn refresh_clear_color(&mut self) {
+        let a = f64::from(self.surface_alpha);
+        self.clear_color = wgpu::Color {
+            r: self.base_clear_rgb[0] * a,
+            g: self.base_clear_rgb[1] * a,
+            b: self.base_clear_rgb[2] * a,
+            a,
+        };
     }
 
     /// Release byte leases even when the app must deliberately forget the driver
@@ -1795,7 +1827,7 @@ impl Renderer {
         let Some(p) = path else {
             self.bg_texture = None;
             self.bg_view = None;
-            self.bg_param = [0.0, 1.0, 1.0, 0.0];
+            self.bg_param = [0.0, 1.0, 1.0, self.surface_alpha];
             self.rebind_after_bg();
             return Ok(());
         };
@@ -1835,7 +1867,12 @@ impl Renderer {
         }
         self.bg_texture = Some(texture.clone());
         self.bg_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
-        self.bg_param = [opacity.clamp(0.0, 1.0), w as f32, h as f32, 0.0];
+        self.bg_param = [
+            opacity.clamp(0.0, 1.0),
+            w as f32,
+            h as f32,
+            self.surface_alpha,
+        ];
         self.rebind_after_bg();
         Ok(())
     }
@@ -2001,9 +2038,9 @@ impl Renderer {
             atlas_size: [atlas_w, atlas_h],
             bg: self.bg_param,
             pane_tint: [
-                self.clear_color.r as f32,
-                self.clear_color.g as f32,
-                self.clear_color.b as f32,
+                self.base_clear_rgb[0] as f32,
+                self.base_clear_rgb[1] as f32,
+                self.base_clear_rgb[2] as f32,
                 opacity,
             ],
             pane_offset_color_atlas: [offset[0], offset[1], color_atlas_w, color_atlas_h],

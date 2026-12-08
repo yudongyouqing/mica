@@ -12,6 +12,30 @@ use crate::keymap::{self, KeyRemap, Keymap};
 
 pub use crate::config::defaults::{DEFAULT_FAMILIES, DEFAULT_FONT_SIZE_PT};
 
+/// Top strip / tab bar chrome surface style (pure `wgpu`, exact geometry preserved).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ChromeStyle {
+    /// Crisp flat baseline (production default).
+    #[default]
+    Flat,
+    /// Subtle recessed rail + 1px specular top highlight + soft bottom edge.
+    Tactile,
+    /// Soft dual-direction light/dark neumorphic extrusion on rail, active pill, and `+`.
+    Neumorph,
+}
+
+/// Native OS window backdrop material (Windows 11 DWM `DWMWA_SYSTEMBACKDROP_TYPE`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum WindowBackdrop {
+    /// Solid opaque surface (production default).
+    #[default]
+    None,
+    /// Windows 11 Mica wallpaper-tinted backdrop (`DWMSBT_MAINWINDOW`).
+    Mica,
+    /// Windows 11 translucent frosted Acrylic backdrop (`DWMSBT_TRANSIENTWINDOW`).
+    Acrylic,
+}
+
 /// 标签栏(双行条)外观全量可配(2026-10-12)。默认值 = 源码对标定档
 /// 的观感;颜色键写 `auto`(或不写)= 从调色板推导。
 /// 键集:`strip-font-family`(空=跟终端链)、`strip-font-size`、
@@ -23,6 +47,7 @@ pub use crate::config::defaults::{DEFAULT_FAMILIES, DEFAULT_FONT_SIZE_PT};
 /// `strip-animation-duration`/`-focus`(ms,0=关)。
 #[derive(Debug, Clone, PartialEq)]
 pub struct StripCfg {
+    pub chrome_style: ChromeStyle,
     pub font_weight: u16,
     pub title_highlight: bool,
     pub title_highlight_color: Option<Rgb>,
@@ -133,6 +158,8 @@ pub struct Settings {
     /// #78 窗口透明度(0.05..=1.0,默认 1.0 不透明):整窗 LWA_ALPHA;
     /// toggle_background_opacity 在 1.0 与此值间切换
     pub background_opacity: f32,
+    /// 原生 Win11 DWM 窗口材质(`none` / `mica` / `acrylic`,默认 `none`)
+    pub window_backdrop: WindowBackdrop,
     /// 右键行为(#80):`none`(默认,无操作)/ `paste`(粘贴剪贴板,
     /// 有选区先复制再粘贴——Linux 传统 + WT 可选,迁移用户肌肉记忆)
     pub mouse_right_click: MouseRightClick,
@@ -184,10 +211,12 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
             window_position: None,
             background_image: None,
             background_opacity: 0.0,
+            window_backdrop: WindowBackdrop::None,
             mouse_right_click: MouseRightClick::None,
             copy_on_select: false,
             title: None,
             strip: StripCfg {
+                chrome_style: ChromeStyle::Flat,
                 font_weight: 0,
                 title_highlight: false,
                 title_highlight_color: None,
@@ -506,6 +535,22 @@ fn apply_pairs(
                 }
             }
             "background-image" => settings.background_image = (!value.is_empty()).then_some(value),
+            "window-backdrop" => match value.trim().to_ascii_lowercase().as_str() {
+                "" | "none" => settings.window_backdrop = WindowBackdrop::None,
+                "mica" => settings.window_backdrop = WindowBackdrop::Mica,
+                "acrylic" => settings.window_backdrop = WindowBackdrop::Acrylic,
+                _ => err.values.push(format!(
+                    "window-backdrop must be none, mica, or acrylic, got `{value}`"
+                )),
+            },
+            "chrome-style" => match value.trim().to_ascii_lowercase().as_str() {
+                "" | "flat" => settings.strip.chrome_style = ChromeStyle::Flat,
+                "tactile" => settings.strip.chrome_style = ChromeStyle::Tactile,
+                "neumorph" => settings.strip.chrome_style = ChromeStyle::Neumorph,
+                _ => err.values.push(format!(
+                    "chrome-style must be flat, tactile, or neumorph, got `{value}`"
+                )),
+            },
             "background-opacity"
             | "minimum-contrast"
             | "faint-opacity"
@@ -852,12 +897,14 @@ mod tests {
 
     #[test]
     fn declared_user_options_are_not_silently_ignored() {
-        let s = resolve("background-image = C:\\wallpapers\\image.png\nbackground-opacity = 0.65\nminimum-contrast = 0.3\nwindow-position = -120,45\nmouse-right-click = paste\ncopy-on-select = false\n").unwrap();
+        let s = resolve("background-image = C:\\wallpapers\\image.png\nbackground-opacity = 0.65\nwindow-backdrop = acrylic\nchrome-style = neumorph\nminimum-contrast = 0.3\nwindow-position = -120,45\nmouse-right-click = paste\ncopy-on-select = false\n").unwrap();
         assert_eq!(
             s.background_image.as_deref(),
             Some(r"C:\wallpapers\image.png")
         );
         assert_eq!(s.background_opacity, 0.65);
+        assert_eq!(s.window_backdrop, WindowBackdrop::Acrylic);
+        assert_eq!(s.strip.chrome_style, ChromeStyle::Neumorph);
         assert_eq!(s.minimum_contrast, 0.3);
         assert_eq!(s.palette.minimum_contrast, 0.3);
         assert_eq!(s.window_position, Some((-120, 45)));
@@ -901,6 +948,7 @@ mod tests {
         assert_eq!(
             Settings::default().strip,
             StripCfg {
+                chrome_style: ChromeStyle::Flat,
                 font_weight: 400,
                 title_highlight: false,
                 title_highlight_color: None,
@@ -978,6 +1026,8 @@ mod tests {
             "window-position = one,2",
             "mouse-right-click = bad",
             "copy-on-select = bad",
+            "window-backdrop = glass",
+            "chrome-style = glossy",
         ] {
             let error = resolve(line).expect_err(line);
             assert_eq!(error.values.len(), 1, "{line}: {error:?}");

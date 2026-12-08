@@ -244,7 +244,11 @@ fn seed_window_settings(settings: &Settings) -> bool {
     BG_IMG_PATH.with(|b| *b.borrow_mut() = settings.background_image.clone());
     BG_IMG_ALPHA.with(|a| a.set(bg_alpha));
     WINDOW_ALPHA_DIM.with(|a| a.set(dim));
-    let start_translucent = (settings.background_opacity - 1.0).abs() >= f32::EPSILON;
+    WINDOW_BACKDROP.with(|b| b.set(settings.window_backdrop));
+    WINDOW_BG_OPACITY.with(|o| o.set(settings.background_opacity));
+    let start_translucent = settings.window_backdrop
+        == mica_core::config::settings::WindowBackdrop::None
+        && (settings.background_opacity - 1.0).abs() >= f32::EPSILON;
     WINDOW_TRANSLUCENT.with(|t| t.set(start_translucent));
     // 光标闪烁(D20):默认不闪;cursor-blink = true 时窗口创建后开定时器
     CURSOR_BLINK.with(|b| b.set(settings.cursor_blink));
@@ -258,6 +262,110 @@ fn seed_window_settings(settings: &Settings) -> bool {
     STRIP_CFG.with(|c| *c.borrow_mut() = settings.strip.clone());
     CURRENT_PALETTE.with(|p| *p.borrow_mut() = settings.palette);
     start_translucent
+}
+
+/// Compute per-pixel background alpha for native Win11 DWM backdrop modes.
+/// Keeps text and cursor at alpha 1.0 while frosting background surfaces.
+pub(super) fn effective_backdrop_alpha(
+    backdrop: mica_core::config::settings::WindowBackdrop,
+    background_opacity: f32,
+) -> f32 {
+    use mica_core::config::settings::WindowBackdrop;
+    let is_default_opacity = (background_opacity - 1.0).abs() < f32::EPSILON;
+    match backdrop {
+        WindowBackdrop::None => 1.0,
+        WindowBackdrop::Mica => {
+            if is_default_opacity {
+                0.80
+            } else {
+                background_opacity.clamp(0.45, 0.96)
+            }
+        }
+        WindowBackdrop::Acrylic => {
+            if is_default_opacity {
+                0.68
+            } else {
+                background_opacity.clamp(0.35, 0.94)
+            }
+        }
+    }
+}
+
+/// Apply native Windows 11 DWM backdrop material (`none` / `mica` / `acrylic`)
+/// and synchronize the `wgpu` swapchain alpha mode + per-pixel surface alpha.
+/// Gracefully falls back to opaque on older Windows builds or adapters without
+/// `CompositeAlphaMode::PreMultiplied`.
+pub(super) fn apply_window_backdrop(
+    hwnd: HWND,
+    backdrop: mica_core::config::settings::WindowBackdrop,
+    background_opacity: f32,
+) {
+    use mica_core::config::settings::WindowBackdrop;
+    use windows::Win32::Graphics::Dwm::{
+        DWMSBT_MAINWINDOW, DWMSBT_NONE, DWMSBT_TRANSIENTWINDOW, DWMWA_SYSTEMBACKDROP_TYPE,
+        DwmExtendFrameIntoClientArea,
+    };
+    use windows::Win32::UI::Controls::MARGINS;
+
+    WINDOW_BACKDROP.with(|b| b.set(backdrop));
+    WINDOW_BG_OPACITY.with(|o| o.set(background_opacity));
+
+    let enable = backdrop != WindowBackdrop::None;
+    if enable {
+        // Native DWM handles frosted translucency per-pixel; remove legacy whole-window
+        // LWA_ALPHA so terminal text and cursor stay 100% sharp and opaque.
+        apply_window_alpha(hwnd, false);
+    }
+
+    let margin = if enable { -1 } else { 0 };
+    let margins = MARGINS {
+        cxLeftWidth: margin,
+        cxRightWidth: margin,
+        cyTopHeight: margin,
+        cyBottomHeight: margin,
+    };
+    let sb_type: i32 = match backdrop {
+        WindowBackdrop::None => DWMSBT_NONE.0,
+        WindowBackdrop::Mica => DWMSBT_MAINWINDOW.0,
+        WindowBackdrop::Acrylic => DWMSBT_TRANSIENTWINDOW.0,
+    };
+    // SAFETY: Standard DWM window frame extension & Win11 system backdrop attribute;
+    // returns an error HRESULT on unsupported OS builds which is safely ignored.
+    unsafe {
+        let _ = DwmExtendFrameIntoClientArea(hwnd, &margins);
+        let _ = DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_SYSTEMBACKDROP_TYPE,
+            std::ptr::from_ref(&sb_type).cast(),
+            std::mem::size_of_val(&sb_type) as u32,
+        );
+    }
+
+    let desired_alpha = effective_backdrop_alpha(backdrop, background_opacity);
+    GPU.with(|g| {
+        if let Some(gpu) = g.borrow_mut().as_mut() {
+            let caps = gpu
+                .wgpu_surface
+                .get_capabilities(&gpu.shared.context().adapter);
+            let can_premul = enable
+                && caps
+                    .alpha_modes
+                    .contains(&wgpu::CompositeAlphaMode::PreMultiplied);
+            let target_mode = if can_premul {
+                wgpu::CompositeAlphaMode::PreMultiplied
+            } else if caps.alpha_modes.contains(&wgpu::CompositeAlphaMode::Opaque) {
+                wgpu::CompositeAlphaMode::Opaque
+            } else {
+                gpu.config.alpha_mode
+            };
+            if gpu.config.alpha_mode != target_mode {
+                gpu.config.alpha_mode = target_mode;
+                gpu.shared.configure_surface(&gpu.wgpu_surface, &gpu.config);
+            }
+            gpu.renderer
+                .set_surface_alpha(if can_premul { desired_alpha } else { 1.0 });
+        }
+    });
 }
 
 pub(super) fn apply_theme_chrome(hwnd: HWND, palette: &Palette) {
@@ -518,6 +626,7 @@ unsafe fn bootstrap_window(
             }
         }
     });
+    apply_window_backdrop(hwnd, settings.window_backdrop, settings.background_opacity);
     if start_translucent {
         apply_window_alpha(hwnd, true);
     }

@@ -10,7 +10,7 @@ use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::vte::ansi::Rgb;
 
 use mica_core::config::palette::Palette;
-use mica_core::config::settings::StripCfg;
+use mica_core::config::settings::{ChromeStyle, StripCfg};
 use mica_core::ipc::BadgeState;
 use mica_core::surface::{CursorShape, Damage, Surface};
 
@@ -60,6 +60,14 @@ pub const INST_FLAG_BG_IMAGE: u8 = 1 << 0;
 pub const INST_FLAG_COLOR_GLYPH: u8 = 1 << 1;
 pub const INST_FLAG_ROUNDED: u8 = 1 << 2;
 pub const INST_FLAG_HARD_ROUNDED: u8 = 1 << 3;
+/// Background/glyph participates in native DWM per-pixel backdrop translucency.
+pub const INST_FLAG_BACKDROP: u8 = 1 << 5;
+
+#[inline]
+const fn with_backdrop(mut inst: CellInstance) -> CellInstance {
+    inst.fg |= (INST_FLAG_BACKDROP as u32) << 24;
+    inst
+}
 
 impl CellInstance {
     #[inline]
@@ -430,6 +438,8 @@ pub struct StripMetrics {
     pub text_c: Option<[u8; 3]>,
     /// 次级墨色覆盖(None = auto:mix(白,条底,0.35))
     pub dim_c: Option<[u8; 3]>,
+    /// 顶栏与标签栏表面风格(pure wgpu,保持几何形状不变)
+    pub chrome_style: ChromeStyle,
 }
 
 impl StripMetrics {
@@ -485,6 +495,7 @@ impl StripMetrics {
             active_c: c(cfg.active_tab),
             text_c: c(cfg.text),
             dim_c: c(cfg.dim),
+            chrome_style: cfg.chrome_style,
         }
     }
     /// 默认配置(测试/旧路径)
@@ -996,20 +1007,20 @@ pub fn strip_quads_into(
     let strip_w = caption_x
         .map(|cx| (cx + 3.0 * sm.caption_w).max(0.0))
         .unwrap_or(total_w);
-    out.push(CellInstance::solid(
+    out.push(with_backdrop(CellInstance::solid(
         0.0,
         0.0,
         strip_w,
         eff_h,
         bg_of(bar),
         bg_of(bar),
-    ));
+    )));
 
     // ---- 第一行:窗口标题(caption 左界内,超宽省略号)
     let mut title_y = (sm.title_h - metrics.line_height).max(0.0) / 2.0;
     let mut left = sm.title_left;
     let folder = rgb3(palette.colors[4]);
-    out.push(rounded(
+    out.push(with_backdrop(rounded(
         sm.folder_icon_x,
         (sm.title_h - 11.0 * k) * 0.5 + 2.0 * k,
         12.0 * k,
@@ -1017,8 +1028,8 @@ pub fn strip_quads_into(
         folder,
         bar,
         (1.5 * k, 1.5 * k),
-    ));
-    out.push(rounded(
+    )));
+    out.push(with_backdrop(rounded(
         sm.folder_icon_x,
         (sm.title_h - 11.0 * k) * 0.5,
         5.0 * k,
@@ -1026,7 +1037,7 @@ pub fn strip_quads_into(
         folder,
         bar,
         (1.0 * k, 0.0),
-    ));
+    )));
     let mut right = (caption_x.unwrap_or(strip_w) - 8.0 * k).max(left);
     // ---- 第一行左侧 Domain 胶囊(#210):附着 mica-mux 时展示紧凑域徽章并右移标题起点
     if let Some(dom) = domain_label.as_deref().filter(|s| !s.is_empty()) {
@@ -1300,9 +1311,10 @@ pub fn strip_quads_into(
     }
     let mut tx = text_x;
     let title_ink = mix(ink2, white, 0.3 * focus);
+    let title_on_bar = !(sm.title_highlight && text_w > 0.0);
     for (g, advance) in routed.iter().take(n_take) {
         if g.size_px[0] > 0.0 {
-            out.push(CellInstance::glyph(
+            let inst = CellInstance::glyph(
                 tx + g.offset_px[0],
                 title_y + g.offset_px[1],
                 g.size_px[0],
@@ -1311,12 +1323,17 @@ pub fn strip_quads_into(
                 bg_of(title_ink),
                 bg_of(title_face),
                 g.color,
-            ));
+            );
+            out.push(if title_on_bar {
+                with_backdrop(inst)
+            } else {
+                inst
+            });
         }
         tx += advance;
     }
     if with_ell && ell.size_px[0] > 0.0 {
-        out.push(CellInstance::glyph(
+        let inst = CellInstance::glyph(
             tx + ell.offset_px[0],
             title_y + ell.offset_px[1],
             ell.size_px[0],
@@ -1325,7 +1342,12 @@ pub fn strip_quads_into(
             bg_of(title_ink),
             bg_of(title_face),
             ell.color,
-        ));
+        );
+        out.push(if title_on_bar {
+            with_backdrop(inst)
+        } else {
+            inst
+        });
     }
 
     // ---- caption 三键(第一行右端;hit-test 同几何在 NCHITTEST):
@@ -1367,13 +1389,14 @@ pub fn strip_quads_into(
             }
             let g = router.route(*glyph, GlyphStyle::PLAIN);
             if g.size_px[0] > 0.0 {
-                out.push(centered_icon(
+                let icon = centered_icon(
                     &g,
                     [bx, 0.0, sm.caption_w, sm.title_h],
                     sm.caption_icon_padding,
                     ink,
                     face,
-                ));
+                );
+                out.push(if hovered { icon } else { with_backdrop(icon) });
             }
         }
     }
@@ -1388,21 +1411,114 @@ pub fn strip_quads_into(
         let pill_y = rail_y + sm.pill_inset;
         let pill_h = (rail_h - 2.0 * sm.pill_inset).max(1.0);
         let text_y = pill_y + (pill_h - metrics.line_height) * 0.5;
-        let inactive_face = mix(bar, white, sm.rail_mix);
+        let dark_bar = relative_luminance(bar) < 0.5;
+        let shadow_col = if dark_bar {
+            mix(bar, [0, 0, 0], 0.45)
+        } else {
+            mix(bar, [0, 0, 0], 0.16)
+        };
+        let highlight_col = if dark_bar {
+            mix(bar, [255, 255, 255], 0.14)
+        } else {
+            mix(bar, [255, 255, 255], 0.65)
+        };
+        let inactive_face = match sm.chrome_style {
+            ChromeStyle::Flat => mix(bar, white, sm.rail_mix),
+            ChromeStyle::Tactile => {
+                if dark_bar {
+                    mix(bar, [0, 0, 0], 0.18)
+                } else {
+                    mix(bar, [0, 0, 0], 0.07)
+                }
+            }
+            ChromeStyle::Neumorph => {
+                if dark_bar {
+                    mix(bar, [0, 0, 0], 0.22)
+                } else {
+                    mix(bar, [0, 0, 0], 0.08)
+                }
+            }
+        };
         let n = titles.len();
         let w = tab_w_now(n, strip_w, sm);
         let shift =
             layout.tab_scroll.clamp(0, tab_scroll_max(n, strip_w, sm)) as f32 * sm.tab_min_w;
         let right = tabs_right(strip_w, sm);
-        out.push(rounded(
-            tabs_x0(sm) - 2.0 * k,
-            rail_y,
-            (right - tabs_x0(sm) + 4.0 * k).max(0.0),
-            rail_h,
-            inactive_face,
-            bar,
-            (rail_h * 0.5, rail_h * 0.5),
-        ));
+        let rail_x = tabs_x0(sm) - 2.0 * k;
+        let rail_w = (right - tabs_x0(sm) + 4.0 * k).max(0.0);
+        let rail_r = rail_h * 0.5;
+        match sm.chrome_style {
+            ChromeStyle::Flat => {
+                out.push(with_backdrop(rounded(
+                    rail_x,
+                    rail_y,
+                    rail_w,
+                    rail_h,
+                    inactive_face,
+                    bar,
+                    (rail_r, rail_r),
+                )));
+            }
+            ChromeStyle::Tactile => {
+                // Recessed rail: subtle bottom catch-light + top inner shadow + recessed body
+                out.push(with_backdrop(rounded(
+                    rail_x,
+                    rail_y + k,
+                    rail_w,
+                    rail_h,
+                    highlight_col,
+                    bar,
+                    (rail_r, rail_r),
+                )));
+                out.push(with_backdrop(rounded(
+                    rail_x,
+                    rail_y,
+                    rail_w,
+                    rail_h,
+                    shadow_col,
+                    bar,
+                    (rail_r, rail_r),
+                )));
+                let inset = k.min(rail_h * 0.2);
+                out.push(rounded_hard(
+                    rail_x + inset,
+                    rail_y + inset,
+                    (rail_w - 2.0 * inset).max(0.0),
+                    (rail_h - inset).max(0.0),
+                    inactive_face,
+                    (rail_r - inset).max(0.0),
+                ));
+            }
+            ChromeStyle::Neumorph => {
+                // Soft inset dual-rim track (top-left shadow, bottom-right soft light)
+                out.push(with_backdrop(rounded(
+                    rail_x + k,
+                    rail_y + k,
+                    rail_w,
+                    rail_h,
+                    highlight_col,
+                    bar,
+                    (rail_r, rail_r),
+                )));
+                out.push(with_backdrop(rounded(
+                    rail_x - k,
+                    rail_y - k,
+                    rail_w,
+                    rail_h,
+                    shadow_col,
+                    bar,
+                    (rail_r, rail_r),
+                )));
+                out.push(rounded_hard(
+                    rail_x,
+                    rail_y,
+                    rail_w,
+                    rail_h,
+                    inactive_face,
+                    rail_r,
+                ));
+            }
+        }
         // 拖拽槽位序(挤压式):被拖标签占目标槽,其余按原序填空——拖住的
         // 手粘光标(左缘 = drag_x),邻位实时让位;松手 app 侧提交顺序
         // 入场/关闭动画几何(与 strip.rs 命中同源):拖拽期间取消动画,两不相扰
@@ -1478,25 +1594,103 @@ pub fn strip_quads_into(
             if active || hovered {
                 let radius = sm.tab_top_r.min(pill_h * 0.5);
                 let border = mix(backdrop, white, sm.tab_border_mix);
-                out.push(rounded(
-                    x0,
-                    pill_y,
-                    w,
-                    pill_h,
-                    border,
-                    inactive_face,
-                    (radius, radius),
-                ));
-                let inset = k.min(pill_h * 0.25);
-                let r = (radius - inset).max(0.0);
-                out.push(rounded_hard(
-                    x0 + inset,
-                    pill_y + inset,
-                    (w - 2.0 * inset).max(0.0),
-                    (pill_h - 2.0 * inset).max(0.0),
-                    backdrop,
-                    r,
-                ));
+                match sm.chrome_style {
+                    ChromeStyle::Flat => {
+                        out.push(rounded(
+                            x0,
+                            pill_y,
+                            w,
+                            pill_h,
+                            border,
+                            inactive_face,
+                            (radius, radius),
+                        ));
+                        let inset = k.min(pill_h * 0.25);
+                        let r = (radius - inset).max(0.0);
+                        out.push(rounded_hard(
+                            x0 + inset,
+                            pill_y + inset,
+                            (w - 2.0 * inset).max(0.0),
+                            (pill_h - 2.0 * inset).max(0.0),
+                            backdrop,
+                            r,
+                        ));
+                    }
+                    ChromeStyle::Tactile => {
+                        let drop_s = if dark_bar {
+                            mix(inactive_face, [0, 0, 0], 0.55)
+                        } else {
+                            mix(inactive_face, [0, 0, 0], 0.22)
+                        };
+                        let spec_top = mix(
+                            backdrop,
+                            [255, 255, 255],
+                            if dark_bar { 0.26 } else { 0.72 },
+                        );
+                        // Subtle bottom contact shadow + crisp 1px top specular rim
+                        out.push(rounded(
+                            x0,
+                            pill_y + k,
+                            w,
+                            pill_h,
+                            drop_s,
+                            inactive_face,
+                            (radius, radius),
+                        ));
+                        out.push(rounded(
+                            x0,
+                            pill_y,
+                            w,
+                            pill_h,
+                            spec_top,
+                            inactive_face,
+                            (radius, radius),
+                        ));
+                        let inset = k.min(pill_h * 0.25);
+                        let r = (radius - inset).max(0.0);
+                        out.push(rounded_hard(
+                            x0 + inset * 0.5,
+                            pill_y + inset,
+                            (w - inset).max(0.0),
+                            (pill_h - inset).max(0.0),
+                            backdrop,
+                            r,
+                        ));
+                    }
+                    ChromeStyle::Neumorph => {
+                        let neu_light = if dark_bar {
+                            mix(backdrop, [255, 255, 255], 0.18)
+                        } else {
+                            mix(backdrop, [255, 255, 255], 0.85)
+                        };
+                        let neu_dark = if dark_bar {
+                            mix(inactive_face, [0, 0, 0], 0.62)
+                        } else {
+                            mix(inactive_face, [0, 0, 0], 0.24)
+                        };
+                        let d = (1.5 * k).min(pill_h * 0.15);
+                        // Soft extruded dual-direction shadow + smooth pill face
+                        out.push(rounded(
+                            x0 + d,
+                            pill_y + d,
+                            w,
+                            pill_h,
+                            neu_dark,
+                            inactive_face,
+                            (radius, radius),
+                        ));
+                        out.push(rounded(
+                            x0 - d * 0.75,
+                            pill_y - d * 0.75,
+                            w,
+                            pill_h,
+                            neu_light,
+                            inactive_face,
+                            (radius, radius),
+                        ));
+                        out.push(rounded_hard(x0, pill_y, w, pill_h, backdrop, radius));
+                    }
+                }
             }
             if let Some(color) = tab_colors.get(i).copied().flatten() {
                 let left = x0.max(0.0);
@@ -1646,31 +1840,103 @@ pub fn strip_quads_into(
         {
             let x = plus_x(strip_w, sm);
             let button_size = sm.plus_btn_size.min(sm.plus_w).min(tab_d);
-            let face = if hover.plus {
-                let face = mix(bar, white, sm.button_hover_mix);
-                out.push(rounded(
-                    x + (sm.plus_w - button_size) * 0.5,
-                    tab_y + (tab_d - button_size) * 0.5,
-                    button_size,
-                    button_size,
-                    face,
-                    bar,
-                    (sm.plus_btn_r, sm.plus_btn_r),
-                ));
-                face
-            } else {
-                bar
+            let bx = x + (sm.plus_w - button_size) * 0.5;
+            let by = tab_y + (tab_d - button_size) * 0.5;
+            let br = sm.plus_btn_r;
+            let (face, on_bar) = match sm.chrome_style {
+                ChromeStyle::Flat => {
+                    if hover.plus {
+                        let face = mix(bar, white, sm.button_hover_mix);
+                        out.push(with_backdrop(rounded(
+                            bx,
+                            by,
+                            button_size,
+                            button_size,
+                            face,
+                            bar,
+                            (br, br),
+                        )));
+                        (face, false)
+                    } else {
+                        (bar, true)
+                    }
+                }
+                ChromeStyle::Tactile => {
+                    let face = if hover.plus {
+                        mix(bar, white, sm.button_hover_mix + 0.08)
+                    } else {
+                        mix(bar, white, 0.06)
+                    };
+                    let top_rim = mix(face, [255, 255, 255], if dark_bar { 0.22 } else { 0.65 });
+                    out.push(with_backdrop(rounded(
+                        bx,
+                        by + k,
+                        button_size,
+                        button_size,
+                        shadow_col,
+                        bar,
+                        (br, br),
+                    )));
+                    out.push(with_backdrop(rounded(
+                        bx,
+                        by,
+                        button_size,
+                        button_size,
+                        top_rim,
+                        bar,
+                        (br, br),
+                    )));
+                    let inset = k.min(button_size * 0.2);
+                    out.push(rounded_hard(
+                        bx + inset * 0.5,
+                        by + inset,
+                        (button_size - inset).max(0.0),
+                        (button_size - inset).max(0.0),
+                        face,
+                        (br - inset).max(0.0),
+                    ));
+                    (face, false)
+                }
+                ChromeStyle::Neumorph => {
+                    let face = if hover.plus {
+                        mix(bar, white, sm.button_hover_mix + 0.08)
+                    } else {
+                        mix(bar, white, 0.05)
+                    };
+                    let d = (1.5 * k).min(button_size * 0.15);
+                    out.push(with_backdrop(rounded(
+                        bx + d,
+                        by + d,
+                        button_size,
+                        button_size,
+                        shadow_col,
+                        bar,
+                        (br, br),
+                    )));
+                    out.push(with_backdrop(rounded(
+                        bx - d * 0.75,
+                        by - d * 0.75,
+                        button_size,
+                        button_size,
+                        highlight_col,
+                        bar,
+                        (br, br),
+                    )));
+                    out.push(rounded_hard(bx, by, button_size, button_size, face, br));
+                    (face, false)
+                }
             };
             let g = router.route('\u{E710}', GlyphStyle::PLAIN);
             if g.size_px[0] > 0.0 {
                 let icon_size = sm.plus_icon_size.min(button_size);
-                out.push(centered_icon(
+                let icon = centered_icon(
                     &g,
                     [x, tab_y + (tab_d - icon_size) * 0.5, sm.plus_w, icon_size],
                     0.0,
                     white,
                     face,
-                ));
+                );
+                out.push(if on_bar { with_backdrop(icon) } else { icon });
             }
         }
         // 溢出滚动箭头(#39):总占宽超右缘即显(左右缘各一,条底垫背
@@ -2852,7 +3118,7 @@ fn build_row_into(
             };
         if has_ligatures {
             scratch.col_fg.push(fg_u32);
-            scratch.col_bg.push(bg_u32);
+            scratch.col_bg.push(bg_u32 | (u32::from(bg_flags) << 24));
         }
         // 同色相邻背景水平 RLE 合并:纯背景 quad 在 cells.wgsl 中仅读取 bg 与 BG_IMAGE 标志,
         // 合并后右缘直接按 `(col + 1) * cw - x0` 计算,无浮点累加误差且整行背景压成 1~4 个实例。
@@ -2874,8 +3140,12 @@ fn build_row_into(
         if !has_ligatures && !hidden && cell.c != ' ' && !flags.contains(Flags::WIDE_CHAR_SPACER) {
             let style = GlyphStyle::from_flags(flags);
             let g = router.route(cell.c, style);
-            row.glyphs
-                .push(glyph_instance_rgba(x, y, &g, fg_u32, bg_u32));
+            let inst = glyph_instance_rgba(x, y, &g, fg_u32, bg_u32);
+            row.glyphs.push(if bg_flags != 0 {
+                with_backdrop(inst)
+            } else {
+                inst
+            });
         }
     }
     if let Some((shape, x, y)) = bar {
@@ -2933,13 +3203,19 @@ fn build_row_into(
                     .extend((col..end).map(|c| grid_row[Column(c)].c));
                 shaped = router.route_run_ligatures(&scratch.run_chars, style);
             }
+            let run_bg_rgb = run_bg & 0x00FF_FFFF;
+            let run_on_backdrop = (run_bg >> 24) != 0;
             let Some(clusters) = shaped else {
                 for pos in col..end {
                     let c = grid_row[Column(pos)].c;
                     let x = pos as f32 * cw;
                     let g = router.route(c, style);
-                    row.glyphs
-                        .push(glyph_instance_rgba(x, y, &g, run_fg, run_bg));
+                    let inst = glyph_instance_rgba(x, y, &g, run_fg, run_bg_rgb);
+                    row.glyphs.push(if run_on_backdrop {
+                        with_backdrop(inst)
+                    } else {
+                        inst
+                    });
                 }
                 col = end;
                 continue;
@@ -2948,16 +3224,18 @@ fn build_row_into(
             for cluster in clusters {
                 let cell_c = &grid_row[Column(pos)];
                 let x = pos as f32 * cw;
-                match cluster.glyph {
-                    Some(g) => row
-                        .glyphs
-                        .push(glyph_instance_rgba(x, y, &g, run_fg, run_bg)),
+                let inst = match cluster.glyph {
+                    Some(g) => glyph_instance_rgba(x, y, &g, run_fg, run_bg_rgb),
                     None => {
                         let g = router.route(cell_c.c, style);
-                        row.glyphs
-                            .push(glyph_instance_rgba(x, y, &g, run_fg, run_bg));
+                        glyph_instance_rgba(x, y, &g, run_fg, run_bg_rgb)
                     }
-                }
+                };
+                row.glyphs.push(if run_on_backdrop {
+                    with_backdrop(inst)
+                } else {
+                    inst
+                });
                 pos += cluster.len.max(1);
             }
             col = pos;
@@ -5220,6 +5498,61 @@ mod tests {
                 "pane header quad out of horizontal bounds: {q:?}"
             );
         }
+    }
+
+    #[test]
+    fn strip_chrome_styles_preserve_geometry_and_tag_backdrop_bar() {
+        let mut router = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 8.0,
+            glyph_h: 16.0,
+            wide: |_| false,
+        };
+        let mut hint = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 7.0,
+            glyph_h: 14.0,
+            wide: |_| false,
+        };
+        let metrics = metrics_8x16();
+        let mut make = |style: ChromeStyle| {
+            let cfg = StripCfg {
+                chrome_style: style,
+                ..Default::default()
+            };
+            let sm = StripMetrics::from_scale_cfg(1.0, &cfg);
+            strip_quads(
+                &[("Tab A", true), ("Tab B", false)],
+                &mut router,
+                &mut hint,
+                &metrics,
+                &Palette::DEFAULT,
+                &sm,
+                StripExtras {
+                    caption_x: Some(860.0),
+                    focus: 1.0,
+                    ..Default::default()
+                },
+            )
+        };
+        let flat = make(ChromeStyle::Flat);
+        let tactile = make(ChromeStyle::Tactile);
+        let neumorph = make(ChromeStyle::Neumorph);
+        assert_ne!(
+            flat[0].flags() & INST_FLAG_BACKDROP,
+            0,
+            "strip background bar must carry INST_FLAG_BACKDROP"
+        );
+        assert!(
+            tactile.len() > flat.len(),
+            "tactile style must emit additional recessed rail and specular edge quads"
+        );
+        assert!(
+            neumorph.len() > flat.len(),
+            "neumorph style must emit additional dual-shadow quads"
+        );
     }
 }
 

@@ -63,6 +63,9 @@ title =
 background-image =
 # Opacity range: 0.05..1. Changes reload; 1 is fully opaque.
 background-opacity = 1
+# Native Windows 11 DWM backdrop material: none, mica, or acrylic.
+# Keeps terminal text and cursor 100% opaque while frosting background surfaces.
+window-backdrop = none
 
 # Input behavior (reloadable). right-click: none or paste.
 cursor-blink = false
@@ -125,6 +128,8 @@ strip-hover-tab-mix = 0.05
 strip-tab-border-mix = 0.21
 strip-shortcut-hint-mix = 0.33
 strip-button-hover-mix = 0.08
+# Strip chrome surface style (pure wgpu, exact geometry preserved): flat, tactile, or neumorph.
+chrome-style = flat
 strip-animation-duration = 120
 strip-new-tab-animation-duration = 200
 strip-focus-animation-duration = 150
