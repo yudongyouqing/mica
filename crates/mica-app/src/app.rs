@@ -98,6 +98,7 @@ mod render;
 mod strip;
 mod tab_drag;
 mod tabs;
+mod taskbar;
 mod transfer;
 pub mod uia;
 mod window;
@@ -375,6 +376,16 @@ struct WindowGpu {
 pub(crate) use pty_bridge::{PtyBacklog, WriteQueue};
 
 /// 单个标签的终端态:GPU 以外的一切(M1 时代的 Terminal 字段原样)。
+impl<R> Terminal<R> {
+    pub(super) fn effective_progress(&self) -> Option<mica_core::protocol::sidecar::OscProgress> {
+        if self.mux_backed {
+            self.mux_progress.or_else(|| self.term.progress())
+        } else {
+            self.term.progress()
+        }
+    }
+}
+
 pub(crate) struct Terminal<R = DwriteRouter> {
     term: Surface,
     pane_id: u64,
@@ -382,6 +393,8 @@ pub(crate) struct Terminal<R = DwriteRouter> {
     initial_cwd: Option<String>,
     extra_env: std::collections::BTreeMap<String, String>,
     badge: Option<mica_core::ipc::PaneBadge>,
+    /// Latest OSC 9;4 progress pushed from `mica-mux` (used when `mux_backed = true`).
+    mux_progress: Option<mica_core::protocol::sidecar::OscProgress>,
     observed_cwd: Option<String>,
     observed_prompt: (mica_core::ipc::PromptState, Option<i32>),
     observed_title: String,

@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use mica_core::ipc::{BadgeState, PaneBadge, PromptState, READ_TEXT_MAX_BYTES};
+use mica_core::protocol::sidecar::{OscProgress, OscProgressKind};
 use mica_core::pty::{PtySession, PtyWriterHandle, command_from_str, default_shell_command};
 use mica_core::surface::{ScreenSize, Surface};
 use portable_pty::CommandBuilder;
@@ -18,11 +19,11 @@ use crate::gui_proto::{
 };
 use crate::protocol::{
     EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams, MicaDomainInfo, MicaDomainKind,
-    MicaDomainState, MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressState,
-    PROTOCOL_VERSION, PaneCloseParams, PaneCloseReason, PaneFocusParams, PaneListParams,
-    PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams, RpcEvent,
-    RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams, ShutdownParams,
-    SpawnMode, SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
+    MicaDomainState, MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressKind,
+    MicaProgressState, PROTOCOL_VERSION, PaneCloseParams, PaneCloseReason, PaneFocusParams,
+    PaneListParams, PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams,
+    RpcEvent, RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams,
+    ShutdownParams, SpawnMode, SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
 };
 use crate::screen::ScreenSubState;
 use crate::snapshot::{self, SessionSnapshot};
@@ -1354,6 +1355,22 @@ fn handle_pane_spawn(
     RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
 }
 
+/// `mica-core` OSC 9;4 progress → control-plane / GUI-channel progress state (#199).
+/// Five states map 1:1; the cleared state is carried explicitly as `MicaProgressKind::None`.
+fn to_progress_state(p: OscProgress) -> MicaProgressState {
+    let state = match p.state {
+        OscProgressKind::None => MicaProgressKind::None,
+        OscProgressKind::Normal => MicaProgressKind::Normal,
+        OscProgressKind::Error => MicaProgressKind::Error,
+        OscProgressKind::Indeterminate => MicaProgressKind::Indeterminate,
+        OscProgressKind::Paused => MicaProgressKind::Paused,
+    };
+    MicaProgressState {
+        state,
+        value: p.value,
+    }
+}
+
 fn spawn_pty_reader_thread(
     pane_id: u64,
     reader: mica_core::pty::PtyReader,
@@ -1432,6 +1449,35 @@ fn spawn_pty_reader_thread(
                     }
                 }
 
+                // OSC 9;4 progress (#199 P1-1A): drain the change once. A clear arrives as an
+                // explicit `state=none` wire value so downstream consumers drop their progress UI.
+                let mut progress_ev = None;
+                if let Some(changed) = pane.surface.take_progress_change() {
+                    let wire = match changed {
+                        Some(p) => {
+                            let w = to_progress_state(p);
+                            pane.progress = Some(w);
+                            w
+                        }
+                        None => {
+                            pane.progress = None;
+                            MicaProgressState {
+                                state: MicaProgressKind::None,
+                                value: None,
+                            }
+                        }
+                    };
+                    progress_ev = Some((
+                        pane.custom_title
+                            .clone()
+                            .unwrap_or_else(|| pane.title.clone()),
+                        pane.badge.clone(),
+                        wire,
+                    ));
+                }
+                // pane 的可变借用到此为止;后续 broadcast_gui/emit 只用预取的局部值。
+                let pane_progress = pane.progress;
+
                 if !guard.gui_clients.is_empty() {
                     guard.broadcast_gui(MuxToGui::PaneOutput {
                         pane_id,
@@ -1442,6 +1488,15 @@ fn spawn_pty_reader_thread(
                             pane_id,
                             title: eff_title,
                             badge,
+                            progress: pane_progress,
+                        });
+                    }
+                    if let Some((eff_title, badge, progress)) = progress_ev.clone() {
+                        guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
+                            pane_id,
+                            title: eff_title,
+                            badge,
+                            progress: Some(progress),
                         });
                     }
                 }
@@ -1476,6 +1531,12 @@ fn spawn_pty_reader_thread(
                     guard.emit(
                         "badge_changed",
                         serde_json::json!({ "pane_id": pane_id, "badge": badge }),
+                    );
+                }
+                if let Some((_, _, progress)) = progress_ev {
+                    guard.emit(
+                        "progress_changed",
+                        serde_json::json!({ "pane_id": pane_id, "progress": progress }),
                     );
                 }
                 if !notifications.is_empty() {
@@ -1801,6 +1862,7 @@ fn handle_set_badge(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         .custom_title
         .clone()
         .unwrap_or_else(|| pane.title.clone());
+    let progress = pane.progress;
     guard.emit(
         "badge_changed",
         serde_json::json!({ "pane_id": params.pane_id, "badge": badge }),
@@ -1809,6 +1871,7 @@ fn handle_set_badge(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         pane_id: params.pane_id,
         title: effective_title,
         badge: badge.clone(),
+        progress,
     });
     RpcResponse::ok(
         req.id,
@@ -1847,6 +1910,7 @@ fn handle_set_title(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         t
     };
     let badge_clone = pane.badge.clone();
+    let progress = pane.progress;
     guard.emit(
         "title_changed",
         serde_json::json!({ "pane_id": params.pane_id, "title": effective }),
@@ -1855,6 +1919,7 @@ fn handle_set_title(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         pane_id: params.pane_id,
         title: effective.clone(),
         badge: badge_clone,
+        progress,
     });
     RpcResponse::ok(
         req.id,
@@ -1944,4 +2009,90 @@ fn handle_events_subscribe(
             "resync_required": resync_sent,
         }),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc_progress_conversion_maps_all_states_and_passes_value() {
+        let conv = |state: OscProgressKind, value: Option<u8>| {
+            to_progress_state(OscProgress { state, value })
+        };
+        assert_eq!(
+            conv(OscProgressKind::None, None),
+            MicaProgressState {
+                state: MicaProgressKind::None,
+                value: None,
+            }
+        );
+        assert_eq!(
+            conv(OscProgressKind::Normal, Some(42)),
+            MicaProgressState {
+                state: MicaProgressKind::Normal,
+                value: Some(42),
+            }
+        );
+        assert_eq!(
+            conv(OscProgressKind::Error, Some(85)),
+            MicaProgressState {
+                state: MicaProgressKind::Error,
+                value: Some(85),
+            }
+        );
+        assert_eq!(
+            conv(OscProgressKind::Indeterminate, None),
+            MicaProgressState {
+                state: MicaProgressKind::Indeterminate,
+                value: None,
+            }
+        );
+        assert_eq!(
+            conv(OscProgressKind::Paused, Some(7)),
+            MicaProgressState {
+                state: MicaProgressKind::Paused,
+                value: Some(7),
+            }
+        );
+    }
+
+    /// `progress_changed` payload contract (#199): the `progress` object serializes as
+    /// `{ "state": <snake_case>, "value": null|0..100 }` so Conflux can consume it directly.
+    #[test]
+    fn progress_changed_payload_schema() {
+        let wire = |state, value| serde_json::to_value(MicaProgressState { state, value }).unwrap();
+        assert_eq!(
+            wire(MicaProgressKind::Normal, Some(65)),
+            serde_json::json!({ "state": "normal", "value": 65 })
+        );
+        assert_eq!(
+            wire(MicaProgressKind::Error, Some(100)),
+            serde_json::json!({ "state": "error", "value": 100 })
+        );
+        assert_eq!(
+            wire(MicaProgressKind::Indeterminate, None),
+            serde_json::json!({ "state": "indeterminate", "value": null })
+        );
+        assert_eq!(
+            wire(MicaProgressKind::Paused, Some(0)),
+            serde_json::json!({ "state": "paused", "value": 0 })
+        );
+        // Clear frame: explicit none state + null value.
+        assert_eq!(
+            wire(MicaProgressKind::None, None),
+            serde_json::json!({ "state": "none", "value": null })
+        );
+        // Full event payload shape as emitted by spawn_pty_reader_thread.
+        let payload = serde_json::json!({
+            "pane_id": 7u64,
+            "progress": MicaProgressState {
+                state: MicaProgressKind::Normal,
+                value: Some(65),
+            },
+        });
+        assert_eq!(payload["pane_id"], serde_json::json!(7));
+        assert_eq!(payload["progress"]["state"], serde_json::json!("normal"));
+        assert_eq!(payload["progress"]["value"], serde_json::json!(65));
+    }
 }

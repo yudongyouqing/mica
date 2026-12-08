@@ -63,6 +63,29 @@ pub struct OscNotification {
     pub source: OscNotificationSource,
 }
 
+/// `OSC 9;4;<state>` 的五态语义(#199;ConEmu / Windows Terminal / Ghostty)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscProgressKind {
+    /// state 0:清除进度
+    None,
+    /// state 1:常规进度(缺省 value = 0)
+    Normal,
+    /// state 2:错误态进度
+    Error,
+    /// state 3:不定态(转圈,无 value)
+    Indeterminate,
+    /// state 4:暂停态进度
+    Paused,
+}
+
+/// Structured progress parsed from `OSC 9;4;<state>[;<progress>]` (#199).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OscProgress {
+    pub state: OscProgressKind,
+    /// 0..=100;None = 序列未带(或 state 0/3 本就无值)
+    pub value: Option<u8>,
+}
+
 /// 旁路识别的事件种类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarEvent {
@@ -74,8 +97,10 @@ pub enum SidecarEvent {
     Cwd(String),
     /// OSC 133 标记(prompt/cmd/output/end)
     Mark(ShellMark),
-    /// OSC 9 / OSC 777 通知(显式跳过 `OSC 9;4;...` 进度条,预留给 P1 #199)
+    /// OSC 9 / OSC 777 通知(`9;4` 进度子命令走 `Progress`,不进通知)
     Notification(OscNotification),
+    /// OSC 9;4 进度(#199 P1-1A)
+    Progress(OscProgress),
 }
 
 /// OSC 133 的 A/B/C/D 语义(prompt/cmd/output/end)。
@@ -100,6 +125,14 @@ fn parse_exit(raw: Option<&[u8]>) -> Option<i32> {
         return None;
     }
     std::str::from_utf8(digits).ok()?.parse().ok()
+}
+
+/// `OSC 9;4;<state>;<progress>` 的 `<progress>` 解析:trim ASCII 空白后按
+/// u16 解析,钳到 0..=100 收窄为 u8。非数字/负数/缺失 = None。
+fn parse_progress_value(raw: Option<&[u8]>) -> Option<u8> {
+    let raw = std::str::from_utf8(raw?).ok()?;
+    let n: u16 = raw.trim_ascii().parse().ok()?;
+    Some(n.clamp(0, 100) as u8)
 }
 
 struct SidecarRecord {
@@ -154,11 +187,38 @@ impl alacritty_terminal::vte::Perform for SidecarRecord {
             self.events.push(SidecarEvent::Mark(mark));
             return;
         }
-        // OSC 9 ; <body>:通知(显式跳过 `OSC 9;4;...` ConEmu/WT 进度条,预留给 P1 #199)
+        // OSC 9;4;<state>[;<progress>]:ConEmu/WT/Ghostty 进度条(#199 P1-1A)。
+        // state 五态;未知/缺失 state 静默丢弃,永不产 Notification。
+        if params.first().is_some_and(|p| *p == b"9") && params.get(1).is_some_and(|p| *p == b"4") {
+            let value = parse_progress_value(params.get(3).copied());
+            let progress = match params.get(2).copied() {
+                Some(b"0") => OscProgress {
+                    state: OscProgressKind::None,
+                    value: None,
+                },
+                Some(b"1") => OscProgress {
+                    state: OscProgressKind::Normal,
+                    value: Some(value.unwrap_or(0)),
+                },
+                Some(b"2") => OscProgress {
+                    state: OscProgressKind::Error,
+                    value,
+                },
+                Some(b"3") => OscProgress {
+                    state: OscProgressKind::Indeterminate,
+                    value: None,
+                },
+                Some(b"4") => OscProgress {
+                    state: OscProgressKind::Paused,
+                    value,
+                },
+                _ => return,
+            };
+            self.events.push(SidecarEvent::Progress(progress));
+            return;
+        }
+        // OSC 9 ; <body>:通知(`9;4` 进度子命令已在上面分流)
         if params.first().is_some_and(|p| *p == b"9") {
-            if params.get(1).is_some_and(|p| *p == b"4") {
-                return;
-            }
             let body: String = params[1..]
                 .iter()
                 .filter_map(|p| std::str::from_utf8(p).ok())
@@ -802,7 +862,7 @@ mod tests {
     }
 
     #[test]
-    fn osc9_and_osc777_parse_and_skip_osc9_4_progress_with_1b_split_invariance() {
+    fn osc9_osc94_progress_and_osc777_coexist_with_1b_split_invariance() {
         let stream =
             b"hi\x1b]9;Build ready\x07\x1b]9;4;1;65\x07\x1b]777;notify;Agent;Need approval\x1b\\ok";
         let whole = kinds(&scan(stream));
@@ -813,6 +873,10 @@ mod tests {
                     title: String::new(),
                     body: "Build ready".into(),
                     source: OscNotificationSource::Osc9,
+                }),
+                SidecarEvent::Progress(OscProgress {
+                    state: OscProgressKind::Normal,
+                    value: Some(65),
                 }),
                 SidecarEvent::Notification(OscNotification {
                     title: "Agent".into(),
@@ -829,6 +893,182 @@ mod tests {
             by_byte.extend(kinds(&p.scan(&[*b])));
         }
         assert_eq!(by_byte, whole);
+    }
+
+    /// OSC 9;4 五态 + 钳制 + 缺省参 + 非法 state 静默 + 双终止符 + 不串味成通知。
+    #[test]
+    fn osc94_progress_all_states_clamping_and_terminators() {
+        let progress = |bytes: &[u8]| -> Vec<SidecarEvent> { kinds(&scan(bytes)) };
+        // 五态(state 0..=4;BEL 终止)
+        assert_eq!(
+            progress(b"\x1b]9;4;0\x07"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::None,
+                value: None,
+            })]
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;1;65\x07"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Normal,
+                value: Some(65),
+            })]
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;2;85\x07"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Error,
+                value: Some(85),
+            })]
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;3\x07"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Indeterminate,
+                value: None,
+            })]
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;4;30\x07"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Paused,
+                value: Some(30),
+            })]
+        );
+        // ST(ESC \)终止符同效
+        assert_eq!(
+            progress(b"\x1b]9;4;3\x1b\\"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Indeterminate,
+                value: None,
+            })]
+        );
+        // 钳制:>100 → 100;边界 0/100 原样
+        assert_eq!(
+            progress(b"\x1b]9;4;1;250\x07"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Normal,
+                value: Some(100),
+            })]
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;4;101\x1b\\"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Paused,
+                value: Some(100),
+            })]
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;1;0\x07")[0],
+            SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Normal,
+                value: Some(0),
+            })
+        );
+        // 缺省 progress:state 1 补 0,2/4 保持 None
+        assert_eq!(
+            progress(b"\x1b]9;4;1\x07"),
+            vec![SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Normal,
+                value: Some(0),
+            })]
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;2\x07")[0],
+            SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Error,
+                value: None,
+            })
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;4\x07")[0],
+            SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Paused,
+                value: None,
+            })
+        );
+        // 空白 trim;非数字/负数按缺失处理(state 1 → 0)
+        assert_eq!(
+            progress(b"\x1b]9;4;1; 42 \x07")[0],
+            SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Normal,
+                value: Some(42),
+            })
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;1;abc\x07")[0],
+            SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Normal,
+                value: Some(0),
+            })
+        );
+        assert_eq!(
+            progress(b"\x1b]9;4;2;-5\x07")[0],
+            SidecarEvent::Progress(OscProgress {
+                state: OscProgressKind::Error,
+                value: None,
+            })
+        );
+        // 非法/缺失 state:静默忽略,不产任何事件
+        assert_eq!(progress(b"\x1b]9;4;5;50\x07"), Vec::<SidecarEvent>::new());
+        assert_eq!(progress(b"\x1b]9;4;x;50\x07"), Vec::<SidecarEvent>::new());
+        assert_eq!(progress(b"\x1b]9;4\x07"), Vec::<SidecarEvent>::new());
+        assert_eq!(progress(b"\x1b]9;4;\x07"), Vec::<SidecarEvent>::new());
+        // 全部 9;4 形态都不得串味成 OscNotification
+        for seq in [
+            &b"\x1b]9;4;0\x07"[..],
+            b"\x1b]9;4;1;65\x07",
+            b"\x1b]9;4;2;85\x07",
+            b"\x1b]9;4;3\x07",
+            b"\x1b]9;4;4;30\x07",
+            b"\x1b]9;4;5;50\x07",
+        ] {
+            assert!(
+                !progress(seq)
+                    .iter()
+                    .any(|e| matches!(e, SidecarEvent::Notification(_))),
+                "{seq:?} 不得产 Notification"
+            );
+        }
+    }
+
+    /// OSC 9;4 逐字节/对半切与整块事件序一致(跨块续命走 open_seq 机制)。
+    #[test]
+    fn osc94_progress_chunk_split_invariance() {
+        let input = b"\x1b]9;4;1;20\x07mid\x1b]9;4;4;60\x1b\\tail\x1b]9;4;0\x07";
+        let whole = kinds(&scan(input));
+        assert_eq!(
+            whole,
+            vec![
+                SidecarEvent::Progress(OscProgress {
+                    state: OscProgressKind::Normal,
+                    value: Some(20),
+                }),
+                SidecarEvent::Progress(OscProgress {
+                    state: OscProgressKind::Paused,
+                    value: Some(60),
+                }),
+                SidecarEvent::Progress(OscProgress {
+                    state: OscProgressKind::None,
+                    value: None,
+                }),
+            ]
+        );
+        // 逐字节
+        let mut p = SidecarParser::new();
+        let mut by_byte = Vec::new();
+        for b in input {
+            by_byte.extend(kinds(&p.scan(&[*b])));
+        }
+        assert_eq!(by_byte, whole, "逐字节与整块事件序一致");
+        // 对半切(切点落在半序列内部)
+        for split in [1usize, 8, 12, 20, 27] {
+            let mut p2 = SidecarParser::new();
+            let mut got = Vec::new();
+            got.extend(kinds(&p2.scan(&input[..split])));
+            got.extend(kinds(&p2.scan(&input[split..])));
+            assert_eq!(whole, got, "偏移 {split} 处切分事件序一致");
+        }
     }
 
     #[test]

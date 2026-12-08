@@ -8,7 +8,7 @@ use alacritty_terminal::event::{Event, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Grid, Scroll};
 use alacritty_terminal::selection::{Selection, SelectionRange};
 
-use crate::protocol::sidecar::SidecarEvent;
+use crate::protocol::sidecar::{OscProgress, OscProgressKind, SidecarEvent};
 /// 滚动指令直通类型(重导出避免壳层直依赖 alacritty_terminal)。
 pub use alacritty_terminal::grid::Scroll as ScrollCommand;
 /// 选择相关直通类型(同上,app 只认 mica-core 的名字;pub use 亦供本模块内部使用)。
@@ -224,6 +224,10 @@ pub struct Surface {
     pending_shell_marks: std::collections::VecDeque<crate::protocol::sidecar::ShellMark>,
     pending_notifications: std::collections::VecDeque<crate::protocol::sidecar::OscNotification>,
     shell_mark_overflow: bool,
+    /// OSC 9;4 进度(#199 P1-1A):None = 无/已清除。
+    progress: Option<OscProgress>,
+    /// progress 自上次 `take_progress_change` 后是否变化(变化推送用)。
+    progress_dirty: bool,
     /// jump 锚(D37):上次 jump_prompt 的目标(行 + 单调 epoch);手动滚动即重置。
     jump_ref: Option<(i32, i64)>,
     /// 超出 SCROLLBACK_LIMIT 后从历史顶部淘汰的累计行数,用于构造单调 epoch。
@@ -282,6 +286,8 @@ impl Surface {
             pending_shell_marks: std::collections::VecDeque::new(),
             pending_notifications: std::collections::VecDeque::new(),
             shell_mark_overflow: false,
+            progress: None,
+            progress_dirty: false,
             jump_ref: None,
             evicted_lines: 0,
             sel_end: Point::new(Line(0), Column(0)),
@@ -394,6 +400,15 @@ impl Surface {
                     }
                     self.pending_notifications.push_back(notif.clone());
                 }
+                SidecarEvent::Progress(p) => {
+                    // 零宽度事件(不挪光标):state 0 = 清除;与 sync/cwd 同按序
+                    // 赋值即 last-wins。仅状态或数值变化时置脏(重复同值不打扰)。
+                    let next = (p.state != OscProgressKind::None).then_some(*p);
+                    if next != self.progress {
+                        self.progress = next;
+                        self.progress_dirty = true;
+                    }
+                }
             }
         }
         self.advance_tracked(&bytes[last..]);
@@ -449,6 +464,22 @@ impl Surface {
     /// Drain newly received OSC 9 / OSC 777 notifications once, in stream order (#195).
     pub fn take_notifications(&mut self) -> Vec<crate::protocol::sidecar::OscNotification> {
         self.pending_notifications.drain(..).collect()
+    }
+
+    /// 当前 OSC 9;4 进度(#199;None = 无/已清除)。
+    pub fn progress(&self) -> Option<OscProgress> {
+        self.progress
+    }
+
+    /// 排空一次进度变化(#199):外层 `Some(_)` = 自上次调用后变化过
+    /// (内层为当前值,`None` = 已清除),`None` = 无变化。消费即复位脏标记。
+    pub fn take_progress_change(&mut self) -> Option<Option<OscProgress>> {
+        if self.progress_dirty {
+            self.progress_dirty = false;
+            Some(self.progress)
+        } else {
+            None
+        }
     }
 
     /// A bounded producer queue can lose transitions before a subscriber queue
@@ -1387,6 +1418,75 @@ mod tests {
         assert_eq!(s.last_exit_code(), Some(Some(127)), "C 不影响");
         s.feed(b"\x1b]133;D;err=x\x07");
         assert_eq!(s.last_exit_code(), Some(None), "灰(参数不可解析)");
+    }
+
+    /// #199 P1-1A:OSC 9;4 状态机推进(Normal → Paused → Error →
+    /// Indeterminate → 清除)与 take_progress_change 排空语义。
+    #[test]
+    fn progress_transitions_and_take_change_drain() {
+        use crate::protocol::sidecar::{OscProgress, OscProgressKind};
+        let pr = |state, value| Some(OscProgress { state, value });
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        assert_eq!(s.progress(), None, "初始无进度");
+        assert_eq!(s.take_progress_change(), None, "初始无变化");
+
+        // Normal(42)
+        s.feed(b"\x1b]9;4;1;42\x07");
+        assert_eq!(s.progress(), pr(OscProgressKind::Normal, Some(42)));
+        assert_eq!(
+            s.take_progress_change(),
+            Some(pr(OscProgressKind::Normal, Some(42))),
+            "变化必须可取到一次"
+        );
+        assert_eq!(s.take_progress_change(), None, "排空后脏标记复位");
+
+        // 重复同值:不置脏
+        s.feed(b"\x1b]9;4;1;42\x07");
+        assert_eq!(s.take_progress_change(), None, "重复同值不重复推送");
+
+        // Paused(42)(仅 state 变化)
+        s.feed(b"\x1b]9;4;4;42\x07");
+        assert_eq!(s.progress(), pr(OscProgressKind::Paused, Some(42)));
+        assert_eq!(
+            s.take_progress_change(),
+            Some(pr(OscProgressKind::Paused, Some(42)))
+        );
+
+        // Error(85)
+        s.feed(b"\x1b]9;4;2;85\x07");
+        assert_eq!(s.progress(), pr(OscProgressKind::Error, Some(85)));
+        assert_eq!(
+            s.take_progress_change(),
+            Some(pr(OscProgressKind::Error, Some(85)))
+        );
+
+        // Indeterminate(无值)
+        s.feed(b"\x1b]9;4;3\x07");
+        assert_eq!(s.progress(), pr(OscProgressKind::Indeterminate, None));
+        assert_eq!(
+            s.take_progress_change(),
+            Some(pr(OscProgressKind::Indeterminate, None))
+        );
+
+        // 同块内多段跳变:last-wins,只推最终值
+        s.feed(b"\x1b]9;4;1;10\x07\x1b]9;4;1;20\x07");
+        assert_eq!(s.progress(), pr(OscProgressKind::Normal, Some(20)));
+        assert_eq!(
+            s.take_progress_change(),
+            Some(pr(OscProgressKind::Normal, Some(20)))
+        );
+
+        // 清除(state 0):progress 归 None,但推送本身必须是 Some(None)
+        s.feed(b"\x1b]9;4;0\x07");
+        assert_eq!(s.progress(), None, "state 0 清除进度");
+        assert_eq!(
+            s.take_progress_change(),
+            Some(None),
+            "清除事件必须可观察(内层 None)"
+        );
+        // 已清除后再清除:无变化
+        s.feed(b"\x1b]9;4;0\x07");
+        assert_eq!(s.take_progress_change(), None, "重复清除不推送");
     }
 
     #[test]
