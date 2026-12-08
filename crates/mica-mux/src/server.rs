@@ -13,13 +13,14 @@ use mica_core::pty::{PtySession, PtyWriterHandle, command_from_str, default_shel
 use mica_core::surface::{ScreenSize, Surface};
 use portable_pty::CommandBuilder;
 
+use crate::domain::{DomainRegistry, wsl};
 use crate::gui_proto::{
     AttachedPaneState, GuiSpawnRequest, GuiToMux, MuxToGui, PANE_REPLAY_RING_BYTES, RawOutputRing,
     read_gui_to_mux, write_mux_to_gui,
 };
 use crate::protocol::{
-    EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams, MicaDomainInfo, MicaDomainKind,
-    MicaDomainState, MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressKind,
+    DomainReconnectParams, EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams, MicaDomainInfo,
+    MicaDomainKind, MicaDomainState, MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressKind,
     MicaProgressState, PROTOCOL_VERSION, PaneCloseParams, PaneCloseReason, PaneFocusParams,
     PaneListParams, PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams,
     RpcEvent, RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams,
@@ -90,6 +91,11 @@ pub struct MuxConfig {
     pub gui_launcher: Option<GuiLauncher>,
     /// Graceful auto-exit duration once live panes drop to zero (default: 30s).
     pub idle_grace: Duration,
+    /// Extra domains registered verbatim (e.g. synthetic `wsl:` entries in tests).
+    pub extra_domains: Vec<MicaDomainInfo>,
+    /// Whether to discover real WSL distros at startup (Windows only; tests
+    /// set `false` or inject `extra_domains` for determinism).
+    pub discover_wsl: bool,
 }
 
 impl std::fmt::Debug for MuxConfig {
@@ -100,6 +106,8 @@ impl std::fmt::Debug for MuxConfig {
             .field("snapshot_path", &self.snapshot_path)
             .field("has_gui_launcher", &self.gui_launcher.is_some())
             .field("idle_grace", &self.idle_grace)
+            .field("extra_domains", &self.extra_domains)
+            .field("discover_wsl", &self.discover_wsl)
             .finish()
     }
 }
@@ -112,6 +120,85 @@ impl Default for MuxConfig {
             snapshot_path: None,
             gui_launcher: None,
             idle_grace: Duration::from_secs(30),
+            extra_domains: Vec::new(),
+            discover_wsl: true,
+        }
+    }
+}
+
+/// Process backing one pane (#198 Part 1).
+enum PaneBackend {
+    Local {
+        session: PtySession,
+        writer: PtyWriterHandle,
+    },
+    /// WSL pane: the PTY child is a local `wsl.exe` relay, so the pane is
+    /// tagged with its Linux domain (env injection, POSIX paths, PID isolation).
+    TunneledPty {
+        /// Self-describing domain tag; read by the P1-3 tunnel reconnect path
+        /// once backends can outlive their `ManagedPane`.
+        #[allow(dead_code)]
+        domain_id: String,
+        session: PtySession,
+        writer: PtyWriterHandle,
+    },
+    /// Remote `mica-mux` tunnel pane (SSH); wired in Slice P1-3.
+    #[allow(dead_code)]
+    RemoteMux {
+        domain_id: String,
+        remote_pane_id: u64,
+    },
+}
+
+impl PaneBackend {
+    fn write_bytes(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            PaneBackend::Local { writer, .. } | PaneBackend::TunneledPty { writer, .. } => {
+                writer.write(data)
+            }
+            PaneBackend::RemoteMux { .. } => Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "remote-mux pane IO lands in Slice P1-3",
+            )),
+        }
+    }
+
+    fn resize(&self, cols: u16, rows: u16) -> anyhow::Result<()> {
+        match self {
+            PaneBackend::Local { session, .. } | PaneBackend::TunneledPty { session, .. } => {
+                session.resize(cols, rows)
+            }
+            PaneBackend::RemoteMux { .. } => {
+                anyhow::bail!("remote-mux pane resize lands in Slice P1-3")
+            }
+        }
+    }
+
+    fn kill(&mut self) {
+        match self {
+            PaneBackend::Local { session, .. } | PaneBackend::TunneledPty { session, .. } => {
+                session.kill_child();
+            }
+            PaneBackend::RemoteMux { .. } => {}
+        }
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<portable_pty::ExitStatus>> {
+        match self {
+            PaneBackend::Local { session, .. } | PaneBackend::TunneledPty { session, .. } => {
+                session.try_wait()
+            }
+            // No local child exists; exit tracking is the remote daemon's job.
+            PaneBackend::RemoteMux { .. } => Ok(None),
+        }
+    }
+
+    /// Local child PID only — WSL/remote panes live in a different PID
+    /// namespace and must never leak a host PID.
+    fn child_pid(&self) -> Option<u32> {
+        match self {
+            PaneBackend::Local { session, .. } => session.child_pid(),
+            PaneBackend::TunneledPty { .. } | PaneBackend::RemoteMux { .. } => None,
         }
     }
 }
@@ -143,8 +230,7 @@ struct ManagedPane {
     rows: u16,
     replay: RawOutputRing,
     screen_rev: u64,
-    session: PtySession,
-    writer: PtyWriterHandle,
+    backend: PaneBackend,
 }
 
 impl ManagedPane {
@@ -270,6 +356,7 @@ struct GuiClientState {
 struct ServerState {
     ctl_endpoint: String,
     panes: BTreeMap<u64, ManagedPane>,
+    domains: DomainRegistry,
     clients: HashMap<u64, ClientState>,
     gui_clients: HashMap<u64, GuiClientState>,
     layout_snapshot: Option<SessionSnapshot>,
@@ -286,11 +373,13 @@ impl ServerState {
         ctl_endpoint: String,
         snapshot_path: PathBuf,
         gui_launcher: Option<GuiLauncher>,
+        domains: DomainRegistry,
     ) -> Self {
         let layout_snapshot = snapshot::load(&snapshot_path).ok().flatten();
         Self {
             ctl_endpoint,
             panes: BTreeMap::new(),
+            domains,
             clients: HashMap::new(),
             gui_clients: HashMap::new(),
             layout_snapshot,
@@ -491,10 +580,15 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
         .unwrap_or_else(snapshot::default_snapshot_path);
     let mut listener = transport::bind(&config.endpoint, Arc::clone(&stop))?;
     let mut gui_listener = transport::bind(&gui_ep, Arc::clone(&stop))?;
+    let mut domains = DomainRegistry::new_with_discovery(config.discover_wsl);
+    for info in config.extra_domains {
+        domains.register(info);
+    }
     let state = Arc::new(Mutex::new(ServerState::new(
         config.endpoint.clone(),
         snapshot_path,
         config.gui_launcher,
+        domains,
     )));
     let next_pane_id = Arc::new(AtomicU64::new(1));
     let next_client_id = Arc::new(AtomicU64::new(1));
@@ -594,7 +688,7 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
     let mut exited_events = Vec::new();
     for pane in guard.panes.values_mut() {
         if pane.exited.is_none()
-            && let Ok(Some(st)) = pane.session.try_wait()
+            && let Ok(Some(st)) = pane.backend.try_wait()
         {
             let code = st.exit_code();
             pane.exited = Some(code);
@@ -686,8 +780,8 @@ fn close_non_conflux_inner(state: &Arc<Mutex<ServerState>>) -> usize {
     let count = targets.len();
     for pid in targets {
         if let Some(mut pane) = guard.panes.remove(&pid) {
-            let _ = pane.writer.write(b"\x03");
-            pane.session.kill_child();
+            let _ = pane.backend.write_bytes(b"\x03");
+            pane.backend.kill();
             for client in guard.clients.values_mut() {
                 client.screen_subs.remove(&pid);
             }
@@ -721,7 +815,7 @@ fn shutdown_all_panes_graceful(
         guard.shutting_down = true;
         // Phase 1: send graceful SIGINT (\x03) to every live pane.
         for pane in guard.panes.values() {
-            let _ = pane.writer.write(b"\x03");
+            let _ = pane.backend.write_bytes(b"\x03");
         }
         !guard.panes.is_empty()
     };
@@ -736,7 +830,7 @@ fn shutdown_all_panes_graceful(
                 guard
                     .panes
                     .values_mut()
-                    .all(|p| p.exited.is_some() || matches!(p.session.try_wait(), Ok(Some(_))))
+                    .all(|p| p.exited.is_some() || matches!(p.backend.try_wait(), Ok(Some(_))))
             };
             if all_exited {
                 break;
@@ -750,7 +844,7 @@ fn shutdown_all_panes_graceful(
     let pane_ids: Vec<u64> = guard.panes.keys().copied().collect();
     for pid in pane_ids {
         if let Some(mut pane) = guard.panes.remove(&pid) {
-            pane.session.kill_child();
+            pane.backend.kill();
             guard.emit(
                 "pane_closed",
                 serde_json::json!({
@@ -845,7 +939,7 @@ fn spawn_gui_session(
                     GuiToMux::PaneInput { pane_id, bytes } => {
                         let guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(pane) = guard.panes.get(&pane_id) {
-                            let _ = pane.writer.write(&bytes);
+                            let _ = pane.backend.write_bytes(&bytes);
                         }
                     }
                     GuiToMux::PaneResize {
@@ -861,7 +955,7 @@ fn spawn_gui_session(
                             pane.rows = rows;
                             pane.surface
                                 .resize(ScreenSize::new(cols as usize, rows as usize));
-                            let _ = pane.session.resize(cols, rows);
+                            let _ = pane.backend.resize(cols, rows);
                         }
                     }
                     GuiToMux::SpawnPane(req) => {
@@ -870,8 +964,8 @@ fn spawn_gui_session(
                     GuiToMux::ClosePane { pane_id } => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(mut pane) = guard.panes.remove(&pane_id) {
-                            let _ = pane.writer.write(b"\x03");
-                            pane.session.kill_child();
+                            let _ = pane.backend.write_bytes(b"\x03");
+                            pane.backend.kill();
                             for client in guard.clients.values_mut() {
                                 client.screen_subs.remove(&pane_id);
                             }
@@ -968,7 +1062,10 @@ fn handle_gui_spawn(
         }
     };
     let pid = session.child_pid();
-    let writer = session.writer_handle();
+    let backend = PaneBackend::Local {
+        writer: session.writer_handle(),
+        session,
+    };
     let path_style = if cfg!(windows) {
         MicaPathStyle::Windows
     } else {
@@ -1014,8 +1111,7 @@ fn handle_gui_spawn(
         rows,
         replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
         screen_rev: 1,
-        session,
-        writer,
+        backend,
     };
     let info = pane.info();
     let attached = pane.attached_state();
@@ -1119,15 +1215,14 @@ fn handle_request(
 
     match req.method.as_str() {
         "hello" => handle_hello(client_id, req, state),
-        "domain.list" => RpcResponse::ok(
-            req.id,
-            serde_json::to_value(vec![MicaDomainInfo::local()]).unwrap_or_default(),
-        ),
-        "domain.reconnect" => RpcResponse::err(
-            req.id,
-            err_code::DOMAIN_UNSUPPORTED,
-            "remote SSH/WSL domains land in P1 (#198)",
-        ),
+        "domain.list" => {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            RpcResponse::ok(
+                req.id,
+                serde_json::to_value(guard.domains.list()).unwrap_or_default(),
+            )
+        }
+        "domain.reconnect" => handle_domain_reconnect(req, state),
         "pane.list" => handle_pane_list(req, state),
         "pane.spawn" => handle_pane_spawn(req, state, next_pane_id),
         "pane.focus" => handle_pane_focus(req, state),
@@ -1173,13 +1268,13 @@ fn handle_hello(client_id: u64, req: RpcRequest, state: &Arc<Mutex<ServerState>>
             ),
         );
     }
-    let current_seq = {
+    let (current_seq, domains) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(c) = guard.clients.get_mut(&client_id) {
             c.hello_done = true;
             c.suppress_native_toast = params.suppress_native_toast;
         }
-        guard.events.current_seq()
+        (guard.events.current_seq(), guard.domains.list())
     };
     RpcResponse::ok(
         req.id,
@@ -1187,9 +1282,63 @@ fn handle_hello(client_id: u64, req: RpcRequest, state: &Arc<Mutex<ServerState>>
             "protocol_version": PROTOCOL_VERSION,
             "server_version": env!("CARGO_PKG_VERSION"),
             "current_seq": current_seq,
-            "domains": [MicaDomainInfo::local()],
+            "domains": domains,
         }),
     )
+}
+
+/// `domain.reconnect` (#198 Part 1): refresh a registered domain to `connected`,
+/// flip every pane on it, and broadcast `domain_state_changed`.
+fn handle_domain_reconnect(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
+    let params: DomainReconnectParams = match serde_json::from_value(req.params) {
+        Ok(p) => p,
+        Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
+    };
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.domains.get(&params.domain_id).is_none() {
+        return RpcResponse::err(
+            req.id,
+            err_code::BAD_TARGET,
+            format!("unknown domain `{}`", params.domain_id),
+        );
+    }
+    if params.domain_id == "local" {
+        // The local domain is always live; nothing to reconnect.
+        return RpcResponse::ok(
+            req.id,
+            serde_json::to_value(MicaDomainInfo::local()).unwrap_or_default(),
+        );
+    }
+    let Some(info) = guard
+        .domains
+        .set_state(&params.domain_id, MicaDomainState::Connected)
+    else {
+        return RpcResponse::err(
+            req.id,
+            err_code::BAD_TARGET,
+            format!("unknown domain `{}`", params.domain_id),
+        );
+    };
+    let affected_pane_ids: Vec<u64> = guard
+        .panes
+        .iter()
+        .filter(|(_, p)| p.domain_id == params.domain_id)
+        .map(|(&id, _)| id)
+        .collect();
+    for pane in guard.panes.values_mut() {
+        if pane.domain_id == params.domain_id {
+            pane.domain_state = MicaDomainState::Connected;
+        }
+    }
+    guard.emit(
+        "domain_state_changed",
+        serde_json::json!({
+            "domain_id": params.domain_id,
+            "state": "connected",
+            "affected_pane_ids": affected_pane_ids,
+        }),
+    );
+    RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
 }
 
 fn handle_pane_list(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
@@ -1216,15 +1365,6 @@ fn handle_pane_spawn(
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    if let Some(ref dom) = params.domain_id
-        && dom != "local"
-    {
-        return RpcResponse::err(
-            req.id,
-            err_code::DOMAIN_UNSUPPORTED,
-            format!("domain `{dom}` is not registered (only `local` is available in P0)"),
-        );
-    }
     // Enforce non-overridable MICA_PANE_ID contract.
     if params
         .env
@@ -1237,34 +1377,115 @@ fn handle_pane_spawn(
             "MICA_PANE_ID is assigned by mica-mux and cannot be overridden",
         );
     }
+    // argv, when provided, must name a program (shared by every domain).
+    if let Some(argv) = params.argv.as_ref()
+        && argv.first().is_none_or(|p| p.is_empty())
+    {
+        return RpcResponse::err(
+            req.id,
+            err_code::INVALID_PARAMS,
+            "argv must be non-empty when provided",
+        );
+    }
+
+    // Domain dispatch (#198 Part 1): `local` and `wsl:<distro>` are wired;
+    // anything else is rejected until its slice lands.
+    let domain_id = params.domain_id.clone().unwrap_or_else(|| "local".into());
+    let wsl_distro: Option<String> = if domain_id == "local" {
+        None
+    } else if let Some(distro) = DomainRegistry::wsl_distro_of(&domain_id) {
+        {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.domains.get(&domain_id).is_none() {
+                return RpcResponse::err(
+                    req.id,
+                    err_code::DOMAIN_UNSUPPORTED,
+                    format!("domain `{domain_id}` is not registered"),
+                );
+            }
+        }
+        Some(distro.to_string())
+    } else {
+        return RpcResponse::err(
+            req.id,
+            err_code::DOMAIN_UNSUPPORTED,
+            format!(
+                "domain `{domain_id}` is not supported (local and wsl:<distro> are wired; remote SSH lands in P1-3)"
+            ),
+        );
+    };
 
     let pane_id = next_pane_id.fetch_add(1, Ordering::Relaxed);
     let cols = params.cols.unwrap_or(100).clamp(10, 500);
     let rows = params.rows.unwrap_or(30).clamp(4, 200);
 
-    let mut cmd = match params.argv.as_deref() {
-        Some([prog, rest @ ..]) if !prog.is_empty() => {
-            let mut c = CommandBuilder::new(prog);
-            c.args(rest);
-            c
+    let (cmd, domain_kind, path_style, host_mapped_cwd, initial_title) = match &wsl_distro {
+        None => {
+            let mut cmd = match params.argv.as_deref() {
+                Some([prog, rest @ ..]) => {
+                    let mut c = CommandBuilder::new(prog);
+                    c.args(rest);
+                    c
+                }
+                // `Some(&[])` and a leading empty program were rejected above.
+                _ => default_shell_command(),
+            };
+            if let Some(ref cwd) = params.cwd {
+                cmd.cwd(cwd);
+            }
+            for (k, v) in &params.env {
+                cmd.env(k, v);
+            }
+            // Always inject non-overridable MICA_PANE_ID.
+            cmd.env("MICA_PANE_ID", pane_id.to_string());
+            let path_style = if cfg!(windows) {
+                MicaPathStyle::Windows
+            } else {
+                MicaPathStyle::Posix
+            };
+            let initial_title = params
+                .argv
+                .as_deref()
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        "PowerShell".into()
+                    } else {
+                        "sh".into()
+                    }
+                });
+            (cmd, MicaDomainKind::Local, path_style, None, initial_title)
         }
-        Some(_) => {
-            return RpcResponse::err(
-                req.id,
-                err_code::INVALID_PARAMS,
-                "argv must be non-empty when provided",
+        Some(distro) => {
+            // WSL tunneled PTY: env crosses via `env K=V`, MICA_PANE_ID injected
+            // by the builder; cwd only as POSIX `--cd` + host UNC mapping.
+            let cmd = wsl::build_wsl_command(
+                distro,
+                params.argv.as_deref(),
+                params.cwd.as_deref(),
+                &params.env,
+                pane_id,
             );
+            let host_mapped_cwd = params
+                .cwd
+                .as_deref()
+                .and_then(|c| wsl::wsl_posix_to_host_mapped_cwd(distro, c));
+            let initial_title = params
+                .argv
+                .as_deref()
+                .and_then(|a| a.first())
+                .cloned()
+                .unwrap_or_else(|| distro.clone());
+            (
+                cmd,
+                MicaDomainKind::Wsl,
+                MicaPathStyle::Posix,
+                host_mapped_cwd,
+                initial_title,
+            )
         }
-        None => default_shell_command(),
     };
-    if let Some(ref cwd) = params.cwd {
-        cmd.cwd(cwd);
-    }
-    for (k, v) in &params.env {
-        cmd.env(k, v);
-    }
-    // Always inject non-overridable MICA_PANE_ID.
-    cmd.env("MICA_PANE_ID", pane_id.to_string());
 
     let (session, reader) = match PtySession::spawn(cmd, cols, rows) {
         Ok(pair) => pair,
@@ -1276,29 +1497,23 @@ fn handle_pane_spawn(
             );
         }
     };
-    let pid = session.child_pid();
-    let writer = session.writer_handle();
-    let path_style = if cfg!(windows) {
-        MicaPathStyle::Windows
-    } else {
-        MicaPathStyle::Posix
+    let backend = match &wsl_distro {
+        None => PaneBackend::Local {
+            writer: session.writer_handle(),
+            session,
+        },
+        Some(_) => PaneBackend::TunneledPty {
+            domain_id: domain_id.clone(),
+            writer: session.writer_handle(),
+            session,
+        },
     };
-    let initial_title = params
-        .argv
-        .as_deref()
-        .and_then(|a| a.first())
-        .cloned()
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                "PowerShell".into()
-            } else {
-                "sh".into()
-            }
-        });
+    // WSL panes deliberately expose no host PID (strict PID-namespace isolation).
+    let pid = backend.child_pid();
     let pane = ManagedPane {
         id: pane_id,
-        domain_id: "local".into(),
-        domain_kind: MicaDomainKind::Local,
+        domain_id,
+        domain_kind,
         domain_state: MicaDomainState::Connected,
         path_style,
         gui_attached: false,
@@ -1309,7 +1524,7 @@ fn handle_pane_spawn(
         metadata: params.metadata,
         pid,
         cwd: params.cwd,
-        host_mapped_cwd: None,
+        host_mapped_cwd,
         title: initial_title,
         custom_title: None,
         prompt_state: PromptState::Unknown,
@@ -1322,8 +1537,7 @@ fn handle_pane_spawn(
         rows,
         replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
         screen_rev: 1,
-        session,
-        writer,
+        backend,
     };
 
     let info = {
@@ -1390,7 +1604,7 @@ fn spawn_pty_reader_thread(
                 pane.screen_rev = pane.screen_rev.wrapping_add(1);
                 // Always drain DSR/OSC query replies back to PTY immediately so ConPTY never stalls.
                 for reply in pane.surface.take_pty_writes() {
-                    let _ = pane.writer.write(reply.as_bytes());
+                    let _ = pane.backend.write_bytes(reply.as_bytes());
                 }
                 let new_title = pane.surface.take_title();
                 let new_cwd = pane.surface.cwd().map(str::to_owned);
@@ -1399,12 +1613,21 @@ fn spawn_pty_reader_thread(
                 let notifications = pane.surface.take_notifications();
                 let ps = pane.path_style;
 
-                let mut cwd_ev = None;
+                let mut cwd_ev: Option<(String, Option<String>)> = None;
                 if let Some(c) = new_cwd
                     && pane.cwd.as_deref() != Some(c.as_str())
                 {
                     pane.cwd = Some(c.clone());
-                    cwd_ev = Some(c);
+                    // WSL panes keep the host UNC mapping in lockstep with the
+                    // distro-side cwd (`mica-conflux-v2-spec.md` §5).
+                    pane.host_mapped_cwd = if pane.domain_kind == MicaDomainKind::Wsl
+                        && let Some(distro) = DomainRegistry::wsl_distro_of(&pane.domain_id)
+                    {
+                        wsl::wsl_posix_to_host_mapped_cwd(distro, &c)
+                    } else {
+                        None
+                    };
+                    cwd_ev = Some((c, pane.host_mapped_cwd.clone()));
                 }
                 let mut title_ev = None;
                 if let Some(t) = new_title
@@ -1501,13 +1724,14 @@ fn spawn_pty_reader_thread(
                     }
                 }
 
-                if let Some(cwd) = cwd_ev {
+                if let Some((cwd, host_mapped_cwd)) = cwd_ev {
                     guard.emit(
                         "cwd_changed",
                         serde_json::json!({
                             "pane_id": pane_id,
                             "cwd": cwd,
                             "path_style": ps,
+                            "host_mapped_cwd": host_mapped_cwd,
                         }),
                     );
                 }
@@ -1655,7 +1879,7 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
         guard
             .panes
             .get(&params.pane_id)
-            .map(|p| p.writer.write(b"\x03"))
+            .map(|p| p.backend.write_bytes(b"\x03"))
     };
     if writer.is_none() {
         return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
@@ -1667,7 +1891,7 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
     let Some(mut pane) = guard.panes.remove(&params.pane_id) else {
         return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane already closed");
     };
-    pane.session.kill_child();
+    pane.backend.kill();
     // Clean any screen subscriptions targeting this closed pane.
     for client in guard.clients.values_mut() {
         client.screen_subs.remove(&params.pane_id);
@@ -1706,7 +1930,7 @@ fn handle_pane_send(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
     } else {
         payload
     };
-    if let Err(e) = pane.writer.write(&to_write) {
+    if let Err(e) = pane.backend.write_bytes(&to_write) {
         return RpcResponse::err(
             req.id,
             err_code::BAD_TARGET,
@@ -1729,11 +1953,11 @@ fn handle_pane_signal(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRe
         return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
     };
     let res = match params.signal {
-        PaneSignal::Sigint => pane.writer.write(b"\x03"),
-        PaneSignal::Eof => pane.writer.write(b"\x04"),
+        PaneSignal::Sigint => pane.backend.write_bytes(b"\x03"),
+        PaneSignal::Eof => pane.backend.write_bytes(b"\x04"),
         PaneSignal::Sigterm => {
-            let _ = pane.writer.write(b"\x03");
-            pane.session.kill_child();
+            let _ = pane.backend.write_bytes(b"\x03");
+            pane.backend.kill();
             Ok(())
         }
     };

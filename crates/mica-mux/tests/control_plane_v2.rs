@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use mica_mux::client::MuxClient;
 use mica_mux::protocol::{
-    MicaDomainInfo, MicaDomainKind, MicaPaneInfo, MicaPaneOwner, MicaScreenFrame, PROTOCOL_VERSION,
-    ScreenFrameMode, err_code,
+    MicaDomainCapabilities, MicaDomainInfo, MicaDomainKind, MicaDomainState, MicaPaneInfo,
+    MicaPaneOwner, MicaPathStyle, MicaScreenFrame, PROTOCOL_VERSION, ScreenFrameMode, err_code,
 };
 use mica_mux::server::{self, MuxConfig};
 use serde_json::json;
@@ -56,6 +56,256 @@ fn interactive_shell_argv() -> Vec<&'static str> {
     {
         vec!["/bin/sh"]
     }
+}
+
+/// Synthetic `wsl:Ubuntu-24.04` domain descriptor (deterministic on every OS —
+/// no real WSL involved; capabilities mirror a distro without a remote mux).
+fn synthetic_wsl_domain(state: MicaDomainState) -> MicaDomainInfo {
+    MicaDomainInfo {
+        domain_id: "wsl:Ubuntu-24.04".into(),
+        kind: MicaDomainKind::Wsl,
+        state,
+        os: "linux".into(),
+        path_style: MicaPathStyle::Posix,
+        hostname: Some("Ubuntu-24.04".into()),
+        rtt_ms: Some(0),
+        capabilities: MicaDomainCapabilities {
+            env_injection: true,
+            lossless_reconnect: false,
+            kitty_graphics: true,
+            process_inspect: false,
+        },
+    }
+}
+
+/// `domain.list` / `hello.domains` surface injected domains, and
+/// `domain.reconnect` flips state + emits `domain_state_changed` (#198 Part 1).
+#[test]
+fn domain_list_hello_and_reconnect_emit_domain_state_changed() {
+    let ep = unique_endpoint("domain");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        extra_domains: vec![synthetic_wsl_domain(MicaDomainState::Disconnected)],
+        discover_wsl: false,
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    let hello = client.hello("conflux", false).expect("hello");
+    assert!(hello.ok);
+
+    // hello.domains carries local + the injected wsl domain.
+    let domains: Vec<MicaDomainInfo> =
+        serde_json::from_value(hello.result.expect("hello result")["domains"].clone())
+            .expect("domains vec");
+    assert_eq!(domains.len(), 2);
+    assert_eq!(domains[0].domain_id, "local");
+    assert_eq!(domains[1].domain_id, "wsl:Ubuntu-24.04");
+    assert_eq!(domains[1].kind, MicaDomainKind::Wsl);
+    assert_eq!(domains[1].state, MicaDomainState::Disconnected);
+    assert_eq!(domains[1].path_style, MicaPathStyle::Posix);
+    assert_eq!(domains[1].os, "linux");
+
+    // domain.list mirrors the same registry.
+    let listed: Vec<MicaDomainInfo> = serde_json::from_value(
+        client
+            .call("domain.list", json!({}), Duration::from_secs(3))
+            .expect("domain.list")
+            .result
+            .unwrap(),
+    )
+    .expect("domains vec");
+    assert_eq!(
+        listed
+            .iter()
+            .map(|d| d.domain_id.clone())
+            .collect::<Vec<_>>(),
+        vec!["local".to_string(), "wsl:Ubuntu-24.04".to_string()]
+    );
+
+    // Unknown domain_id -> bad_target.
+    let unknown = client
+        .call(
+            "domain.reconnect",
+            json!({ "domain_id": "wsl:does-not-exist" }),
+            Duration::from_secs(3),
+        )
+        .expect("reconnect unknown");
+    assert!(!unknown.ok);
+    assert_eq!(
+        unknown.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::BAD_TARGET)
+    );
+
+    // pane.spawn into an unregistered wsl domain -> domain_unsupported.
+    let unsupported = client
+        .call(
+            "pane.spawn",
+            json!({ "mode": "headless", "domain_id": "wsl:not-registered" }),
+            Duration::from_secs(3),
+        )
+        .expect("spawn unknown domain");
+    assert!(!unsupported.ok);
+    assert_eq!(
+        unsupported.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::DOMAIN_UNSUPPORTED)
+    );
+
+    // Subscribe, then reconnect: event must carry state + affected pane ids.
+    let sub = client
+        .call(
+            "events.subscribe",
+            json!({ "events": ["domain_state_changed"] }),
+            Duration::from_secs(3),
+        )
+        .expect("subscribe");
+    assert!(sub.ok);
+
+    let reconnected: MicaDomainInfo = serde_json::from_value(
+        client
+            .call(
+                "domain.reconnect",
+                json!({ "domain_id": "wsl:Ubuntu-24.04" }),
+                Duration::from_secs(3),
+            )
+            .expect("reconnect")
+            .result
+            .unwrap(),
+    )
+    .expect("domain info");
+    assert_eq!(reconnected.domain_id, "wsl:Ubuntu-24.04");
+    assert_eq!(reconnected.state, MicaDomainState::Connected);
+
+    let ev = client
+        .recv_event(Duration::from_secs(2))
+        .expect("recv event")
+        .expect("expected domain_state_changed");
+    assert_eq!(ev.event, "domain_state_changed");
+    assert_eq!(ev.data["domain_id"], json!("wsl:Ubuntu-24.04"));
+    assert_eq!(ev.data["state"], json!("connected"));
+    assert_eq!(ev.data["affected_pane_ids"], json!([]));
+
+    // local reconnect is an idempotent no-op returning the local descriptor.
+    let local: MicaDomainInfo = serde_json::from_value(
+        client
+            .call(
+                "domain.reconnect",
+                json!({ "domain_id": "local" }),
+                Duration::from_secs(3),
+            )
+            .expect("reconnect local")
+            .result
+            .unwrap(),
+    )
+    .expect("local domain info");
+    assert_eq!(local.domain_id, "local");
+    assert_eq!(local.kind, MicaDomainKind::Local);
+
+    srv.shutdown();
+}
+
+/// `cwd_changed` carries the full §5 payload: `path_style` plus
+/// `host_mapped_cwd` (null on local panes, `\\wsl.localhost\...` on WSL panes).
+#[test]
+fn cwd_changed_event_includes_path_style_and_host_mapped_cwd() {
+    let ep = unique_endpoint("cwd-ev");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("conflux", false).expect("hello").ok);
+    assert!(
+        client
+            .call(
+                "events.subscribe",
+                json!({ "events": ["cwd_changed"] }),
+                Duration::from_secs(3),
+            )
+            .expect("subscribe")
+            .ok
+    );
+
+    let spawned = client
+        .call(
+            "pane.spawn",
+            json!({ "mode": "headless", "argv": interactive_shell_argv() }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn shell");
+    assert!(spawned.ok, "spawn failed: {:?}", spawned.error);
+    let pane: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+
+    // Make the shell broadcast OSC 7 with a POSIX path (exercises the P1-2A
+    // leading-slash fix end to end: cwd must be "/home/alice/proj").
+    let osc7_command: String = {
+        #[cfg(windows)]
+        {
+            // The pane runs cmd.exe; hop through powershell to emit raw ESC/BEL bytes.
+            r#"powershell -NoProfile -Command "[Console]::Write([string][char]27 + ']7;file://myhost/home/alice/proj' + [string][char]7)""#
+                .to_string()
+        }
+        #[cfg(not(windows))]
+        {
+            r#"printf '\033]7;file://myhost/home/alice/proj\007'"#.to_string()
+        }
+    };
+    let send = client
+        .call(
+            "pane.send",
+            json!({
+                "pane_id": pane.pane_id,
+                "text": format!("{osc7_command}\r"),
+                "literal": true
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("pane.send");
+    assert!(send.ok);
+
+    let expected_style = if cfg!(windows) {
+        json!("windows")
+    } else {
+        json!("posix")
+    };
+    let deadline = Instant::now() + Duration::from_secs(8);
+    let mut saw_payload = false;
+    while Instant::now() < deadline && !saw_payload {
+        if let Some(ev) = client.recv_event(Duration::from_millis(250)).expect("recv") {
+            assert_eq!(ev.event, "cwd_changed");
+            if ev.data["cwd"] == json!("/home/alice/proj") {
+                assert_eq!(ev.data["pane_id"], json!(pane.pane_id));
+                assert_eq!(ev.data["path_style"], expected_style);
+                // Local pane: no host mapping, but the key must be present.
+                assert!(ev.data.get("host_mapped_cwd").is_some());
+                assert_eq!(ev.data["host_mapped_cwd"], serde_json::Value::Null);
+                saw_payload = true;
+            }
+        }
+    }
+    assert!(
+        saw_payload,
+        "expected cwd_changed with cwd=/home/alice/proj, path_style, host_mapped_cwd"
+    );
+
+    // WSL mapping helper feeds the non-null half of the contract on every OS.
+    assert_eq!(
+        mica_mux::domain::wsl::wsl_posix_to_host_mapped_cwd("Ubuntu-24.04", "/home/alice/repo"),
+        Some(r"\\wsl.localhost\Ubuntu-24.04\home\alice\repo".to_string())
+    );
+
+    let _ = client.call(
+        "pane.close",
+        json!({ "pane_id": pane.pane_id }),
+        Duration::from_secs(3),
+    );
+    srv.shutdown();
 }
 
 #[test]
@@ -125,6 +375,7 @@ fn headless_spawn_injects_non_overridable_mica_pane_id_and_supports_metadata_cru
     let ep = unique_endpoint("spawn");
     let mut srv = server::start(MuxConfig {
         endpoint: ep.clone(),
+        discover_wsl: false,
         idle_grace: Duration::from_secs(30),
         ..MuxConfig::default()
     })
