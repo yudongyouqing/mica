@@ -207,6 +207,8 @@ unsafe fn build_mux_pane_state(
         term,
         pane_id,
         mux_backed: true,
+        domain_id: attached.info.domain_id.clone(),
+        domain_kind: attached.info.domain_kind,
         initial_cwd: attached.info.cwd.clone(),
         extra_env: BTreeMap::new(),
         badge: attached.info.badge.clone(),

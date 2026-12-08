@@ -390,6 +390,8 @@ pub(crate) struct Terminal<R = DwriteRouter> {
     term: Surface,
     pane_id: u64,
     mux_backed: bool,
+    domain_id: String,
+    domain_kind: mica_mux::protocol::MicaDomainKind,
     initial_cwd: Option<String>,
     extra_env: std::collections::BTreeMap<String, String>,
     badge: Option<mica_core::ipc::PaneBadge>,
