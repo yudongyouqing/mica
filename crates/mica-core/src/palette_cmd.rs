@@ -8,6 +8,7 @@ use crate::keymap::{Action, Keymap};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PaletteCategory {
     Action,
+    Domain,
     Session,
     Profile,
     Theme,
@@ -17,6 +18,7 @@ impl PaletteCategory {
     pub const fn tag(self) -> &'static str {
         match self {
             Self::Action => "Action",
+            Self::Domain => "Domain",
             Self::Session => "Session",
             Self::Profile => "Profile",
             Self::Theme => "Theme",
@@ -26,6 +28,7 @@ impl PaletteCategory {
     const fn base_priority(self) -> i32 {
         match self {
             Self::Action => 30,
+            Self::Domain => 25,
             Self::Session => 20,
             Self::Profile => 10,
             Self::Theme => 0,
@@ -41,6 +44,8 @@ pub enum PaletteTarget {
         pane_id: Option<u64>,
     },
     FocusMuxPane(u64),
+    OpenDomain(String),
+    ReconnectDomain(String),
     OpenProfile(String),
     ApplyTheme(String),
 }
