@@ -39,6 +39,30 @@ pub struct LocatedEvent {
     pub event: SidecarEvent,
 }
 
+/// OSC 9 / OSC 777 notification source (#195).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OscNotificationSource {
+    Osc9,
+    Osc777,
+}
+
+impl OscNotificationSource {
+    pub const fn wire_str(self) -> &'static str {
+        match self {
+            Self::Osc9 => "osc9",
+            Self::Osc777 => "osc777",
+        }
+    }
+}
+
+/// Structured terminal notification parsed from `OSC 9;...` or `OSC 777;notify;title;body` (#195).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OscNotification {
+    pub title: String,
+    pub body: String,
+    pub source: OscNotificationSource,
+}
+
 /// 旁路识别的事件种类。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidecarEvent {
@@ -50,6 +74,8 @@ pub enum SidecarEvent {
     Cwd(String),
     /// OSC 133 标记(prompt/cmd/output/end)
     Mark(ShellMark),
+    /// OSC 9 / OSC 777 通知(显式跳过 `OSC 9;4;...` 进度条,预留给 P1 #199)
+    Notification(OscNotification),
 }
 
 /// OSC 133 的 A/B/C/D 语义(prompt/cmd/output/end)。
@@ -126,15 +152,79 @@ impl alacritty_terminal::vte::Perform for SidecarRecord {
                 _ => return, // 未知标记丢弃(D30:非法参数丢弃)
             };
             self.events.push(SidecarEvent::Mark(mark));
+            return;
+        }
+        // OSC 9 ; <body>:通知(显式跳过 `OSC 9;4;...` ConEmu/WT 进度条,预留给 P1 #199)
+        if params.first().is_some_and(|p| *p == b"9") {
+            if params.get(1).is_some_and(|p| *p == b"4") {
+                return;
+            }
+            let body: String = params[1..]
+                .iter()
+                .filter_map(|p| std::str::from_utf8(p).ok())
+                .collect::<Vec<_>>()
+                .join(";")
+                .trim()
+                .chars()
+                .take(256)
+                .collect();
+            if !body.is_empty() {
+                self.events
+                    .push(SidecarEvent::Notification(OscNotification {
+                        title: String::new(),
+                        body,
+                        source: OscNotificationSource::Osc9,
+                    }));
+            }
+            return;
+        }
+        // OSC 777 ; notify ; <title> ; <body>
+        if params.first().is_some_and(|p| *p == b"777")
+            && params
+                .get(1)
+                .is_some_and(|p| p.eq_ignore_ascii_case(b"notify"))
+        {
+            let title: String = params
+                .get(2)
+                .and_then(|p| std::str::from_utf8(p).ok())
+                .unwrap_or("")
+                .trim()
+                .chars()
+                .take(128)
+                .collect();
+            let body: String = if params.len() > 3 {
+                params[3..]
+                    .iter()
+                    .filter_map(|p| std::str::from_utf8(p).ok())
+                    .collect::<Vec<_>>()
+                    .join(";")
+                    .trim()
+                    .chars()
+                    .take(256)
+                    .collect()
+            } else {
+                String::new()
+            };
+            if !title.is_empty() || !body.is_empty() {
+                self.events
+                    .push(SidecarEvent::Notification(OscNotification {
+                        title,
+                        body,
+                        source: OscNotificationSource::Osc777,
+                    }));
+            }
         }
     }
 }
 
-/// 候选判定:块内出现这三个前缀之一(或其块尾截断形)才深跑。
+/// 候选判定:块内出现这几个前缀之一(或其块尾截断形)才深跑。
 const CSI_START: &[u8] = b"\x1b[?2026";
 const OSC_START: &[u8] = b"\x1b]133;";
 /// OSC 7 needle(2026-10-07):cwd 广播,新标签继承的数据源
 const OSC7_START: &[u8] = b"\x1b]7;";
+/// OSC 9 / OSC 777 通知前缀(#195)
+const OSC9_START: &[u8] = b"\x1b]9;";
+const OSC777_START: &[u8] = b"\x1b]777;";
 /// carry 判定:块尾若是这些 needle 的严格前缀(含 `\x1b[?2026` 整体——
 /// 终结符 h/l 在下一块),续到下块再判。
 const CSI_CARRY: [&[u8]; 2] = [b"\x1b[?2026h", b"\x1b[?2026l"];
@@ -339,6 +429,8 @@ impl SidecarParser {
                 || (CSI_START.starts_with(suffix) && CSI_START.len() > k)
                 || (OSC_START.starts_with(suffix) && OSC_START.len() > k)
                 || (OSC7_START.starts_with(suffix) && OSC7_START.len() > k)
+                || (OSC9_START.starts_with(suffix) && OSC9_START.len() > k)
+                || (OSC777_START.starts_with(suffix) && OSC777_START.len() > k)
             {
                 self.carry = suffix.to_vec();
                 return;
@@ -415,9 +507,18 @@ fn classify_candidate(tail: &[u8]) -> (bool, bool) {
                 }
             }
             (b']', b'7') => {
-                if tail.starts_with(OSC7_START) {
+                if tail.starts_with(OSC7_START) || tail.starts_with(OSC777_START) {
                     (true, false)
-                } else if OSC7_START.starts_with(tail) {
+                } else if OSC7_START.starts_with(tail) || OSC777_START.starts_with(tail) {
+                    (true, true)
+                } else {
+                    (false, false)
+                }
+            }
+            (b']', b'9') => {
+                if tail.starts_with(OSC9_START) {
+                    (true, false)
+                } else if OSC9_START.starts_with(tail) {
                     (true, true)
                 } else {
                     (false, false)
@@ -436,7 +537,10 @@ fn seq_end_info(window: &[u8], start: usize) -> (usize, bool) {
     if tail.starts_with(CSI_START) {
         return ((start + CSI_START.len() + 1).min(window.len()), false);
     }
-    let is_full_osc = tail.starts_with(OSC_START) || tail.starts_with(OSC7_START);
+    let is_full_osc = tail.starts_with(OSC_START)
+        || tail.starts_with(OSC7_START)
+        || tail.starts_with(OSC9_START)
+        || tail.starts_with(OSC777_START);
     for (k, &b) in tail.iter().enumerate().skip(1) {
         if b == 0x07 {
             return ((start + k + 1).min(window.len()), false);
@@ -695,6 +799,36 @@ mod tests {
             &input[..e.events[1].offset],
             b"ab\x1b[?2026hmiddle\x1b[?2026l"
         );
+    }
+
+    #[test]
+    fn osc9_and_osc777_parse_and_skip_osc9_4_progress_with_1b_split_invariance() {
+        let stream =
+            b"hi\x1b]9;Build ready\x07\x1b]9;4;1;65\x07\x1b]777;notify;Agent;Need approval\x1b\\ok";
+        let whole = kinds(&scan(stream));
+        assert_eq!(
+            whole,
+            vec![
+                SidecarEvent::Notification(OscNotification {
+                    title: String::new(),
+                    body: "Build ready".into(),
+                    source: OscNotificationSource::Osc9,
+                }),
+                SidecarEvent::Notification(OscNotification {
+                    title: "Agent".into(),
+                    body: "Need approval".into(),
+                    source: OscNotificationSource::Osc777,
+                }),
+            ]
+        );
+
+        // 1-byte chunk-split invariance
+        let mut p = SidecarParser::new();
+        let mut by_byte = Vec::new();
+        for b in stream {
+            by_byte.extend(kinds(&p.scan(&[*b])));
+        }
+        assert_eq!(by_byte, whole);
     }
 
     #[test]

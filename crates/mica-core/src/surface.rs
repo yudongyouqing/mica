@@ -222,6 +222,7 @@ pub struct Surface {
     /// Keep byte-stream order even when a command and its next prompt arrive
     /// together. This queue is independent of persistent scrollback row marks.
     pending_shell_marks: std::collections::VecDeque<crate::protocol::sidecar::ShellMark>,
+    pending_notifications: std::collections::VecDeque<crate::protocol::sidecar::OscNotification>,
     shell_mark_overflow: bool,
     /// jump 锚(D37):上次 jump_prompt 的目标(行 + 单调 epoch);手动滚动即重置。
     jump_ref: Option<(i32, i64)>,
@@ -279,6 +280,7 @@ impl Surface {
             sync_output: false,
             marks: Vec::new(),
             pending_shell_marks: std::collections::VecDeque::new(),
+            pending_notifications: std::collections::VecDeque::new(),
             shell_mark_overflow: false,
             jump_ref: None,
             evicted_lines: 0,
@@ -386,6 +388,12 @@ impl Surface {
                         self.marks.drain(..overflow);
                     }
                 }
+                SidecarEvent::Notification(notif) => {
+                    if self.pending_notifications.len() >= 64 {
+                        self.pending_notifications.pop_front();
+                    }
+                    self.pending_notifications.push_back(notif.clone());
+                }
             }
         }
         self.advance_tracked(&bytes[last..]);
@@ -436,6 +444,11 @@ impl Surface {
     /// Drain newly received OSC 133 transitions once, in byte-stream order.
     pub fn take_shell_mark_events(&mut self) -> Vec<crate::protocol::sidecar::ShellMark> {
         self.pending_shell_marks.drain(..).collect()
+    }
+
+    /// Drain newly received OSC 9 / OSC 777 notifications once, in stream order (#195).
+    pub fn take_notifications(&mut self) -> Vec<crate::protocol::sidecar::OscNotification> {
+        self.pending_notifications.drain(..).collect()
     }
 
     /// A bounded producer queue can lose transitions before a subscriber queue

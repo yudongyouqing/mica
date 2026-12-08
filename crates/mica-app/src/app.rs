@@ -1055,7 +1055,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             let mods = current_mods();
-            // pane 命中(T7):点中的 pane 聚焦,坐标换算到该 pane 原点
+            // pane 命中(T7):点中的 pane 聚焦,坐标换算到该 pane 原点;若点在 22px 多 pane 顶条上则仅聚焦不启选区
             let rects = active_pane_rects();
             let hit = rects.iter().find(|(_, r)| {
                 (px as f32) >= r.x
@@ -1063,6 +1063,33 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     && (py as f32) >= r.y
                     && (py as f32) < r.y + r.h
             });
+            if hit.is_none() {
+                let raw_rects = active_pane_raw_rects();
+                if let Some((pid, _)) = raw_rects.iter().find(|(_, r)| {
+                    (px as f32) >= r.x
+                        && (px as f32) < r.x + r.w
+                        && (py as f32) >= r.y
+                        && (py as f32) < r.y + r.h
+                }) {
+                    TABS.with(|tabs| {
+                        let mut guard = tabs.borrow_mut();
+                        if let Some(tab) = guard.get_mut(ACTIVE.get())
+                            && let Some(pos) = tab.panes.iter().position(|p| p.id == *pid)
+                            && pos != tab.focused
+                        {
+                            tab.focused = pos;
+                            if let Some(t) = tab.active_pane() {
+                                window_ipc::clear_attention(t);
+                            }
+                            for p in tab.panes.iter_mut() {
+                                p.terminal.force_full = true;
+                            }
+                        }
+                    });
+                    draw_frame();
+                    return LRESULT(0);
+                }
+            }
             if let Some((pid, r)) = hit {
                 TABS.with(|tabs| {
                     let mut guard = tabs.borrow_mut();

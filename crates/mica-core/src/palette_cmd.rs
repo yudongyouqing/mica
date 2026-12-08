@@ -270,6 +270,12 @@ pub fn builtin_action_entries(km: &Keymap) -> Vec<PaletteEntry> {
             Action::JumpNextPrompt,
             km,
         ),
+        PaletteEntry::action(
+            "Jump to Next Attention",
+            "notification alert badge",
+            Action::JumpNextAttention,
+            km,
+        ),
         PaletteEntry::action("Scroll to Top", "history home", Action::ScrollTop, km),
         PaletteEntry::action("Scroll to Bottom", "history end", Action::ScrollBottom, km),
     ]

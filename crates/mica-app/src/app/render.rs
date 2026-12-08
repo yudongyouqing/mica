@@ -271,11 +271,33 @@ pub(super) fn draw_frame() {
                 }
             });
         }
+        let attention_count: usize = guard
+            .iter()
+            .flat_map(|tab| tab.panes.iter())
+            .filter(|pane| {
+                pane.terminal
+                    .badge
+                    .as_ref()
+                    .is_some_and(|b| b.state == mica_core::ipc::BadgeState::Attention)
+            })
+            .count();
         STRIP_EXTRAS_BUF.with(|buf| {
             let mut ex = buf.borrow_mut();
             ex.tab_colors.clear();
             ex.tab_colors.extend(guard.iter().map(|tab| tab.color));
             super::strip::fill_tab_badges(&guard, &mut ex.tab_badges);
+            ex.attention_count = attention_count;
+            let want_domain = mux_bridge::is_attached().then_some("local · mux");
+            match (&mut ex.domain_label, want_domain) {
+                (Some(dst), Some(src)) => {
+                    if dst.as_str() != src {
+                        dst.clear();
+                        dst.push_str(src);
+                    }
+                }
+                (slot, Some(src)) => *slot = Some(src.to_owned()),
+                (slot, None) => *slot = None,
+            }
         });
         // 标签悬停 tooltip 文案:每帧现算(pane 徽标备注即时反映,清空
         // 即回纯标题);记录时的标签总数不符(建/关标签挪动下标)即不画
@@ -337,11 +359,61 @@ pub(super) fn draw_frame() {
         let area = terminal_area(area_w, area_h + sh, sh);
         let divider_width = DPI_SCALE.with(std::cell::Cell::get).round().max(1.0);
         let pane_zoomed = active.layout.is_zoomed();
-        let (rects, dividers) = active
+        let header_h = pane_header_height(active.panes.len(), pane_zoomed);
+        let (raw_rects, dividers) = active
             .layout
             .effective_rects_and_dividers(area, divider_width);
+        let rects: Vec<(u64, Rect)> = raw_rects
+            .iter()
+            .map(|(id, r)| (*id, pane_content_rect(*r, header_h)))
+            .collect();
         let focused_pane_id = active.active_pane_id().unwrap_or(0);
         let unfocused_opacity = UNFOCUSED_SPLIT_OPACITY.with(std::cell::Cell::get);
+        let pane_headers: Vec<(
+            Rect,
+            String,
+            mica_core::ipc::BadgeState,
+            Option<String>,
+            bool,
+        )> = if header_h > 0.0 {
+            active
+                .panes
+                .iter()
+                .filter_map(|pane| {
+                    let (_, raw) = raw_rects.iter().find(|(id, _)| *id == pane.id)?;
+                    let title = pane
+                        .terminal
+                        .observed_title
+                        .trim()
+                        .chars()
+                        .next()
+                        .map(|_| pane.terminal.observed_title.clone())
+                        .or_else(|| {
+                            pane.terminal
+                                .term
+                                .cwd()
+                                .and_then(|c| c.rsplit(['\\', '/']).find(|s| !s.is_empty()))
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_else(|| pane.terminal.shell.clone());
+                    let (badge, badge_text) = pane
+                        .terminal
+                        .badge
+                        .as_ref()
+                        .map(|b| (b.state, b.text.clone()))
+                        .unwrap_or((mica_core::ipc::BadgeState::None, None));
+                    Some((
+                        Rect::new(raw.x, raw.y, raw.w, header_h.min(raw.h)),
+                        title,
+                        badge,
+                        badge_text,
+                        pane.id == focused_pane_id,
+                    ))
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         // T05 分批绘制:每 pane 一批(自己的图集 + scissor 到 pane 矩形),
         // strip/搜索 overlay 是焦点图集的独立批(pane 区外,无 scissor)。
@@ -550,17 +622,22 @@ pub(super) fn draw_frame() {
                 .into_iter()
                 .map(|r| mica_render::frame::CellInstance::solid(r.x, r.y, r.w, r.h, line, line)),
         );
-        if rects.len() > 1
-            && let Some((_, rect)) = rects.iter().find(|(id, _)| *id == focused_pane_id)
-        {
-            let ink = mica_render::frame::CellInstance::pack_rgb([fg.r, fg.g, fg.b]);
-            strip_buf.push(mica_render::frame::CellInstance::solid(
-                rect.x,
-                rect.y,
-                (2.0 * sm.k).min(rect.w),
-                t.metrics.line_height.min(rect.h),
-                ink,
-                ink,
+        for (hr, htitle, hbadge, htext, hfocused) in &pane_headers {
+            strip_buf.extend(mica_render::frame::build_pane_header(
+                hr.x,
+                hr.y,
+                hr.w,
+                hr.h,
+                sm.k,
+                &t.palette,
+                strip_r,
+                &ui_m,
+                &mica_render::frame::PaneHeaderView {
+                    title: htitle.as_str(),
+                    badge: *hbadge,
+                    badge_text: htext.as_deref(),
+                    focused: *hfocused,
+                },
             ));
         }
         let atlas_key = {

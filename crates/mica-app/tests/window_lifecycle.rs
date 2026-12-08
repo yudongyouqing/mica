@@ -560,8 +560,8 @@ fn configured_command_reaches_tabs_splits_windows_and_quick_terminal() {
     );
     let split = query_grid(0, "split-reloaded");
     assert!(
-        split.0 <= active.0 / 2 + 1 && split.1 == active.1,
-        "inactive split pane must use its layout, got {split:?}, full grid {active:?}"
+        split.0 <= active.0 / 2 + 1 && split.1 < active.1 && split.1 + 2 >= active.1,
+        "inactive split pane must use its layout + 22px split header, got {split:?}, full grid {active:?}"
     );
     // Real native resize follows the same layout calculation for background tabs.
     let mut rect = RECT::default();
@@ -582,7 +582,10 @@ fn configured_command_reaches_tabs_splits_windows_and_quick_terminal() {
     let active = query_grid(2, "active-resized");
     assert_eq!(query_grid(1, "background-resized"), active);
     let split = query_grid(0, "split-resized");
-    assert!(split.0 <= active.0 / 2 + 1 && split.1 == active.1);
+    assert!(
+        split.0 <= active.0 / 2 + 1 && split.1 < active.1 && split.1 + 2 >= active.1,
+        "resized inactive split pane must keep its layout + 22px split header, got {split:?}, full grid {active:?}"
+    );
 
     // Appearance reload on a minimized HWND must keep background PTYs at the
     // cached real viewport, not resize them to Windows' icon client rectangle.
