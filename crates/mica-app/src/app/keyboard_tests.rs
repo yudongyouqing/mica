@@ -174,6 +174,7 @@ impl MainFixture {
                 panes: vec![pane],
                 layout: mica_core::layout::TabLayout::leaf(id),
                 focused: 0,
+                broadcast: mica_core::broadcast::BroadcastState::default(),
             }]
         });
         let original_proc =

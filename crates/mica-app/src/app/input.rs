@@ -37,6 +37,11 @@ pub(super) fn paste_text(t: &mut Terminal, text: &str) {
     }
 }
 
+/// 粘贴文本到当前标签(广播态下按每个目标 pane 各自的 `bracketed_paste_active()` 独立包裹)。
+pub(super) fn paste_text_to_tab(tab: &mut TabState, text: &str) {
+    tab.for_each_input_target(|t| paste_text(t, text));
+}
+
 /// 当前可整体接收的粘贴容量(与 stage_into 容量规则同源)。
 fn paste_capacity(t: &Terminal) -> usize {
     if t.input_stage.is_empty() {
@@ -439,83 +444,89 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     let mut break_pane = false;
     let mut toggle_palette = false;
     let mut jump_attention = false;
+    let mut toggle_broadcast = false;
     TABS.with(|cell| {
         let mut tabs = cell.borrow_mut();
         let tab_count = tabs.len();
-        if let Some(t) = tabs.get_mut(ACTIVE.get()).and_then(|tab| tab.active_pane()) {
-            match action {
-                Action::Copy => {
-                    if let Some(text) = t.term.selection_text() {
-                        clipboard::set_text(&text);
-                        t.term.selection_clear();
+        if let Some(tab) = tabs.get_mut(ACTIVE.get()) {
+            if matches!(action, Action::Paste) {
+                if let Some(text) = clipboard::get_text() {
+                    paste_text_to_tab(tab, &text);
+                }
+                return;
+            }
+            if let Some(t) = tab.active_pane() {
+                match action {
+                    Action::Copy => {
+                        if let Some(text) = t.term.selection_text() {
+                            clipboard::set_text(&text);
+                            t.term.selection_clear();
+                            t.force_full = true;
+                            need_draw = true;
+                        }
+                    }
+                    Action::Paste => unreachable!("handled above"),
+                    Action::ScrollLine(n) => {
+                        t.term.scroll_display(ScrollCommand::Delta(n));
                         t.force_full = true;
                         need_draw = true;
                     }
-                }
-                Action::Paste => {
-                    if let Some(text) = clipboard::get_text() {
-                        paste_text(t, &text);
+                    Action::RestartPane => restart = true, // 延迟:with 块内再借 TABS 会双借 panic
+                    Action::SearchScrollback => search_toggle = !search_toggle,
+                    Action::ToggleBackgroundOpacity => toggle_opacity = true,
+                    Action::ReopenTab => reopen_tab = true,
+                    Action::RenameTab => rename_tab = true,
+                    Action::WriteScrollback => write_scrollback = true,
+                    Action::NewWindow => new_window = true,
+                    Action::JumpPrevPrompt | Action::JumpNextPrompt => {
+                        if t.term.jump_prompt(matches!(action, Action::JumpNextPrompt)) {
+                            t.force_full = true;
+                            need_draw = true;
+                        }
                     }
-                }
-                Action::ScrollLine(n) => {
-                    t.term.scroll_display(ScrollCommand::Delta(n));
-                    t.force_full = true;
-                    need_draw = true;
-                }
-                Action::RestartPane => restart = true, // 延迟:with 块内再借 TABS 会双借 panic
-                Action::SearchScrollback => search_toggle = !search_toggle,
-                Action::ToggleBackgroundOpacity => toggle_opacity = true,
-                Action::ReopenTab => reopen_tab = true,
-                Action::RenameTab => rename_tab = true,
-                Action::WriteScrollback => write_scrollback = true,
-                Action::NewWindow => new_window = true,
-                Action::JumpPrevPrompt | Action::JumpNextPrompt => {
-                    if t.term.jump_prompt(matches!(action, Action::JumpNextPrompt)) {
+                    Action::ScrollPage(n) => {
+                        let rows = t.rows as i32;
+                        t.term.scroll_display(ScrollCommand::Delta(n * rows));
                         t.force_full = true;
                         need_draw = true;
                     }
+                    Action::ScrollTop => {
+                        t.term.scroll_display(ScrollCommand::Top);
+                        t.force_full = true;
+                        need_draw = true;
+                    }
+                    Action::ScrollBottom => {
+                        t.term.scroll_display(ScrollCommand::Bottom);
+                        t.force_full = true;
+                        need_draw = true;
+                    }
+                    // 标签操作这里只标记,段外执行(避免嵌套借 TABS)
+                    Action::NewTab => new_tab = true,
+                    Action::CloseTab => close_idx = Some(ACTIVE.get()),
+                    Action::NextTab => {
+                        let n = tab_count;
+                        next_idx = Some((ACTIVE.get() + 1) % n.max(1));
+                    }
+                    Action::PrevTab => {
+                        let n = tab_count;
+                        next_idx = Some((ACTIVE.get() + n.saturating_sub(1)) % n.max(1));
+                    }
+                    Action::GotoTab(n) => goto_idx = Some((n as usize).saturating_sub(1)),
+                    // 分屏动作需要 tab 级(layout/panes)与新建 pty(段外做,
+                    // 避免 TABS 借用嵌套);方向信息带出去
+                    Action::SplitRight => split = Some(mica_core::layout::SplitDir::Horizontal),
+                    Action::SplitDown => split = Some(mica_core::layout::SplitDir::Vertical),
+                    Action::ClosePane => close_pane = true,
+                    Action::FocusNeighbor(dir) => focus_dir = Some(dir),
+                    Action::TogglePaneZoom => toggle_zoom = true,
+                    Action::ResizePane(dir) => resize_dir = Some(dir),
+                    Action::EqualizeSplits => equalize_splits = true,
+                    Action::SwapPaneNext => swap_pane_next = true,
+                    Action::BreakPaneToTab => break_pane = true,
+                    Action::CommandPalette => toggle_palette = true,
+                    Action::JumpNextAttention => jump_attention = true,
+                    Action::ToggleBroadcast => toggle_broadcast = true,
                 }
-                Action::ScrollPage(n) => {
-                    let rows = t.rows as i32;
-                    t.term.scroll_display(ScrollCommand::Delta(n * rows));
-                    t.force_full = true;
-                    need_draw = true;
-                }
-                Action::ScrollTop => {
-                    t.term.scroll_display(ScrollCommand::Top);
-                    t.force_full = true;
-                    need_draw = true;
-                }
-                Action::ScrollBottom => {
-                    t.term.scroll_display(ScrollCommand::Bottom);
-                    t.force_full = true;
-                    need_draw = true;
-                }
-                // 标签操作这里只标记,段外执行(避免嵌套借 TABS)
-                Action::NewTab => new_tab = true,
-                Action::CloseTab => close_idx = Some(ACTIVE.get()),
-                Action::NextTab => {
-                    let n = tab_count;
-                    next_idx = Some((ACTIVE.get() + 1) % n.max(1));
-                }
-                Action::PrevTab => {
-                    let n = tab_count;
-                    next_idx = Some((ACTIVE.get() + n.saturating_sub(1)) % n.max(1));
-                }
-                Action::GotoTab(n) => goto_idx = Some((n as usize).saturating_sub(1)),
-                // 分屏动作需要 tab 级(layout/panes)与新建 pty(段外做,
-                // 避免 TABS 借用嵌套);方向信息带出去
-                Action::SplitRight => split = Some(mica_core::layout::SplitDir::Horizontal),
-                Action::SplitDown => split = Some(mica_core::layout::SplitDir::Vertical),
-                Action::ClosePane => close_pane = true,
-                Action::FocusNeighbor(dir) => focus_dir = Some(dir),
-                Action::TogglePaneZoom => toggle_zoom = true,
-                Action::ResizePane(dir) => resize_dir = Some(dir),
-                Action::EqualizeSplits => equalize_splits = true,
-                Action::SwapPaneNext => swap_pane_next = true,
-                Action::BreakPaneToTab => break_pane = true,
-                Action::CommandPalette => toggle_palette = true,
-                Action::JumpNextAttention => jump_attention = true,
             }
         }
     });
@@ -555,6 +566,7 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
                 panes: vec![pane],
                 layout: mica_core::layout::TabLayout::leaf(pane_id),
                 focused: 0,
+                broadcast: mica_core::broadcast::BroadcastState::default(),
             };
             let pty_buf = Arc::clone(&tab.panes[0].terminal.pty_buf);
             let fwd_epoch = tab.panes[0].terminal.session_gen;
@@ -692,6 +704,9 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     }
     if jump_attention {
         let _ = jump_next_attention();
+    }
+    if toggle_broadcast {
+        toggle_broadcast_input();
     }
     if let Some(idx) = close_idx {
         close_tab(idx);

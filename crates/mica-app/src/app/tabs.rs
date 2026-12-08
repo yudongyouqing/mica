@@ -518,6 +518,7 @@ pub(super) fn break_active_pane_to_tab() -> Option<(u64, usize)> {
         let pos = tab.panes.iter().position(|p| p.id == pid)?;
         let mut pane = tab.panes.remove(pos);
         tab.focused = tab.focused.min(tab.panes.len().saturating_sub(1));
+        tab.prune_broadcast_after_close();
         for p in tab.panes.iter_mut() {
             p.terminal.force_full = true;
         }
@@ -534,6 +535,7 @@ pub(super) fn break_active_pane_to_tab() -> Option<(u64, usize)> {
             layout: mica_core::layout::TabLayout::leaf(pane.id),
             panes: vec![pane],
             focused: 0,
+            broadcast: mica_core::broadcast::BroadcastState::default(),
         };
         let new_idx = active_idx + 1;
         guard.insert(new_idx, new_tab);
@@ -666,6 +668,24 @@ pub(super) fn jump_next_attention() -> bool {
     true
 }
 
+/// 开关当前标签多窗格同步广播输入(`Ctrl+Alt+B`, #193)。
+pub(super) fn toggle_broadcast_input() {
+    let changed = TABS.with(|tabs| {
+        let mut guard = tabs.borrow_mut();
+        let Some(tab) = guard.get_mut(ACTIVE.get()) else {
+            return false;
+        };
+        tab.broadcast.toggle();
+        for p in tab.panes.iter_mut() {
+            p.terminal.force_full = true;
+        }
+        true
+    });
+    if changed {
+        draw_frame();
+    }
+}
+
 /// 关闭焦点 pane:树塌缩 + pty Drop;最后一个 pane = 关标签。
 pub(super) fn close_pane_action() {
     let mut close_tab_idx: Option<usize> = None;
@@ -690,6 +710,7 @@ pub(super) fn close_pane_action() {
             lifecycle::close_terminal(removed.terminal);
         }
         tab.focused = tab.focused.min(tab.panes.len() - 1);
+        tab.prune_broadcast_after_close();
         for p in tab.panes.iter_mut() {
             p.terminal.force_full = true;
         }
@@ -1155,6 +1176,7 @@ unsafe fn install_tab(
         panes: vec![pane],
         layout: mica_core::layout::TabLayout::leaf(pane_id),
         focused: 0,
+        broadcast: mica_core::broadcast::BroadcastState::default(),
     };
     let id = tab.panes[0].id;
     let pty_buf = Arc::clone(&tab.panes[0].terminal.pty_buf);

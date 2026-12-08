@@ -21,12 +21,12 @@ use crate::gui_proto::{
 };
 use crate::protocol::{
     DomainReconnectParams, EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams,
-    MicaDomainCapabilities, MicaDomainInfo, MicaDomainKind, MicaDomainState, MicaPaneInfo,
-    MicaPaneOwner, MicaPathStyle, MicaProgressKind, MicaProgressState, PROTOCOL_VERSION,
-    PaneCloseParams, PaneCloseReason, PaneFocusParams, PaneListParams, PaneReadParams,
-    PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams, RpcEvent, RpcRequest,
-    RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams, ShutdownParams, SpawnMode,
-    SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
+    MAX_BROADCAST_PANES, MicaDomainCapabilities, MicaDomainInfo, MicaDomainKind, MicaDomainState,
+    MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressKind, MicaProgressState,
+    PROTOCOL_VERSION, PaneBroadcastSendParams, PaneCloseParams, PaneCloseReason, PaneFocusParams,
+    PaneListParams, PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams,
+    RpcEvent, RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams,
+    ShutdownParams, SpawnMode, SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
 };
 use crate::screen::ScreenSubState;
 use crate::snapshot::{self, SessionSnapshot};
@@ -1431,6 +1431,7 @@ fn handle_request(
         "pane.focus" => handle_pane_focus(req, state),
         "pane.close" => handle_pane_close(req, state),
         "pane.send" => handle_pane_send(req, state),
+        "pane.broadcast_send" => handle_pane_broadcast_send(req, state),
         "pane.signal" => handle_pane_signal(req, state),
         "pane.read" => handle_pane_read(req, state),
         "pane.subscribe_screen" => handle_subscribe_screen(client_id, req, state, client_tx),
@@ -3344,35 +3345,98 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
     RpcResponse::ok(req.id, serde_json::json!({ "pane_id": params.pane_id }))
 }
 
+/// Shared `pane.send` delivery core (#193): encodes the payload (CLI escape
+/// expansion, or bracketed-paste wrapping for literal text when the pane has
+/// the mode active) and writes it to the pane backend. Returns bytes written;
+/// errors carry an `err_code`-compatible slug plus a human message.
+fn deliver_text_to_pane(
+    state: &Arc<Mutex<ServerState>>,
+    pane_id: u64,
+    text: &str,
+    literal: bool,
+) -> Result<usize, (String, String)> {
+    let payload = if literal {
+        text.as_bytes().to_vec()
+    } else {
+        mica_core::ipc::unescape_send(text)
+    };
+    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(pane) = guard.panes.get(&pane_id) else {
+        return Err((err_code::BAD_TARGET.into(), "pane not found".into()));
+    };
+    let to_write = if pane.surface.bracketed_paste_active() && literal {
+        [b"\x1b[200~".as_slice(), &payload, b"\x1b[201~"].concat()
+    } else {
+        payload
+    };
+    match pane.backend.write_bytes(&to_write) {
+        Ok(()) => Ok(to_write.len()),
+        Err(e) => Err((
+            err_code::BAD_TARGET.into(),
+            format!("pty write failed: {e}"),
+        )),
+    }
+}
+
 fn handle_pane_send(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
     let params: PaneSendParams = match serde_json::from_value(req.params) {
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    let payload = if params.literal {
-        params.text.into_bytes()
-    } else {
-        mica_core::ipc::unescape_send(&params.text)
+    match deliver_text_to_pane(state, params.pane_id, &params.text, params.literal) {
+        Ok(bytes) => RpcResponse::ok(
+            req.id,
+            serde_json::json!({ "pane_id": params.pane_id, "bytes": bytes }),
+        ),
+        Err((code, message)) => RpcResponse::err(req.id, &code, message),
+    }
+}
+
+/// `pane.broadcast_send` (#193): atomically fan one input payload out to
+/// multiple panes. Returns `ok` with per-pane `sent` / `failed` lists even on
+/// partial failure; `invalid_params` is reserved for malformed requests.
+fn handle_pane_broadcast_send(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
+    let params: PaneBroadcastSendParams = match serde_json::from_value(req.params) {
+        Ok(p) => p,
+        Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pane) = guard.panes.get(&params.pane_id) else {
-        return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
-    };
-    let to_write = if pane.surface.bracketed_paste_active() && params.literal {
-        [b"\x1b[200~".as_slice(), &payload, b"\x1b[201~"].concat()
-    } else {
-        payload
-    };
-    if let Err(e) = pane.backend.write_bytes(&to_write) {
+    if params.pane_ids.is_empty() {
         return RpcResponse::err(
             req.id,
-            err_code::BAD_TARGET,
-            format!("pty write failed: {e}"),
+            err_code::INVALID_PARAMS,
+            "pane_ids must contain at least one pane id",
         );
+    }
+    if params.pane_ids.len() > MAX_BROADCAST_PANES {
+        return RpcResponse::err(
+            req.id,
+            err_code::INVALID_PARAMS,
+            format!("pane_ids exceeds MAX_BROADCAST_PANES ({MAX_BROADCAST_PANES})"),
+        );
+    }
+    // Deduplicate preserving first-seen order.
+    let mut seen = HashSet::new();
+    let pane_ids: Vec<u64> = params
+        .pane_ids
+        .into_iter()
+        .filter(|id| seen.insert(*id))
+        .collect();
+
+    let mut sent: Vec<u64> = Vec::with_capacity(pane_ids.len());
+    let mut failed: Vec<serde_json::Value> = Vec::new();
+    for pane_id in pane_ids {
+        match deliver_text_to_pane(state, pane_id, &params.text, params.literal) {
+            Ok(_) => sent.push(pane_id),
+            Err((code, message)) => failed.push(serde_json::json!({
+                "pane_id": pane_id,
+                "code": code,
+                "message": message,
+            })),
+        }
     }
     RpcResponse::ok(
         req.id,
-        serde_json::json!({ "pane_id": params.pane_id, "bytes": to_write.len() }),
+        serde_json::json!({ "sent": sent, "failed": failed }),
     )
 }
 

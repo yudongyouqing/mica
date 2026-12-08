@@ -664,6 +664,117 @@ fn subscribe_screen_streams_initial_full_and_throttled_live_frames() {
     srv.shutdown();
 }
 
+/// `pane.broadcast_send` (#193): rejects empty `pane_ids` with `invalid_params`,
+/// fans input out to every live target in one request (deduplicated, order kept),
+/// and reports per-pane `sent` / `failed` results instead of failing the batch.
+#[test]
+fn pane_broadcast_send_fans_out_and_reports_partial_failure() {
+    let ep = unique_endpoint("bcast");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("conflux", false).expect("hello").ok);
+
+    // Empty pane_ids is invalid_params — never a silent no-op.
+    let empty = client
+        .call(
+            "pane.broadcast_send",
+            json!({ "pane_ids": [], "text": "x\r", "literal": true }),
+            Duration::from_secs(3),
+        )
+        .expect("broadcast empty");
+    assert!(!empty.ok);
+    assert_eq!(
+        empty.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::INVALID_PARAMS)
+    );
+
+    // Two live interactive shells, each with a screen subscription.
+    let mut panes = Vec::new();
+    for _ in 0..2 {
+        let spawned = client
+            .call(
+                "pane.spawn",
+                json!({ "mode": "headless", "argv": interactive_shell_argv() }),
+                Duration::from_secs(5),
+            )
+            .expect("spawn shell");
+        assert!(spawned.ok, "spawn failed: {:?}", spawned.error);
+        let pane: MicaPaneInfo =
+            serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+        let sub = client
+            .call(
+                "pane.subscribe_screen",
+                json!({ "pane_id": pane.pane_id, "throttle_ms": 100 }),
+                Duration::from_secs(3),
+            )
+            .expect("subscribe_screen");
+        assert!(sub.ok, "subscribe_screen failed: {:?}", sub.error);
+        panes.push(pane);
+    }
+    let ghost_id = 4_242_424u64;
+
+    // pane 0 listed twice: `sent` must carry it exactly once (dedup, order kept).
+    let bcast = client
+        .call(
+            "pane.broadcast_send",
+            json!({
+                "pane_ids": [panes[0].pane_id, ghost_id, panes[1].pane_id, panes[0].pane_id],
+                "text": "echo BROADCAST_FANOUT_OK_9002\r",
+                "literal": true
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("pane.broadcast_send");
+    assert!(
+        bcast.ok,
+        "partial failure must still return ok: {:?}",
+        bcast.error
+    );
+    let result = bcast.result.expect("broadcast result");
+    assert_eq!(result["sent"], json!([panes[0].pane_id, panes[1].pane_id]));
+    let failed = result["failed"].as_array().expect("failed array");
+    assert_eq!(failed.len(), 1);
+    assert_eq!(failed[0]["pane_id"], json!(ghost_id));
+    assert_eq!(failed[0]["code"], json!(err_code::BAD_TARGET));
+
+    // Both live panes actually received the transmitted text (frames may arrive
+    // in either order across the two concurrent shells, so track both in one loop).
+    let expected: std::collections::HashSet<u64> = panes.iter().map(|p| p.pane_id).collect();
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::new();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && seen.len() < expected.len() {
+        if let Some(ev) = client.recv_event(Duration::from_millis(250)).expect("recv")
+            && ev.event == "screen_frame"
+            && let Ok(frame) = serde_json::from_value::<MicaScreenFrame>(ev.data)
+            && expected.contains(&frame.pane_id)
+            && frame.text.contains("BROADCAST_FANOUT_OK_9002")
+        {
+            seen.insert(frame.pane_id);
+        }
+    }
+    assert_eq!(
+        seen, expected,
+        "every broadcast target pane must receive the broadcast text"
+    );
+
+    for pane in &panes {
+        let _ = client.call(
+            "pane.close",
+            json!({ "pane_id": pane.pane_id }),
+            Duration::from_secs(3),
+        );
+    }
+    srv.shutdown();
+}
+
 /// OSC 9;4 emitted by a child process surfaces as `progress_changed` events with the
 /// #199 payload schema, and the final clear resets `pane.list` progress to null.
 #[test]

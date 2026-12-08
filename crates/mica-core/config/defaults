@@ -180,4 +180,5 @@ keybind = alt+shift+down = resize_pane_down
 keybind = ctrl+shift+e = equalize_splits
 keybind = ctrl+shift+p = command_palette
 keybind = ctrl+shift+u = jump_next_attention
+keybind = ctrl+alt+b = toggle_broadcast
 # Unbound actions available for custom bindings: scroll_line_up, scroll_line_down, swap_pane_next, break_pane_to_tab.

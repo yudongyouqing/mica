@@ -467,6 +467,8 @@ struct TabState<R = DwriteRouter> {
     layout: mica_core::layout::TabLayout,
     /// focused pane 在 panes 里的下标
     focused: usize,
+    /// #193 当前标签广播输入状态(默认关闭)
+    broadcast: mica_core::broadcast::BroadcastState,
 }
 
 /// 单个 pane:Terminal + 全局 pane id(转发线程 WPARAM 用)。
@@ -489,6 +491,37 @@ impl TabState {
     }
     fn pane_by_id(&mut self, id: u64) -> Option<&mut PaneState> {
         self.panes.iter_mut().find(|p| p.id == id)
+    }
+    fn live_pane_ids(&self) -> Vec<u64> {
+        self.panes.iter().map(|p| p.id).collect()
+    }
+    fn broadcast_target_ids(&self) -> Vec<u64> {
+        let live = self.live_pane_ids();
+        self.broadcast.target_panes(&live, self.active_pane_id())
+    }
+    fn broadcast_active_count(&self) -> usize {
+        let live = self.live_pane_ids();
+        self.broadcast.active_count(&live)
+    }
+    fn prune_broadcast_after_close(&mut self) {
+        let live = self.live_pane_ids();
+        self.broadcast.prune_after_close(&live);
+    }
+    /// Fan input out to every targeted pane (active pane only when broadcast is off,
+    /// or all broadcast targets in tab order when broadcast is enabled).
+    fn for_each_input_target(&mut self, mut f: impl FnMut(&mut Terminal)) {
+        if !self.broadcast.is_enabled() {
+            if let Some(t) = self.active_pane() {
+                f(t);
+            }
+            return;
+        }
+        let targets = self.broadcast_target_ids();
+        for id in targets {
+            if let Some(pane) = self.pane_by_id(id) {
+                f(&mut pane.terminal);
+            }
+        }
     }
 }
 
@@ -751,18 +784,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             // kitty disambiguate 模式下仅 Enter/Backspace/Tab/Esc 已在 WM_KEYDOWN 侧
             // 编码成 CSI-u,其余 C0(如 Ctrl+C=0x03、Ctrl+D=0x04)未被 WM_KEYDOWN 消费,
-            // 必须放行给 PTY 否则中断与控制快捷键失效
-            {
-                let kitty_disambig = TABS.with(|tabs| {
-                    tabs.borrow_mut()
-                        .get_mut(ACTIVE.get())
-                        .and_then(|tab| tab.active_pane())
-                        .is_some_and(|t| t.term.kitty_flags().disambiguate())
-                });
-                if kitty_disambig && matches!(ch, '\r' | '\u{8}' | '\t' | '\x1b') {
-                    return LRESULT(0);
-                }
-            }
+            // 必须放行给 PTY 否则中断与控制快捷键失效;广播态按每个目标 pane 自身模式独立判定。
+            let is_kitty_disambig_char = matches!(ch, '\r' | '\u{8}' | '\t' | '\x1b');
             // Windows 把退格发成 0x08,终端世界统一 DEL(0x7f)
             static DEBUG_KEYS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
             if *DEBUG_KEYS.get_or_init(|| std::env::var_os("MICA_DEBUG_KEYS").is_some()) {
@@ -781,12 +804,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 ch.encode_utf8(&mut utf8).as_bytes() // UTF-8 栈编码,中文/emoji 原样零分配
             };
             TABS.with(|tabs| {
-                if let Some(t) = tabs
-                    .borrow_mut()
-                    .get_mut(ACTIVE.get())
-                    .and_then(|tab| tab.active_pane())
-                {
-                    let _ = stage_input(t, bytes);
+                if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
+                    tab.for_each_input_target(|t| {
+                        if is_kitty_disambig_char && t.term.kitty_flags().disambiguate() {
+                            return;
+                        }
+                        let _ = stage_input(t, bytes);
+                    });
                 }
             });
             LRESULT(0)
@@ -853,47 +877,38 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 KEYMAP_ATE_CHAR.with(|c| c.set(true));
                 if let Some(text) = clipboard::get_text() {
                     TABS.with(|tabs| {
-                        if let Some(t) = tabs
-                            .borrow_mut()
-                            .get_mut(ACTIVE.get())
-                            .and_then(|tab| tab.active_pane())
-                        {
-                            paste_text(t, &text);
+                        if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
+                            paste_text_to_tab(tab, &text);
                         }
                     });
                 }
                 return LRESULT(0);
             }
             // kitty 分流(M4a/D27):flags 非零时功能键走 CSI-u 编码,
-            // None(全关/可打印键)回 legacy;repeat = lparam bit30
+            // None(全关/可打印键)回 legacy;repeat = lparam bit30。
+            // 广播态按每个目标 pane 自身 kitty_flags / app_cursor_mode 独立编码。
             TABS.with(|tabs| {
-                if let Some(t) = tabs
-                    .borrow_mut()
-                    .get_mut(ACTIVE.get())
-                    .and_then(|tab| tab.active_pane())
-                {
-                    let flags = t.term.kitty_flags();
-                    if flags.any() {
-                        let kind = if lparam.0 & (1 << 30) != 0 {
-                            mica_core::protocol::kitty::EventKind::Repeat
-                        } else {
-                            mica_core::protocol::kitty::EventKind::Press
-                        };
-                        if let Some(key) = vk_to_key(vk)
-                            && let Some(bytes) = mica_core::protocol::kitty::kitty_encode(
-                                key,
-                                remap_mods(mods),
-                                kind,
-                                flags,
-                            )
+                if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
+                    let kind = if lparam.0 & (1 << 30) != 0 {
+                        mica_core::protocol::kitty::EventKind::Repeat
+                    } else {
+                        mica_core::protocol::kitty::EventKind::Press
+                    };
+                    let remapped = remap_mods(mods);
+                    tab.for_each_input_target(|t| {
+                        let flags = t.term.kitty_flags();
+                        if flags.any()
+                            && let Some(key) = vk_to_key(vk)
+                            && let Some(bytes) =
+                                mica_core::protocol::kitty::kitty_encode(key, remapped, kind, flags)
                         {
                             let _ = stage_input(t, &bytes);
                             return;
                         }
-                    }
-                    if let Some(bytes) = vkey_bytes(vk, mods, t.term.app_cursor_mode()) {
-                        let _ = stage_input(t, &bytes);
-                    }
+                        if let Some(bytes) = vkey_bytes(vk, mods, t.term.app_cursor_mode()) {
+                            let _ = stage_input(t, &bytes);
+                        }
+                    });
                 }
             });
             LRESULT(0)
@@ -901,24 +916,25 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_KEYUP => {
             // kitty release 事件(M4a):仅 REPORT_EVENT_TYPES 开启时上报,
             // 其余静默(legacy 无 release 语义)
+            let mods = current_mods();
+            let vk = wparam.0 as u32;
             TABS.with(|tabs| {
-                if let Some(t) = tabs
-                    .borrow_mut()
-                    .get_mut(ACTIVE.get())
-                    .and_then(|tab| tab.active_pane())
-                {
-                    let flags = t.term.kitty_flags();
-                    if flags.contains(mica_core::protocol::kitty::KittyFlags::REPORT_EVENT_TYPES)
-                        && let Some(key) = vk_to_key(wparam.0 as u32)
-                        && let Some(bytes) = mica_core::protocol::kitty::kitty_encode(
-                            key,
-                            current_mods(),
-                            mica_core::protocol::kitty::EventKind::Release,
-                            flags,
-                        )
-                    {
-                        let _ = stage_input(t, &bytes);
-                    }
+                if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
+                    tab.for_each_input_target(|t| {
+                        let flags = t.term.kitty_flags();
+                        if flags
+                            .contains(mica_core::protocol::kitty::KittyFlags::REPORT_EVENT_TYPES)
+                            && let Some(key) = vk_to_key(vk)
+                            && let Some(bytes) = mica_core::protocol::kitty::kitty_encode(
+                                key,
+                                mods,
+                                mica_core::protocol::kitty::EventKind::Release,
+                                flags,
+                            )
+                        {
+                            let _ = stage_input(t, &bytes);
+                        }
+                    });
                 }
             });
             LRESULT(0)
@@ -928,15 +944,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // WM_KEYDOWN 同一条 encode 路径(alt 位已在 Mods 里,encode 加 ESC
             // 前缀)。我们不认识的系统键(Alt+F4、Alt+Space)必须落回
             // DefWindowProc,吞掉 return 0 会废掉系统行为
-            match vkey_bytes(wparam.0 as u32, current_mods(), false) {
-                Some(bytes) => {
+            let mods = current_mods();
+            let vk = wparam.0 as u32;
+            match vkey_bytes(vk, mods, false) {
+                Some(_) => {
                     TABS.with(|tabs| {
-                        if let Some(t) = tabs
-                            .borrow_mut()
-                            .get_mut(ACTIVE.get())
-                            .and_then(|tab| tab.active_pane())
-                        {
-                            let _ = stage_input(t, &bytes);
+                        if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
+                            tab.for_each_input_target(|t| {
+                                if let Some(bytes) = vkey_bytes(vk, mods, t.term.app_cursor_mode())
+                                {
+                                    let _ = stage_input(t, &bytes);
+                                }
+                            });
                         }
                     });
                     LRESULT(0)
@@ -952,21 +971,18 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 DefWindowProcW(hwnd, msg, wparam, lparam)
             } else if let Some(c) = char::from_u32(code) {
                 // 退格 0x08 同 WM_CHAR 语义归一为 DEL
-                let mut bytes: Vec<u8> = if c == '\u{8}' {
-                    vec![0x7f]
+                let mut prefixed = vec![0x1b];
+                if c == '\u{8}' {
+                    prefixed.push(0x7f);
                 } else {
-                    c.to_string().into_bytes()
-                };
+                    let mut utf8 = [0u8; 4];
+                    prefixed.extend_from_slice(c.encode_utf8(&mut utf8).as_bytes());
+                }
                 TABS.with(|tabs| {
-                    if let Some(t) = tabs
-                        .borrow_mut()
-                        .get_mut(ACTIVE.get())
-                        .and_then(|tab| tab.active_pane())
-                    {
-                        // Alt 修饰由消息本身保证:前置 ESC 完成 meta 编码
-                        let mut prefixed = vec![0x1b];
-                        prefixed.append(&mut bytes);
-                        let _ = stage_input(t, &prefixed);
+                    if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
+                        tab.for_each_input_target(|t| {
+                            let _ = stage_input(t, &prefixed);
+                        });
                     }
                 });
                 LRESULT(0)
@@ -1485,19 +1501,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 return LRESULT(0);
             }
             TABS.with(|tabs| {
-                if let Some(t) = tabs
-                    .borrow_mut()
-                    .get_mut(ACTIVE.get())
-                    .and_then(|tab| tab.active_pane())
-                {
+                if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
                     // 选区存在:先复制再读剪贴板,保证粘入的正是刚选中的文本
-                    if let Some(sel) = t.term.selection_text()
+                    if let Some(sel) = tab.active_pane_ref().and_then(|t| t.term.selection_text())
                         && !sel.is_empty()
                     {
                         clipboard::set_text(&sel);
                     }
                     if let Some(text) = clipboard::get_text() {
-                        paste_text(t, &text);
+                        paste_text_to_tab(tab, &text);
                     }
                 }
             });
