@@ -89,6 +89,21 @@ struct Globals {
 const INSTANCE_CAPACITY: usize = 4096;
 /// 单帧动态 uniform 槽数:32 批足够覆盖 31 分屏 + strip,合并为单 RenderPass + 单次 submit。
 const GLOBALS_SLOTS: usize = 32;
+/// 单帧内联图像动态 uniform 槽数(#199 P1-5B)。
+const IMAGE_UNIFORM_SLOTS: usize = 64;
+/// 每窗 GPU 内联图像纹理缓存上限(64 MiB;LRU 淘汰最旧纹理)。
+const MAX_GPU_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct ImageUniforms {
+    /// Destination rectangle in physical pixels: (x, y, w, h).
+    rect: [f32; 4],
+    /// (viewport_w, viewport_h, pane_opacity, 0.0).
+    viewport_opacity: [f32; 4],
+    /// Terminal clear RGB (0..1) for unfocused split fading.
+    fade_rgb: [f32; 4],
+}
 
 struct PendingDraw {
     bind_group: wgpu::BindGroup,
@@ -97,6 +112,27 @@ struct PendingDraw {
     globals_offset: u32,
     instances: std::ops::Range<u32>,
     scissor: Option<(u32, u32, u32, u32)>,
+}
+
+struct PendingImageDraw {
+    bind_group: wgpu::BindGroup,
+    /// Keeps the cached GPU texture alive even if evicted before end_frame submits.
+    _texture: wgpu::Texture,
+    uniform_offset: u32,
+    scissor: Option<(u32, u32, u32, u32)>,
+}
+
+enum FrameCmd {
+    Cells(PendingDraw),
+    Image(PendingImageDraw),
+}
+
+struct CachedGpuImage {
+    revision: u64,
+    texture: wgpu::Texture,
+    bind_group: wgpu::BindGroup,
+    bytes: usize,
+    touched: u64,
 }
 
 /// Immutable pipeline + sampler + placeholder bundle shared across all windows
@@ -111,6 +147,10 @@ struct SharedPipeline {
     _color_placeholder: wgpu::Texture,
     color_placeholder_view: wgpu::TextureView,
     globals_stride: usize,
+    image_pipeline: wgpu::RenderPipeline,
+    image_bgl: wgpu::BindGroupLayout,
+    image_sampler: wgpu::Sampler,
+    image_uniform_stride: usize,
 }
 
 impl SharedPipeline {
@@ -298,6 +338,78 @@ impl SharedPipeline {
             min_filter: wgpu::FilterMode::Linear,
             ..wgpu::SamplerDescriptor::default()
         });
+        let image_uniform_size = std::mem::size_of::<ImageUniforms>();
+        let image_uniform_stride = image_uniform_size.div_ceil(globals_align) * globals_align;
+        let image_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("inline image bgl"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: std::num::NonZeroU64::new(image_uniform_size as u64),
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let image_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("inline image pl"),
+            bind_group_layouts: &[Some(&image_bgl)],
+            immediate_size: 0,
+        });
+        let image_shader = device.create_shader_module(wgpu::include_wgsl!("image.wgsl"));
+        let image_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("inline image pipeline"),
+            layout: Some(&image_pl),
+            vertex: wgpu::VertexState {
+                module: &image_shader,
+                entry_point: Some("vs"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &image_shader,
+                entry_point: Some("fs"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format,
+                    blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState::default(),
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let image_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("inline image sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..wgpu::SamplerDescriptor::default()
+        });
         Self {
             pipeline,
             bgl,
@@ -308,6 +420,10 @@ impl SharedPipeline {
             _color_placeholder: color_placeholder,
             color_placeholder_view,
             globals_stride,
+            image_pipeline,
+            image_bgl,
+            image_sampler,
+            image_uniform_stride,
         }
     }
 }
@@ -931,8 +1047,20 @@ pub struct Renderer {
     frame_globals: Vec<u8>,
     /// 单帧全批实例暂存(帧间复用容量)
     frame_instances: Vec<CellInstance>,
-    /// 单帧待提交 draw 调用队列(帧间复用容量)
-    frame_draws: Vec<PendingDraw>,
+    /// 单帧内联图像动态 uniform 暂存(#199 P1-5B)
+    frame_image_uniforms: Vec<u8>,
+    /// 单帧已排队的 cells 批数(触发 GLOBALS_SLOTS 溢出冲刷)
+    frame_cell_draws: usize,
+    /// 单帧已排队的图像批数(触发 IMAGE_UNIFORM_SLOTS 溢出冲刷)
+    frame_image_draws: usize,
+    /// 单帧待提交 draw 调用队列(cells 与内联图像按画家序合入单 RenderPass)
+    frame_draws: Vec<FrameCmd>,
+    /// 内联图像动态 uniform 缓冲
+    image_uniform_buf: wgpu::Buffer,
+    /// 有界 GPU 内联图像纹理缓存(按 `(pane_id, image_id)` 索引,64 MiB LRU)
+    image_cache: std::collections::HashMap<(u64, u32), CachedGpuImage>,
+    image_cache_bytes: usize,
+    image_cache_tick: u64,
 }
 
 /// One process-wide nonblocking retirement pump also services GPU shells which
@@ -1105,6 +1233,13 @@ impl Renderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let image_uniform_stride = shared_pipeline.image_uniform_stride;
+        let image_uniform_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("inline image uniforms"),
+            size: (image_uniform_stride * IMAGE_UNIFORM_SLOTS) as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
         let instance_capacity = INSTANCE_CAPACITY;
         let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("instances"),
@@ -1195,7 +1330,14 @@ impl Renderer {
             frame_extent: (0, 0),
             frame_globals: Vec::with_capacity(globals_stride * 4),
             frame_instances: Vec::with_capacity(INSTANCE_CAPACITY),
+            frame_image_uniforms: Vec::new(),
+            frame_cell_draws: 0,
+            frame_image_draws: 0,
             frame_draws: Vec::with_capacity(8),
+            image_uniform_buf,
+            image_cache: std::collections::HashMap::new(),
+            image_cache_bytes: 0,
+            image_cache_tick: 0,
         })
     }
 
@@ -1240,6 +1382,8 @@ impl Renderer {
         self.shared_bind_groups.clear();
         self.bind_group = None;
         self.bound_atlas_key = None;
+        self.image_cache.clear();
+        self.image_cache_bytes = 0;
         if let Some(pool) = self.shared_pool.as_ref() {
             let _shared_q = self
                 .queue_gate
@@ -2002,7 +2146,7 @@ impl Renderer {
         if self.frame.is_none() {
             return; // 未 begin_frame:静默丢批(与旧 draw 空帧同哲学)
         }
-        if self.frame_draws.len() >= GLOBALS_SLOTS {
+        if self.frame_cell_draws >= GLOBALS_SLOTS {
             self.flush_pending_draws();
         }
         // set_atlas 之前画是接线错误(T7 起先 set_atlas 再画)
@@ -2056,16 +2200,228 @@ impl Renderer {
         let start = self.frame_instances.len() as u32;
         self.frame_instances.extend_from_slice(instances);
         let end = self.frame_instances.len() as u32;
-        self.frame_draws.push(PendingDraw {
+        self.frame_cell_draws += 1;
+        self.frame_draws.push(FrameCmd::Cells(PendingDraw {
             bind_group,
             _shared_textures: self.active_shared_textures.clone(),
             globals_offset,
             instances: start..end,
             scissor,
-        });
+        }));
     }
 
-    /// 把已攒批的 draws 一次性上传并合并进单次 RenderPass + queue.submit。
+    /// Evict least-recently-used GPU inline image textures until `new_bytes` fits inside
+    /// `MAX_GPU_IMAGE_BYTES`.
+    fn evict_image_cache_for(&mut self, new_bytes: usize) {
+        while self.image_cache_bytes.saturating_add(new_bytes) > MAX_GPU_IMAGE_BYTES {
+            let Some((&victim, _)) = self
+                .image_cache
+                .iter()
+                .min_by_key(|(_, entry)| entry.touched)
+            else {
+                break;
+            };
+            if let Some(old) = self.image_cache.remove(&victim) {
+                self.image_cache_bytes = self.image_cache_bytes.saturating_sub(old.bytes);
+            }
+        }
+    }
+
+    /// Drop all cached GPU image textures owned by a closed pane.
+    pub fn release_pane_images(&mut self, pane_id: u64) {
+        let mut freed = 0usize;
+        self.image_cache.retain(|&(pid, _), entry| {
+            if pid == pane_id {
+                freed = freed.saturating_add(entry.bytes);
+                false
+            } else {
+                true
+            }
+        });
+        self.image_cache_bytes = self.image_cache_bytes.saturating_sub(freed);
+    }
+
+    /// Current cached GPU inline image count & byte footprint (diagnostics / tests).
+    pub fn image_cache_stats(&self) -> (usize, usize) {
+        (self.image_cache.len(), self.image_cache_bytes)
+    }
+
+    /// Upload (on cache miss or revision bump) and enqueue a Kitty Graphics / Sixel image quad
+    /// in the current frame's single RenderPass (#199 Part 2).
+    ///
+    /// `dest_px = [x, y, w, h]` in physical pixels; clipped to `scissor` and faded with `opacity`
+    /// identically to cell batches.
+    pub fn draw_stored_image(
+        &mut self,
+        pane_id: u64,
+        stored: &mica_core::protocol::graphics::StoredImage,
+        dest_px: [f32; 4],
+        scissor: Option<(u32, u32, u32, u32)>,
+        opacity: f32,
+    ) {
+        if self.frame.is_none() || dest_px[2] <= 0.0 || dest_px[3] <= 0.0 {
+            return;
+        }
+        if self.frame_image_draws >= IMAGE_UNIFORM_SLOTS {
+            self.flush_pending_draws();
+        }
+        let key = (pane_id, stored.id);
+        self.image_cache_tick = self.image_cache_tick.wrapping_add(1);
+        let tick = self.image_cache_tick;
+
+        let cache_hit = self
+            .image_cache
+            .get(&key)
+            .is_some_and(|entry| entry.revision == stored.revision);
+
+        if !cache_hit {
+            if let Some(old) = self.image_cache.remove(&key) {
+                self.image_cache_bytes = self.image_cache_bytes.saturating_sub(old.bytes);
+            }
+            let max_dim = self.device.limits().max_texture_dimension_2d;
+            let (width, height, rgba_buf): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+                match &stored.payload {
+                    mica_core::protocol::graphics::ImagePayload::Rgba8(px) => {
+                        (stored.width, stored.height, std::borrow::Cow::Borrowed(px))
+                    }
+                    mica_core::protocol::graphics::ImagePayload::Png(png_bytes) => {
+                        let Ok(decoded) =
+                            image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
+                        else {
+                            return;
+                        };
+                        let rgba = decoded.to_rgba8();
+                        (
+                            rgba.width(),
+                            rgba.height(),
+                            std::borrow::Cow::Owned(rgba.into_raw()),
+                        )
+                    }
+                };
+            let rgba_slice: &[u8] = &rgba_buf;
+            if width == 0 || height == 0 || width > max_dim || height > max_dim {
+                return;
+            }
+            let Some(expected_bytes) = (width as usize)
+                .checked_mul(height as usize)
+                .and_then(|px| px.checked_mul(4))
+            else {
+                return;
+            };
+            if rgba_slice.len() != expected_bytes || expected_bytes > MAX_GPU_IMAGE_BYTES {
+                return;
+            }
+            self.evict_image_cache_for(expected_bytes);
+            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("inline terminal image"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            {
+                let _shared_q = self
+                    .queue_gate
+                    .as_ref()
+                    .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+                self.queue.write_texture(
+                    texture.as_image_copy(),
+                    rgba_slice,
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(width * 4),
+                        rows_per_image: Some(height),
+                    },
+                    wgpu::Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("inline image bg"),
+                layout: &self.shared_pipeline.image_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                            buffer: &self.image_uniform_buf,
+                            offset: 0,
+                            size: std::num::NonZeroU64::new(
+                                std::mem::size_of::<ImageUniforms>() as u64
+                            ),
+                        }),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(
+                            &self.shared_pipeline.image_sampler,
+                        ),
+                    },
+                ],
+            });
+            self.image_cache_bytes = self.image_cache_bytes.saturating_add(expected_bytes);
+            self.image_cache.insert(
+                key,
+                CachedGpuImage {
+                    revision: stored.revision,
+                    texture,
+                    bind_group,
+                    bytes: expected_bytes,
+                    touched: tick,
+                },
+            );
+        }
+
+        let Some(entry) = self.image_cache.get_mut(&key) else {
+            return;
+        };
+        entry.touched = tick;
+        let bind_group = entry.bind_group.clone();
+        let texture = entry.texture.clone();
+
+        let (vp_w, vp_h) = self.frame_extent;
+        let uniforms = ImageUniforms {
+            rect: dest_px,
+            viewport_opacity: [vp_w.max(1) as f32, vp_h.max(1) as f32, opacity, 0.0],
+            fade_rgb: [
+                self.base_clear_rgb[0] as f32,
+                self.base_clear_rgb[1] as f32,
+                self.base_clear_rgb[2] as f32,
+                0.0,
+            ],
+        };
+        let uniform_offset = self.frame_image_uniforms.len() as u32;
+        let u_bytes = cast_slice(std::slice::from_ref(&uniforms));
+        self.frame_image_uniforms.extend_from_slice(u_bytes);
+        let stride = self.shared_pipeline.image_uniform_stride;
+        if stride > u_bytes.len() {
+            self.frame_image_uniforms
+                .resize(uniform_offset as usize + stride, 0);
+        }
+        self.frame_image_draws += 1;
+        self.frame_draws.push(FrameCmd::Image(PendingImageDraw {
+            bind_group,
+            _texture: texture,
+            uniform_offset,
+            scissor,
+        }));
+    }
+
+    /// 把已攒批的 draws(cells + 内联图像)一次性上传并合并进单次 RenderPass + queue.submit。
     fn flush_pending_draws(&mut self) {
         if self.frame.is_none() || self.frame_draws.is_empty() {
             return;
@@ -2075,8 +2431,14 @@ impl Renderer {
             .queue_gate
             .as_ref()
             .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
-        self.queue
-            .write_buffer(&self.globals_buf, 0, &self.frame_globals);
+        if !self.frame_globals.is_empty() {
+            self.queue
+                .write_buffer(&self.globals_buf, 0, &self.frame_globals);
+        }
+        if !self.frame_image_uniforms.is_empty() {
+            self.queue
+                .write_buffer(&self.image_uniform_buf, 0, &self.frame_image_uniforms);
+        }
         if !self.frame_instances.is_empty() {
             let bytes = cast_slice(&self.frame_instances);
             if bytes.len() > self.instance_capacity * std::mem::size_of::<CellInstance>() {
@@ -2120,11 +2482,19 @@ impl Renderer {
                 occlusion_query_set: None,
                 multiview_mask: None,
             });
-            pass.set_pipeline(&self.shared_pipeline.pipeline);
-            pass.set_vertex_buffer(0, self.instance_buf.slice(..));
-            for draw in &self.frame_draws {
-                pass.set_bind_group(0, &draw.bind_group, &[draw.globals_offset]);
-                if let Some((sx, sy, sw, sh)) = draw.scissor {
+            #[derive(Clone, Copy, PartialEq, Eq)]
+            enum ActivePipe {
+                None,
+                Cells,
+                Image,
+            }
+            let mut active_pipe = ActivePipe::None;
+            for cmd in &self.frame_draws {
+                let scissor = match cmd {
+                    FrameCmd::Cells(d) => d.scissor,
+                    FrameCmd::Image(d) => d.scissor,
+                };
+                if let Some((sx, sy, sw, sh)) = scissor {
                     let x = sx.min(vp_w.saturating_sub(1));
                     let y = sy.min(vp_h.saturating_sub(1));
                     let w = sw.min(vp_w - x);
@@ -2137,8 +2507,26 @@ impl Renderer {
                 } else if vp_w > 0 && vp_h > 0 {
                     pass.set_scissor_rect(0, 0, vp_w, vp_h);
                 }
-                if !draw.instances.is_empty() {
-                    pass.draw(0..6, draw.instances.clone());
+                match cmd {
+                    FrameCmd::Cells(draw) => {
+                        if active_pipe != ActivePipe::Cells {
+                            pass.set_pipeline(&self.shared_pipeline.pipeline);
+                            pass.set_vertex_buffer(0, self.instance_buf.slice(..));
+                            active_pipe = ActivePipe::Cells;
+                        }
+                        pass.set_bind_group(0, &draw.bind_group, &[draw.globals_offset]);
+                        if !draw.instances.is_empty() {
+                            pass.draw(0..6, draw.instances.clone());
+                        }
+                    }
+                    FrameCmd::Image(draw) => {
+                        if active_pipe != ActivePipe::Image {
+                            pass.set_pipeline(&self.shared_pipeline.image_pipeline);
+                            active_pipe = ActivePipe::Image;
+                        }
+                        pass.set_bind_group(0, &draw.bind_group, &[draw.uniform_offset]);
+                        pass.draw(0..6, 0..1);
+                    }
                 }
             }
         }
@@ -2148,6 +2536,9 @@ impl Renderer {
         }
         self.frame_globals.clear();
         self.frame_instances.clear();
+        self.frame_image_uniforms.clear();
+        self.frame_cell_draws = 0;
+        self.frame_image_draws = 0;
         self.frame_draws.clear();
     }
 
@@ -3001,5 +3392,113 @@ mod tests {
         drop(win_b);
         assert_eq!(shared.shared_atlas_count(), 0);
         wait_quota(&ctx.device, &budget, 0);
+    }
+
+    /// Inline terminal images (#199 Part 2): verify both raw RGBA8 and PNG payloads
+    /// upload, composite at exact pixel coordinates inside a single RenderPass, refresh
+    /// on revision bump, and clean up via `release_pane_images`.
+    #[test]
+    fn inline_image_pass_renders_rgba8_and_png_and_updates_on_revision_bump() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: if cfg!(windows) {
+                wgpu::Backends::DX12
+            } else {
+                wgpu::Backends::all()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(ctx) = pollster::block_on(super::create_context(&instance, None)) else {
+            return;
+        };
+        let mut renderer = Renderer::new(&ctx, TextureFormat::Bgra8Unorm).unwrap();
+        let size = wgpu::Extent3d {
+            width: 256,
+            height: 64,
+            depth_or_array_layers: 1,
+        };
+        let target = ctx.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("inline-image-offscreen"),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+
+        // 1. Solid red 2x2 RGBA8 image drawn at [8, 8, 16, 16]
+        let red = mica_core::protocol::graphics::StoredImage {
+            id: 1,
+            revision: 1,
+            width: 2,
+            height: 2,
+            payload: mica_core::protocol::graphics::ImagePayload::Rgba8(
+                [255u8, 0, 0, 255].repeat(4),
+            ),
+        };
+        // 2. Solid blue 2x2 PNG image drawn at [32, 8, 16, 16]
+        let mut png_bytes = Vec::new();
+        let mut buf = image::RgbaImage::new(2, 2);
+        for px in buf.pixels_mut() {
+            *px = image::Rgba([0, 0, 255, 255]);
+        }
+        buf.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode 2x2 blue png");
+        let blue_png = mica_core::protocol::graphics::StoredImage {
+            id: 2,
+            revision: 1,
+            width: 2,
+            height: 2,
+            payload: mica_core::protocol::graphics::ImagePayload::Png(png_bytes),
+        };
+
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(42, &red, [8.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.draw_stored_image(42, &blue_png, [32.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+
+        let px = read_pixels(&ctx.device, &ctx.queue, &target, size);
+        // Bgra8Unorm readback layout is [B, G, R, A] with 256-pixel row stride.
+        let p_red = (16 * 256 + 16) * 4;
+        assert_eq!(
+            &px[p_red..p_red + 3],
+            &[0, 0, 255],
+            "red RGBA8 pixel in BGRA"
+        );
+        let p_blue = (16 * 256 + 40) * 4;
+        assert_eq!(
+            &px[p_blue..p_blue + 3],
+            &[255, 0, 0],
+            "blue PNG pixel in BGRA"
+        );
+        assert_eq!(renderer.image_cache_stats().0, 2);
+
+        // Revision bump for same (pane_id=42, image_id=1) replaces texture with green.
+        let green = mica_core::protocol::graphics::StoredImage {
+            id: 1,
+            revision: 2,
+            width: 2,
+            height: 2,
+            payload: mica_core::protocol::graphics::ImagePayload::Rgba8(
+                [0u8, 255, 0, 255].repeat(4),
+            ),
+        };
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(42, &green, [8.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+        let px2 = read_pixels(&ctx.device, &ctx.queue, &target, size);
+        assert_eq!(
+            &px2[p_red..p_red + 3],
+            &[0, 255, 0],
+            "revision bump must replace cached GPU texture"
+        );
+
+        renderer.release_pane_images(42);
+        assert_eq!(renderer.image_cache_stats(), (0, 0));
     }
 }

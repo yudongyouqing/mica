@@ -214,6 +214,12 @@ pub struct Surface {
     has_drawn: bool,
     /// 协议旁路(M4b):与主 parser 同源喂入,只认 2026/OSC 133。
     sidecar: crate::protocol::sidecar::SidecarParser,
+    /// 图形协议扫描(#199 P1-5A):APC Kitty Graphics / DCS Sixel 旁路。
+    graphics_scanner: crate::protocol::graphics::GraphicsScanner,
+    /// 有界图像存储(放置 + 像素)。
+    graphics: crate::protocol::graphics::GraphicsStore,
+    /// 图形 store 自上次 take_damage 后是否突变(突变 → Full 重绘)。
+    graphics_dirty: bool,
     /// 最近一次 feed 是否处于同步输出窗口(2026h..2026l),app 据此持帧。
     sync_output: bool,
     /// OSC 7 上报的当前目录(2026-10-07;None = 应用从未广播)。
@@ -281,6 +287,9 @@ impl Surface {
             size,
             has_drawn: false,
             sidecar: crate::protocol::sidecar::SidecarParser::new(),
+            graphics_scanner: crate::protocol::graphics::GraphicsScanner::new(),
+            graphics: crate::protocol::graphics::GraphicsStore::new(),
+            graphics_dirty: false,
             cwd: None,
             sync_output: false,
             marks: Vec::new(),
@@ -304,9 +313,12 @@ impl Surface {
         if slice.is_empty() {
             return;
         }
-        // 无 OSC 133 mark 时无需追踪淘汰行 epoch,直接零开销推进;
-        // 备用屏同样无 scrollback 淘汰。
-        if self.marks.is_empty() || self.term.mode().contains(TermMode::ALT_SCREEN) {
+        // 无 OSC 133 mark 且无图像放置时无需追踪淘汰行 epoch,直接零开销
+        // 推进;备用屏同样无 scrollback 淘汰(放置 epoch 依赖精确淘汰计数,
+        // 图像存在期间必须走追踪路径,#199 P1-5A)。
+        if (self.marks.is_empty() && self.graphics.is_empty())
+            || self.term.mode().contains(TermMode::ALT_SCREEN)
+        {
             self.parser.advance(&mut self.term, slice);
             return;
         }
@@ -350,7 +362,9 @@ impl Surface {
     }
 
     /// Feed raw pty output into the terminal state machine.
-    /// 同段字节也过 sidecar(M4b):2026/OSC 133 旁路监听。
+    /// 同段字节也过 sidecar(M4b:2026/OSC 133)与 graphics 扫描器
+    /// (#199 P1-5A:Kitty Graphics / Sixel)。无图形事件时走原 sidecar
+    /// 循环零额外开销;有则按偏移双流归并。
     pub fn feed(&mut self, bytes: &[u8]) {
         // T07 流序契约:sidecar 产**有序带偏移**事件。按偏移把 Term 的
         // 喂入切成段:先喂 bytes[..off] 再在当前位置记录 mark——行号随
@@ -358,61 +372,130 @@ impl Surface {
         // sync/cwd 是零宽度事件(不挪光标),按序赋值即天然 last-wins
         // (修前 begin/end 计数各自独立应用,`l` 后 `h` 被折叠成关)。
         let events = self.sidecar.scan(bytes);
-        let mut last = 0usize;
-        for le in &events.events {
-            match &le.event {
-                SidecarEvent::SyncBegin => self.sync_output = true,
-                SidecarEvent::SyncEnd => {
-                    // 幂等:end 在超时后到(HELD 已 false)只画不重置
-                    // (D29 竞态缓解)——赋值语义即"最后事件赢"
-                    self.sync_output = false;
+        let gfx = self.graphics_scanner.scan(bytes);
+        if gfx.events.is_empty() {
+            // 快路径(99.99% 输出):纯 sidecar 循环
+            let mut last = 0usize;
+            for le in &events.events {
+                self.handle_sidecar_event(&le.event, bytes, &mut last, le.offset);
+            }
+            self.advance_tracked(&bytes[last..]);
+        } else {
+            // 图形路径:sidecar 与 graphics 事件按偏移归并(同偏移 sidecar
+            // 在前;两条流的事件终点不可能同字节,稳定序只是保险)
+            let mut order: Vec<(usize, bool)> =
+                Vec::with_capacity(events.events.len() + gfx.events.len());
+            for le in &events.events {
+                order.push((le.offset, false));
+            }
+            for le in &gfx.events {
+                order.push((le.offset, true));
+            }
+            order.sort_unstable_by_key(|&(off, is_gfx)| (off, is_gfx));
+            let mut last = 0usize;
+            let mut si = 0usize;
+            let mut gi = 0usize;
+            for (off, is_gfx) in order {
+                if is_gfx {
+                    let le = &gfx.events[gi];
+                    gi += 1;
+                    // 先喂到序列终点:光标即放置锚点(与 Mark 同一 T07 契约)
+                    self.advance_tracked(&bytes[last..off]);
+                    last = off;
+                    let ctx = {
+                        let cell = lock(&self.proxy.0).cell;
+                        crate::protocol::graphics::GraphicsContext {
+                            cursor_col: self.term.grid().cursor.point.column.0,
+                            cursor_row: self.term.grid().cursor.point.line.0,
+                            epoch: self.monotonic_epoch(),
+                            alt_screen: self.term.mode().contains(TermMode::ALT_SCREEN),
+                            cell_width: u32::from(cell.0),
+                            cell_height: u32::from(cell.1),
+                        }
+                    };
+                    let gen_before = self.graphics.generation();
+                    if let Some(reply) = self.graphics.apply(&le.event, &ctx) {
+                        lock(&self.proxy.0).pty_writes.push(reply);
+                    }
+                    if self.graphics.generation() != gen_before {
+                        self.graphics_dirty = true;
+                    }
+                } else {
+                    let le = &events.events[si];
+                    si += 1;
+                    self.handle_sidecar_event(&le.event, bytes, &mut last, le.offset);
                 }
-                SidecarEvent::Cwd(url) => {
-                    let path = osc7_to_path(url);
-                    if std::env::var_os("MICA_DEBUG_CWD").is_some() {
-                        eprintln!("[osc7] cwd <- {path}");
-                    }
-                    self.cwd = Some(path);
+            }
+            self.advance_tracked(&bytes[last..]);
+        }
+        // 主屏放置滚出 scrollback 后自动清理(廉价:≤256 条)
+        if !self.graphics.is_empty() && !self.term.mode().contains(TermMode::ALT_SCREEN) {
+            let now = self.monotonic_epoch();
+            let hist = self.term.grid().history_size();
+            self.graphics.prune_scrolled_out(now, hist);
+        }
+    }
+
+    /// 单条 sidecar 事件的应用(快路径与图形归并路径共用)。
+    /// `last` 是 Term 已喂到的字节位置:Mark 需要先推进到事件偏移再读光标。
+    fn handle_sidecar_event(
+        &mut self,
+        event: &SidecarEvent,
+        bytes: &[u8],
+        last: &mut usize,
+        offset: usize,
+    ) {
+        match event {
+            SidecarEvent::SyncBegin => self.sync_output = true,
+            SidecarEvent::SyncEnd => {
+                // 幂等:end 在超时后到(HELD 已 false)只画不重置
+                // (D29 竞态缓解)——赋值语义即"最后事件赢"
+                self.sync_output = false;
+            }
+            SidecarEvent::Cwd(url) => {
+                let path = osc7_to_path(url);
+                if std::env::var_os("MICA_DEBUG_CWD").is_some() {
+                    eprintln!("[osc7] cwd <- {path}");
                 }
-                SidecarEvent::Mark(mark) => {
-                    if self.pending_shell_marks.len() == MAX_MARKS {
-                        self.pending_shell_marks.pop_front();
-                        self.shell_mark_overflow = true;
-                    }
-                    self.pending_shell_marks.push_back(*mark);
-                    // 先喂到事件位置,光标即标记行(视口坐标,0=顶)
-                    self.advance_tracked(&bytes[last..le.offset]);
-                    last = le.offset;
-                    let line = self.term.grid().cursor.point.line.0;
-                    let epoch = self.monotonic_epoch();
-                    self.marks.push(MarkRecord {
-                        mark: *mark,
-                        line,
-                        epoch,
-                    });
-                    let overflow = self.marks.len().saturating_sub(MAX_MARKS);
-                    if overflow > 0 {
-                        self.marks.drain(..overflow);
-                    }
+                self.cwd = Some(path);
+            }
+            SidecarEvent::Mark(mark) => {
+                if self.pending_shell_marks.len() == MAX_MARKS {
+                    self.pending_shell_marks.pop_front();
+                    self.shell_mark_overflow = true;
                 }
-                SidecarEvent::Notification(notif) => {
-                    if self.pending_notifications.len() >= 64 {
-                        self.pending_notifications.pop_front();
-                    }
-                    self.pending_notifications.push_back(notif.clone());
+                self.pending_shell_marks.push_back(*mark);
+                // 先喂到事件位置,光标即标记行(视口坐标,0=顶)
+                self.advance_tracked(&bytes[*last..offset]);
+                *last = offset;
+                let line = self.term.grid().cursor.point.line.0;
+                let epoch = self.monotonic_epoch();
+                self.marks.push(MarkRecord {
+                    mark: *mark,
+                    line,
+                    epoch,
+                });
+                let overflow = self.marks.len().saturating_sub(MAX_MARKS);
+                if overflow > 0 {
+                    self.marks.drain(..overflow);
                 }
-                SidecarEvent::Progress(p) => {
-                    // 零宽度事件(不挪光标):state 0 = 清除;与 sync/cwd 同按序
-                    // 赋值即 last-wins。仅状态或数值变化时置脏(重复同值不打扰)。
-                    let next = (p.state != OscProgressKind::None).then_some(*p);
-                    if next != self.progress {
-                        self.progress = next;
-                        self.progress_dirty = true;
-                    }
+            }
+            SidecarEvent::Notification(notif) => {
+                if self.pending_notifications.len() >= 64 {
+                    self.pending_notifications.pop_front();
+                }
+                self.pending_notifications.push_back(notif.clone());
+            }
+            SidecarEvent::Progress(p) => {
+                // 零宽度事件(不挪光标):state 0 = 清除;与 sync/cwd 同按序
+                // 赋值即 last-wins。仅状态或数值变化时置脏(重复同值不打扰)。
+                let next = (p.state != OscProgressKind::None).then_some(*p);
+                if next != self.progress {
+                    self.progress = next;
+                    self.progress_dirty = true;
                 }
             }
         }
-        self.advance_tracked(&bytes[last..]);
     }
 
     /// 当前是否处于同步输出窗口(2026h 起 2026l/超时止)。app 的
@@ -628,12 +711,46 @@ impl Surface {
             }
         };
         self.term.reset_damage();
-        damage
+        // 图形 store 突变(放置增删/图像替换)不在 Term 脏区模型里:
+        // 置过 graphics_dirty 就强制 Full,app 始终重建合成
+        if std::mem::take(&mut self.graphics_dirty) {
+            Damage::Full
+        } else {
+            damage
+        }
     }
 
     /// Drain replies that must be written back into the pty (DSR/OSC answers).
     pub fn take_pty_writes(&mut self) -> Vec<String> {
         std::mem::take(&mut lock(&self.proxy.0).pty_writes)
+    }
+
+    // ---- 图形协议读取面(#199 P1-5A;合成由 mica-render/app 做)----
+
+    /// 图形 store 的 generation(app/render 廉价探变更)。
+    pub fn images_generation(&self) -> u64 {
+        self.graphics.generation()
+    }
+
+    /// 是否存在图像/放置/拼装态。
+    pub fn has_images(&self) -> bool {
+        !self.graphics.is_empty()
+    }
+
+    /// 按 id 只读像素(渲染上传纹理用)。
+    pub fn image_data(&self, image_id: u32) -> Option<&crate::protocol::graphics::StoredImage> {
+        self.graphics.image(image_id)
+    }
+
+    /// 当前可见放置:行坐标已换算到当前视口(含 display_offset 与 epoch),
+    /// 过滤备用屏不匹配与完全出视口者。
+    pub fn visible_images(&self) -> Vec<crate::protocol::graphics::VisibleImage> {
+        self.graphics.visible(
+            self.monotonic_epoch(),
+            self.term.grid().display_offset() as i64,
+            self.size.screen_lines as i64,
+            self.term.mode().contains(TermMode::ALT_SCREEN),
+        )
     }
 
     pub fn take_title(&mut self) -> Option<String> {
@@ -1734,6 +1851,197 @@ mod tests {
         s.set_cell_metrics(12, 24);
         s.proxy.send_event(Event::TextAreaSizeRequest(format));
         assert_eq!(s.take_pty_writes(), vec!["10x3x12x24".to_string()]);
+    }
+
+    // ---- 图形协议集成(#199 P1-5A)----
+
+    use crate::protocol::graphics::ImagePayload;
+
+    fn b64(bytes: &[u8]) -> Vec<u8> {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD
+            .encode(bytes)
+            .into_bytes()
+    }
+
+    fn kitty_apc(ctrl: &str, payload_b64: &[u8]) -> Vec<u8> {
+        let mut v = format!("\x1b_G{ctrl};").into_bytes();
+        v.extend_from_slice(payload_b64);
+        v.extend_from_slice(b"\x1b\\");
+        v
+    }
+
+    #[test]
+    fn kitty_transmit_via_surface_anchors_at_cursor() {
+        let mut s = Surface::new(ScreenSize::new(20, 6));
+        s.feed(b"\x1b[3;5Hline"); // 光标 → 行 2 列 4,后随文本
+        let px = vec![
+            255u8, 0, 0, 255, //
+            0, 255, 0, 255, //
+            0, 0, 255, 255, //
+            255, 255, 0, 255,
+        ];
+        s.take_pty_writes(); // 清掉无关应答
+        s.feed(&kitty_apc("a=T,f=32,s=2,v=2", &b64(&px)));
+        assert!(s.has_images(), "图像已入库");
+        let vis = s.visible_images();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(
+            (vis[0].col, vis[0].row),
+            (8, 2),
+            "锚定序列终点光标(line 后)"
+        );
+        assert_eq!((vis[0].cols, vis[0].rows), (1, 1), "2×2px @8×16 格");
+        assert_eq!((vis[0].pixel_width, vis[0].pixel_height), (2, 2));
+        let img = s.image_data(vis[0].image_id).expect("id 可解析");
+        assert_eq!(img.payload, ImagePayload::Rgba8(px));
+        assert!(s.take_pty_writes().is_empty(), "i=0 自动 id 成功不回 OK");
+    }
+
+    #[test]
+    fn kitty_query_replies_via_pty_writes_and_quiet_suppresses() {
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        s.feed(b"\x1b_Ga=q,i=31,s=1,v=1,f=24;AAAA\x1b\\");
+        assert_eq!(s.take_pty_writes(), vec!["\x1b_Gi=31;OK\x1b\\".to_string()]);
+        s.feed(b"\x1b_Ga=q\x1b\\");
+        assert_eq!(s.take_pty_writes(), vec!["\x1b_G;OK\x1b\\".to_string()]);
+        s.feed(b"\x1b_Ga=q,q=1\x1b\\");
+        assert!(s.take_pty_writes().is_empty(), "q=1 抑制 OK");
+        s.feed(b"\x1b_Ga=T,f=100,i=3,q=2;////\x1b\\");
+        assert!(s.take_pty_writes().is_empty(), "q=2 连错误也抑制");
+    }
+
+    #[test]
+    fn graphics_dirty_forces_full_damage() {
+        let mut s = Surface::new(ScreenSize::new(10, 3));
+        s.take_damage(); // 烧首帧哨兵
+        s.feed(b"plain"); // 无图形:行级脏
+        assert_eq!(s.take_damage(), Damage::Lines(vec![0]));
+        s.feed(&kitty_apc("a=T,f=32,s=1,v=1", &b64(&[1u8; 4])));
+        assert_eq!(s.take_damage(), Damage::Full, "图形突变强制 Full");
+        s.feed(b"more"); // 之后回到常规脏区
+        assert_eq!(s.take_damage(), Damage::Lines(vec![0]));
+    }
+
+    #[test]
+    fn graphics_placement_tracks_scrollback_and_display_offset() {
+        let mut s = Surface::new(ScreenSize::new(10, 4));
+        s.feed(b"\x1b[1;1H");
+        s.feed(&kitty_apc("a=T,f=32,s=1,v=1,i=9", &b64(&[1u8; 4])));
+        let vis = s.visible_images();
+        assert_eq!((vis[0].row, vis[0].col), (0, 0));
+        // 8 行进 4 行屏 → history 5:放置换算行 = 0 - 5 = -5(epoch 精确追踪)
+        s.feed(b"a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng\r\nh\r\n");
+        assert!(s.has_images(), "放置仍在");
+        assert!(s.visible_images().is_empty(), "完全滚出视口顶(行 -5)不可见");
+        // 滚回历史:display_offset 精确抬升放置行
+        s.scroll_display(ScrollCommand::Top);
+        let vis = s.visible_images();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(
+            vis[0].row, 0,
+            "滚到顶:放置回到视口行 0(epoch 换算 + offset)"
+        );
+        s.scroll_display(ScrollCommand::Bottom);
+        assert!(s.visible_images().is_empty(), "回底跟随:再次滚出");
+        // 滚出 scrollback 上限后清理
+        let chunk = "fill line\r\n".repeat(100);
+        for _ in 0..((SCROLLBACK_LIMIT / 100) + 2) {
+            s.feed(chunk.as_bytes());
+        }
+        assert!(
+            s.visible_images()
+                .iter()
+                .all(|v| v.row >= -(SCROLLBACK_LIMIT as i32)),
+            "滚出历史的放置不再出现"
+        );
+    }
+
+    #[test]
+    fn graphics_alt_screen_isolation() {
+        let mut s = Surface::new(ScreenSize::new(10, 4));
+        s.feed(b"\x1b[?1049h"); // 进备用屏
+        s.feed(&kitty_apc("a=T,f=32,s=1,v=1,i=5", &b64(&[1u8; 4])));
+        assert_eq!(s.visible_images().len(), 1, "备用屏内可见");
+        s.feed(b"\x1b[?1049l"); // 回主屏
+        assert_eq!(s.visible_images().len(), 0, "主屏看不到备用屏放置");
+        s.feed(&kitty_apc("a=T,f=32,s=1,v=1,i=6", &b64(&[2u8; 4])));
+        assert_eq!(s.visible_images().len(), 1, "主屏自己的放置");
+        assert_eq!(s.visible_images()[0].image_id, 6);
+        s.feed(b"\x1b[?1049h"); // 再进备用屏:回到 5,不见 6
+        let vis = s.visible_images();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].image_id, 5);
+        assert!(
+            s.image_data(5).is_some() && s.image_data(6).is_some(),
+            "数据共存"
+        );
+    }
+
+    #[test]
+    fn sixel_via_surface_anchors_and_decodes() {
+        let mut s = Surface::new(ScreenSize::new(20, 6));
+        s.feed(b"\x1b[2;3H");
+        s.feed(b"\x1bPq#1;2;100;0;0~\x1b\\");
+        let vis = s.visible_images();
+        assert_eq!(vis.len(), 1);
+        assert_eq!((vis[0].col, vis[0].row), (2, 1), "Sixel 锚定光标");
+        assert_eq!((vis[0].pixel_width, vis[0].pixel_height), (1, 6));
+        let img = s.image_data(vis[0].image_id).unwrap();
+        match &img.payload {
+            ImagePayload::Rgba8(px) => assert_eq!(&px[..4], &[255, 0, 0, 255]),
+            _ => panic!("sixel 产 RGBA8"),
+        }
+    }
+
+    /// Surface 层 1 字节切分不变性:整块 vs 逐字节,图像与放置一致。
+    #[test]
+    fn graphics_surface_bytewise_invariance() {
+        let b = b64(&[7u8; 16]);
+        let stream = [
+            b"text\x1b[2;4H".to_vec(),
+            kitty_apc("a=T,f=32,s=2,v=2,m=1,i=3", &b[..7]),
+            kitty_apc("m=0", &b[7..]),
+            b"\r\nmore\x1bP;1q#2;1;120;50;100!3~\x1b\\".to_vec(),
+        ]
+        .concat();
+        let mut whole = Surface::new(ScreenSize::new(20, 6));
+        whole.feed(&stream);
+        let mut bytewise = Surface::new(ScreenSize::new(20, 6));
+        for b in stream.iter() {
+            bytewise.feed(&[*b]);
+        }
+        assert_eq!(whole.visible_images(), bytewise.visible_images());
+        let wid = whole.visible_images()[0].image_id;
+        let bid = bytewise.visible_images()[0].image_id;
+        // 逐字节下自动 id 分配序列一致(同流同序)
+        let a = whole.image_data(wid).cloned();
+        let b = bytewise.image_data(bid).cloned();
+        assert_eq!(a, b, "像素一致");
+        assert_eq!(
+            whole.take_pty_writes(),
+            bytewise.take_pty_writes(),
+            "应答一致"
+        );
+    }
+
+    /// 图形与 OSC 133 同块到达:归并路径下光标读取仍按各自偏移。
+    #[test]
+    fn graphics_and_marks_interleave_in_one_chunk() {
+        let mut s = Surface::new(ScreenSize::new(20, 6));
+        let mut stream = b"\x1b]133;A\x07PS> ".to_vec();
+        stream.extend_from_slice(&kitty_apc("a=T,f=32,s=1,v=1,i=1", &b64(&[1u8; 4])));
+        stream.extend_from_slice(b"\r\n\x1b]133;B\x07cmd\r\nout");
+        s.feed(&stream);
+        // mark 行号:0(prompt)与 1(cmd)
+        let marks = s.shell_marks();
+        assert_eq!(marks.len(), 2);
+        assert_eq!(marks[0].line, 0);
+        assert_eq!(marks[1].line, 1);
+        // 图像锚在 prompt 行(prompt 文本已喂,光标列 4)
+        let vis = s.visible_images();
+        assert_eq!(vis.len(), 1);
+        assert_eq!((vis[0].row, vis[0].col), (0, 4));
     }
 
     /// 滚回超过 10,000 行上限后:淘汰的历史提示符自动过滤,保留的提示符
