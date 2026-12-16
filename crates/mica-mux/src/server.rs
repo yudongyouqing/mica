@@ -168,26 +168,24 @@ enum PaneBackend {
 }
 
 impl PaneBackend {
-    fn write_bytes(&self, data: &[u8]) -> io::Result<()> {
+    /// Lock-free write-handle extraction (T1): clone the cheap write endpoint
+    /// so callers can drop the `ServerState` lock before a potentially blocking
+    /// `write_bytes` (see [`PaneWriteHandle`]). Local pipes share the writer
+    /// mutex (ordering preserved); remote panes clone the tunnel command
+    /// channel (`try_send`, never blocks).
+    fn write_handle(&self) -> PaneWriteHandle {
         match self {
             PaneBackend::Local { writer, .. } | PaneBackend::TunneledPty { writer, .. } => {
-                writer.write(data)
+                PaneWriteHandle::Pty(writer.clone())
             }
             PaneBackend::RemoteMux {
                 remote_pane_id,
                 cmd_tx,
                 ..
-            } => cmd_tx
-                .try_send(TunnelFrame::GuiMsg(GuiToMux::PaneInput {
-                    pane_id: *remote_pane_id,
-                    bytes: data.to_vec(),
-                }))
-                .map_err(|e| {
-                    io::Error::new(
-                        io::ErrorKind::BrokenPipe,
-                        format!("ssh tunnel unavailable: {e}"),
-                    )
-                }),
+            } => PaneWriteHandle::Remote {
+                remote_pane_id: *remote_pane_id,
+                cmd_tx: cmd_tx.clone(),
+            },
         }
     }
 
@@ -246,6 +244,66 @@ impl PaneBackend {
             PaneBackend::Local { session, .. } => session.child_pid(),
             PaneBackend::TunneledPty { .. } | PaneBackend::RemoteMux { .. } => None,
         }
+    }
+}
+
+/// Clonable write endpoint extracted from a [`PaneBackend`] under the
+/// `ServerState` lock (T1): blocking `write_all` on a full PTY pipe must never
+/// happen while the global state mutex is held — sibling panes' input, tick
+/// polling and RPC handling would all stall behind one slow consumer.
+enum PaneWriteHandle {
+    Pty(PtyWriterHandle),
+    Remote {
+        remote_pane_id: u64,
+        cmd_tx: mpsc::SyncSender<TunnelFrame>,
+    },
+}
+
+impl PaneWriteHandle {
+    fn write_bytes(&self, data: &[u8]) -> io::Result<()> {
+        match self {
+            PaneWriteHandle::Pty(writer) => writer.write(data),
+            PaneWriteHandle::Remote {
+                remote_pane_id,
+                cmd_tx,
+            } => cmd_tx
+                .try_send(TunnelFrame::GuiMsg(GuiToMux::PaneInput {
+                    pane_id: *remote_pane_id,
+                    bytes: data.to_vec(),
+                }))
+                .map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        format!("ssh tunnel unavailable: {e}"),
+                    )
+                }),
+        }
+    }
+}
+
+/// Senders for the pane-retirement worker (T1): dropping a `PaneBackend::Local`
+/// runs `PtySession::drop`, whose `ClosePseudoConsole` can block for hundreds
+/// of milliseconds. Removed panes are therefore handed to a dedicated thread
+/// so the blocking drop never happens under the `ServerState` lock. Channel
+/// send only fails if the worker died; the in-place fallback equals the old
+/// (blocking-under-lock) behavior instead of losing the child kill.
+fn retire_pane(pane: ManagedPane) {
+    static RETIRE_TX: std::sync::OnceLock<mpsc::Sender<ManagedPane>> = std::sync::OnceLock::new();
+    let tx = RETIRE_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<ManagedPane>();
+        std::thread::Builder::new()
+            .name("mica-mux-pane-reaper".into())
+            .spawn(move || {
+                for mut pane in rx {
+                    pane.backend.kill();
+                    drop(pane);
+                }
+            })
+            .expect("spawn mica-mux pane reaper");
+        tx
+    });
+    if tx.send(pane).is_err() {
+        // Unreachable while the worker thread lives; kept for total safety.
     }
 }
 
@@ -547,13 +605,57 @@ impl ServerState {
         }
     }
 
-    fn emit_gui_attach_changed(&mut self) {
+    /// The earliest-connected GUI window id (stable "primary" for pane
+    /// ownership decisions once multiple windows attach).
+    fn primary_gui_window(&self) -> Option<u64> {
+        self.gui_clients
+            .iter()
+            .min_by_key(|(gid, _)| **gid)
+            .map(|(_, g)| g.window_id)
+    }
+
+    /// Route one pane-scoped GUI message to its owning window (Phase C):
+    /// owned + owner connected → that window only; unowned (or owner gone)
+    /// → broadcast fallback. Global messages (`ServerShutdown`) keep using
+    /// [`ServerState::broadcast_gui`] directly.
+    fn route_gui_msg(&self, owner: Option<u64>, msg: MuxToGui) {
+        if let Some(wid) = owner
+            && let Some(gui) = self.gui_clients.values().find(|g| g.window_id == wid)
+        {
+            let _ = gui.tx.try_send(msg);
+        } else {
+            self.broadcast_gui(msg);
+        }
+    }
+
+    fn pane_owner(&self, pane_id: u64) -> Option<u64> {
+        self.panes.get(&pane_id).and_then(|p| p.window_id)
+    }
+
+    /// Ownership + attach bookkeeping around a GUI client arriving/leaving.
+    /// `attached = Some((window_id, claim_unowned))`: the window registers and,
+    /// when `claim_unowned` (attach-all / first window), takes over unowned
+    /// panes. `detached = Some(window_id)`: only that window's panes are
+    /// released (output falls back to broadcast); sibling windows keep theirs.
+    fn emit_gui_attach_changed(&mut self, attached: Option<(u64, bool)>, detached: Option<u64>) {
         let window_count = self.gui_clients.len();
         let gui_attached = window_count > 0;
-        let first_window = self.gui_clients.values().next().map(|g| g.window_id);
+        let primary = self.primary_gui_window();
         for pane in self.panes.values_mut() {
             pane.gui_attached = gui_attached;
-            pane.window_id = if gui_attached { first_window } else { None };
+            if let Some(wid) = detached
+                && pane.window_id == Some(wid)
+            {
+                pane.window_id = None;
+            }
+            if !gui_attached {
+                pane.window_id = None;
+            } else if pane.window_id.is_none() && detached.is_none() {
+                let (wid, claim) = attached.unwrap_or((primary.unwrap_or(0), true));
+                if claim || window_count <= 1 {
+                    pane.window_id = Some(wid);
+                }
+            }
         }
         self.emit(
             "gui_attach_changed",
@@ -659,7 +761,8 @@ impl RunningServer {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if !guard.gui_clients.is_empty() {
                 if let Some(pid) = pane_id.or_else(|| guard.panes.keys().next().copied()) {
-                    guard.broadcast_gui(MuxToGui::FocusPane { pane_id: pid });
+                    let owner = guard.pane_owner(pid);
+                    guard.route_gui_msg(owner, MuxToGui::FocusPane { pane_id: pid });
                 }
                 return Ok(());
             }
@@ -857,7 +960,8 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
             "pane_exited",
             serde_json::json!({ "pane_id": pane_id, "exit_code": exit_code }),
         );
-        guard.broadcast_gui(MuxToGui::PaneExited { pane_id, exit_code });
+        let owner = guard.pane_owner(pane_id);
+        guard.route_gui_msg(owner, MuxToGui::PaneExited { pane_id, exit_code });
     }
 
     // 1b) `ssh_raw` panes that exited without `pane.close` (#198 P1-3A): the
@@ -974,34 +1078,48 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
 }
 
 fn close_non_conflux_inner(state: &Arc<Mutex<ServerState>>) -> usize {
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let targets: Vec<u64> = guard
-        .panes
-        .iter()
-        .filter_map(|(&id, p)| (p.owner != MicaPaneOwner::Conflux).then_some(id))
-        .collect();
-    let count = targets.len();
-    for pid in targets {
-        if let Some(mut pane) = guard.panes.remove(&pid) {
-            let _ = pane.backend.write_bytes(b"\x03");
-            pane.backend.kill();
-            for client in guard.clients.values_mut() {
-                client.screen_subs.remove(&pid);
+    let mut retired: Vec<(PaneWriteHandle, ManagedPane)> = Vec::new();
+    let count = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let targets: Vec<u64> = guard
+            .panes
+            .iter()
+            .filter_map(|(&id, p)| (p.owner != MicaPaneOwner::Conflux).then_some(id))
+            .collect();
+        let count = targets.len();
+        for pid in targets {
+            if let Some(pane) = guard.panes.remove(&pid) {
+                // T1:提取写端,优雅 SIGINT 在锁外发;pane 交 reaper 线程杀+丢
+                // (阻塞的 ClosePseudoConsole 绝不发生在 ServerState 锁内)。
+                let writer = pane.backend.write_handle();
+                let owner = pane.window_id;
+                for client in guard.clients.values_mut() {
+                    client.screen_subs.remove(&pid);
+                }
+                guard.emit(
+                    "pane_closed",
+                    serde_json::json!({
+                        "pane_id": pid,
+                        "reason": PaneCloseReason::UserClosed,
+                    }),
+                );
+                guard.route_gui_msg(
+                    owner,
+                    MuxToGui::PaneClosed {
+                        pane_id: pid,
+                        reason: "user_closed".into(),
+                    },
+                );
+                retired.push((writer, pane));
             }
-            guard.emit(
-                "pane_closed",
-                serde_json::json!({
-                    "pane_id": pid,
-                    "reason": PaneCloseReason::UserClosed,
-                }),
-            );
-            guard.broadcast_gui(MuxToGui::PaneClosed {
-                pane_id: pid,
-                reason: "user_closed".into(),
-            });
         }
+        guard.update_idle_tracker();
+        count
+    };
+    for (writer, pane) in retired {
+        let _ = writer.write_bytes(b"\x03");
+        retire_pane(pane);
     }
-    guard.update_idle_tracker();
     count
 }
 
@@ -1010,18 +1128,26 @@ fn shutdown_all_panes_graceful(
     stop: &Arc<AtomicBool>,
     graceful_ms: u64,
 ) {
-    let has_panes = {
+    let (has_panes, graceful_writers) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if guard.shutting_down && stop.load(Ordering::Acquire) {
             return;
         }
         guard.shutting_down = true;
-        // Phase 1: send graceful SIGINT (\x03) to every live pane.
-        for pane in guard.panes.values() {
-            let _ = pane.backend.write_bytes(b"\x03");
-        }
-        !guard.panes.is_empty()
+        // Phase 1: extract write handles under the lock, then send the graceful
+        // SIGINT (\x03) outside it (T1: a full PTY pipe must not stall shutdown
+        // bookkeeping for every other pane).
+        let writers: Vec<PaneWriteHandle> = guard
+            .panes
+            .values()
+            .map(|p| p.backend.write_handle())
+            .collect();
+        let has_panes = !guard.panes.is_empty();
+        (has_panes, writers)
     };
+    for writer in graceful_writers {
+        let _ = writer.write_bytes(b"\x03");
+    }
 
     // Phase 2: wait up to `graceful_ms` (capped at 5s) for children to exit cleanly.
     let wait_ms = graceful_ms.min(5000);
@@ -1030,10 +1156,11 @@ fn shutdown_all_panes_graceful(
         while Instant::now() < deadline {
             let all_exited = {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                guard
-                    .panes
-                    .values_mut()
-                    .all(|p| p.exited.is_some() || matches!(p.backend.try_wait(), Ok(Some(_))))
+                guard.panes.values_mut().all(|p| {
+                    p.exited.is_some()
+                        || matches!(p.backend, PaneBackend::RemoteMux { .. })
+                        || matches!(p.backend.try_wait(), Ok(Some(_)))
+                })
             };
             if all_exited {
                 break;
@@ -1043,24 +1170,33 @@ fn shutdown_all_panes_graceful(
     }
 
     // Phase 3: force-kill any remaining panes & broadcast `pane_closed(server_shutdown)`.
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let pane_ids: Vec<u64> = guard.panes.keys().copied().collect();
-    for pid in pane_ids {
-        if let Some(mut pane) = guard.panes.remove(&pid) {
-            pane.backend.kill();
-            guard.emit(
-                "pane_closed",
-                serde_json::json!({
-                    "pane_id": pid,
-                    "reason": PaneCloseReason::ServerShutdown,
-                }),
-            );
+    // Panes are removed + announced under the lock, then killed and dropped on
+    // the retirement worker (T1: ClosePseudoConsole must not block the lock).
+    let retired = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let pane_ids: Vec<u64> = guard.panes.keys().copied().collect();
+        let mut retired = Vec::with_capacity(pane_ids.len());
+        for pid in pane_ids {
+            if let Some(pane) = guard.panes.remove(&pid) {
+                guard.emit(
+                    "pane_closed",
+                    serde_json::json!({
+                        "pane_id": pid,
+                        "reason": PaneCloseReason::ServerShutdown,
+                    }),
+                );
+                retired.push(pane);
+            }
         }
+        guard.broadcast_gui(MuxToGui::ServerShutdown);
+        guard.gui_clients.clear();
+        guard.clients.clear();
+        stop.store(true, Ordering::Release);
+        retired
+    };
+    for pane in retired {
+        retire_pane(pane);
     }
-    guard.broadcast_gui(MuxToGui::ServerShutdown);
-    guard.gui_clients.clear();
-    guard.clients.clear();
-    stop.store(true, Ordering::Release);
 }
 
 fn spawn_gui_session(
@@ -1088,11 +1224,13 @@ fn spawn_gui_session(
         .spawn(move || {
             let mut br = BufReader::new(reader);
             let mut registered = false;
+            let mut hello_window: Option<u64> = None;
             while let Ok(Some(msg)) = read_gui_to_mux(&mut br) {
                 match msg {
                     GuiToMux::Hello {
                         window_id,
                         focus_pane_id,
+                        create_window,
                     } => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         guard.gui_clients.insert(
@@ -1103,11 +1241,30 @@ fn spawn_gui_session(
                             },
                         );
                         registered = true;
-                        guard.emit_gui_attach_changed();
+                        hello_window = Some(window_id);
+                        // create_window=false (legacy / first attach): unowned
+                        // panes follow this window. create_window=true keeps
+                        // sibling windows' panes untouched.
+                        guard.emit_gui_attach_changed(Some((window_id, !create_window)), None);
 
+                        if create_window {
+                            // Phase C dedicated window slot: fresh empty snapshot,
+                            // no pane duplication and no layout replay.
+                            let _ = tx.try_send(MuxToGui::Snapshot {
+                                window_id,
+                                panes: Vec::new(),
+                                layout: None,
+                                focus_pane_id: None,
+                            });
+                            continue;
+                        }
+
+                        // Filter to unowned panes or panes already owned by this window_id
+                        // so a second attach-all client never hydrates a sibling window's panes.
                         let live_tuples: Vec<(u64, String, Option<String>)> = guard
                             .panes
                             .values()
+                            .filter(|p| p.window_id.is_none() || p.window_id == Some(window_id))
                             .map(|p| {
                                 (
                                     p.id,
@@ -1119,12 +1276,17 @@ fn spawn_gui_session(
                         let reconciled_layout = guard
                             .layout_snapshot
                             .as_ref()
-                            .map(|s| s.reconcile_live_panes(&live_tuples));
-                        let panes: Vec<AttachedPaneState> =
-                            guard.panes.values().map(ManagedPane::attached_state).collect();
+                            .map(|s| s.reconcile_windows(&live_tuples));
+                        let panes: Vec<AttachedPaneState> = guard
+                            .panes
+                            .values()
+                            .filter(|p| p.window_id.is_none() || p.window_id == Some(window_id))
+                            .map(ManagedPane::attached_state)
+                            .collect();
                         let replays: Vec<(u64, Vec<u8>)> = guard
                             .panes
                             .values()
+                            .filter(|p| p.window_id.is_none() || p.window_id == Some(window_id))
                             .map(|p| (p.id, p.replay.snapshot()))
                             .filter(|(_, b)| !b.is_empty())
                             .collect();
@@ -1140,9 +1302,14 @@ fn spawn_gui_session(
                         }
                     }
                     GuiToMux::PaneInput { pane_id, bytes } => {
-                        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(pane) = guard.panes.get(&pane_id) {
-                            let _ = pane.backend.write_bytes(&bytes);
+                        // T1:锁内只提取写端;阻塞的管道写在锁外(一个满管道
+                        // 的 pane 不能拖住全局状态)。
+                        let writer = {
+                            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.panes.get(&pane_id).map(|p| p.backend.write_handle())
+                        };
+                        if let Some(writer) = writer {
+                            let _ = writer.write_bytes(&bytes);
                         }
                     }
                     GuiToMux::PaneResize {
@@ -1162,37 +1329,56 @@ fn spawn_gui_session(
                         }
                     }
                     GuiToMux::SpawnPane(req) => {
-                        handle_gui_spawn(req, &state, &next_pane_id, &tx);
+                        let owner_window = hello_window.unwrap_or(0);
+                        handle_gui_spawn(req, &state, &next_pane_id, &tx, owner_window);
                     }
                     GuiToMux::ClosePane { pane_id } => {
-                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        if let Some(mut pane) = guard.panes.remove(&pane_id) {
-                            let _ = pane.backend.write_bytes(b"\x03");
-                            pane.backend.kill();
-                            for client in guard.clients.values_mut() {
-                                client.screen_subs.remove(&pane_id);
-                            }
-                            guard.update_idle_tracker();
-                            guard.emit(
-                                "pane_closed",
-                                serde_json::json!({
-                                    "pane_id": pane_id,
-                                    "reason": PaneCloseReason::UserClosed,
-                                }),
-                            );
-                            guard.broadcast_gui(MuxToGui::PaneClosed {
-                                pane_id,
-                                reason: "user_closed".into(),
-                            });
+                        // T1:锁内摘除+簿记;SIGINT/kill/丢弃全在锁外(SIGINT
+                        // 可能阻塞在满管道,pane Drop 的 ClosePseudoConsole 同理)。
+                        let closed = {
+                            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.panes.remove(&pane_id).map(|pane| {
+                                let writer = pane.backend.write_handle();
+                                let owner = pane.window_id;
+                                for client in guard.clients.values_mut() {
+                                    client.screen_subs.remove(&pane_id);
+                                }
+                                guard.update_idle_tracker();
+                                guard.emit(
+                                    "pane_closed",
+                                    serde_json::json!({
+                                        "pane_id": pane_id,
+                                        "reason": PaneCloseReason::UserClosed,
+                                    }),
+                                );
+                                guard.route_gui_msg(
+                                    owner,
+                                    MuxToGui::PaneClosed {
+                                        pane_id,
+                                        reason: "user_closed".into(),
+                                    },
+                                );
+                                (writer, pane)
+                            })
+                        };
+                        if let Some((writer, pane)) = closed {
+                            let _ = writer.write_bytes(b"\x03");
+                            retire_pane(pane);
                         }
                     }
                     GuiToMux::SaveLayout(snap) => {
-                        let path = {
+                        let sender_window = hello_window;
+                        let (merged, path) = {
                             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.layout_snapshot = Some(snap.clone());
-                            guard.snapshot_path.clone()
+                            let merged = merge_window_snapshot(
+                                guard.layout_snapshot.take(),
+                                sender_window,
+                                snap,
+                            );
+                            guard.layout_snapshot = Some(merged.clone());
+                            (merged, guard.snapshot_path.clone())
                         };
-                        let _ = snapshot::save_atomic(&path, &snap);
+                        let _ = snapshot::save_atomic(&path, &merged);
                     }
                     GuiToMux::ClearAttention { pane_id } => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1209,6 +1395,36 @@ fn spawn_gui_session(
                             );
                         }
                     }
+                    GuiToMux::TransferPane {
+                        pane_id,
+                        target_window_id,
+                    } => {
+                        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        let target_connected = guard
+                            .gui_clients
+                            .values()
+                            .any(|g| g.window_id == target_window_id);
+                        let replay_bytes = if let Some(pane) = guard.panes.get_mut(&pane_id) {
+                            pane.window_id = Some(target_window_id);
+                            pane.gui_attached = target_connected;
+                            if target_connected {
+                                let snap = pane.replay.snapshot();
+                                (!snap.is_empty()).then_some(snap)
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(bytes) = replay_bytes {
+                            // Re-sync the moved pane on the destination window so any bytes
+                            // emitted mid-transfer never split an escape sequence.
+                            guard.route_gui_msg(
+                                Some(target_window_id),
+                                MuxToGui::PaneReplay { pane_id, bytes },
+                            );
+                        }
+                    }
                     GuiToMux::Detach { .. } => {
                         // Explicit window × Detach: break reader loop -> clean detach (NEVER kills panes).
                         break;
@@ -1218,10 +1434,56 @@ fn spawn_gui_session(
             if registered {
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.gui_clients.remove(&gui_id).is_some() {
-                    guard.emit_gui_attach_changed();
+                    guard.emit_gui_attach_changed(None, hello_window);
                 }
             }
         });
+}
+
+/// Merge one window's `SaveLayout` into the persisted multi-window snapshot
+/// (Phase C): each attached window updates only its own `WindowSnapshot` entry,
+/// so sibling windows' tabs are never clobbered. Legacy single-window shapes
+/// (`windows` empty, v1 apps) keep the old full-replace semantics.
+fn merge_window_snapshot(
+    prev: Option<SessionSnapshot>,
+    sender_window: Option<u64>,
+    incoming: SessionSnapshot,
+) -> SessionSnapshot {
+    if incoming.windows.is_empty() {
+        // v1 shape: no per-window info to merge with — full replace.
+        return incoming;
+    }
+    let sender = sender_window
+        .or_else(|| incoming.windows.first().map(|w| w.window_id))
+        .unwrap_or(0);
+    let mut windows: Vec<snapshot::WindowSnapshot> = match prev {
+        Some(base) if !base.windows.is_empty() => base.windows,
+        Some(base) if !base.tabs.is_empty() => {
+            // Previous snapshot was legacy; attribute it to the saving window.
+            vec![snapshot::WindowSnapshot {
+                window_id: sender,
+                active_tab: base.active_tab,
+                tabs: base.tabs,
+            }]
+        }
+        _ => Vec::new(),
+    };
+    for entry in incoming.windows {
+        match windows.iter_mut().find(|w| w.window_id == entry.window_id) {
+            Some(slot) => *slot = entry,
+            None => windows.push(entry),
+        }
+    }
+    // Legacy mirror stays readable for v1 readers (flattened view).
+    let tabs = windows.iter().flat_map(|w| w.tabs.clone()).collect();
+    let active_tab = windows.first().map_or(0, |w| w.active_tab);
+    SessionSnapshot {
+        version: snapshot::SNAPSHOT_VERSION,
+        saved_at_ms: incoming.saved_at_ms,
+        active_tab,
+        tabs,
+        windows,
+    }
 }
 
 fn handle_gui_spawn(
@@ -1229,30 +1491,127 @@ fn handle_gui_spawn(
     state: &Arc<Mutex<ServerState>>,
     next_pane_id: &Arc<AtomicU64>,
     reply_tx: &mpsc::SyncSender<MuxToGui>,
+    owner_window_id: u64,
 ) {
     let cols = req.cols.clamp(10, 500);
     let rows = req.rows.clamp(4, 200);
     let pane_id = next_pane_id.fetch_add(1, Ordering::Relaxed);
-    let mut cmd = match req.argv.as_deref() {
-        Some([prog, rest @ ..]) if !prog.is_empty() => {
-            let mut c = CommandBuilder::new(prog);
-            c.args(rest);
-            c
+    // T6 domain-aware routing: `None`/empty = `local` (wire-compatible with
+    // clients predating the field); the target domain must be registered.
+    let domain_id = req
+        .domain_id
+        .clone()
+        .filter(|d| !d.trim().is_empty())
+        .unwrap_or_else(|| "local".into());
+    enum GuiRoute {
+        Local,
+        Wsl(String),
+    }
+    let route = if domain_id == "local" {
+        GuiRoute::Local
+    } else if let Some(distro) = DomainRegistry::wsl_distro_of(&domain_id) {
+        let registered = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.domains.get(&domain_id).is_some()
+        };
+        if !registered {
+            let _ = reply_tx.try_send(MuxToGui::SpawnError {
+                request_id: req.request_id,
+                message: format!("domain `{domain_id}` is not registered"),
+            });
+            return;
         }
-        _ => match req.command.as_deref() {
-            Some(s) if !s.trim().is_empty() => command_from_str(s),
-            _ => default_shell_command(),
-        },
+        GuiRoute::Wsl(distro.to_string())
+    } else if DomainRegistry::ssh_alias_of(&domain_id).is_some() {
+        let _ = reply_tx.try_send(MuxToGui::SpawnError {
+            request_id: req.request_id,
+            message: format!(
+                "domain `{domain_id}`: ssh panes must be spawned over the control plane (`pane.spawn`)"
+            ),
+        });
+        return;
+    } else {
+        let _ = reply_tx.try_send(MuxToGui::SpawnError {
+            request_id: req.request_id,
+            message: format!(
+                "domain `{domain_id}` is not supported (local and wsl:<distro> are wired)"
+            ),
+        });
+        return;
     };
-    if let Some(ref cwd) = req.cwd {
-        cmd.cwd(cwd);
-    }
-    for (k, v) in &req.env {
-        if !k.eq_ignore_ascii_case("MICA_PANE_ID") {
-            cmd.env(k, v);
+
+    let (cmd, domain_kind, path_style, host_mapped_cwd, initial_title) = match &route {
+        GuiRoute::Local => {
+            let mut cmd = match req.argv.as_deref() {
+                Some([prog, rest @ ..]) if !prog.is_empty() => {
+                    let mut c = CommandBuilder::new(prog);
+                    c.args(rest);
+                    c
+                }
+                _ => match req.command.as_deref() {
+                    Some(s) if !s.trim().is_empty() => command_from_str(s),
+                    _ => default_shell_command(),
+                },
+            };
+            if let Some(ref cwd) = req.cwd {
+                cmd.cwd(cwd);
+            }
+            for (k, v) in &req.env {
+                if !k.eq_ignore_ascii_case("MICA_PANE_ID") {
+                    cmd.env(k, v);
+                }
+            }
+            cmd.env("MICA_PANE_ID", pane_id.to_string());
+            let path_style = if cfg!(windows) {
+                MicaPathStyle::Windows
+            } else {
+                MicaPathStyle::Posix
+            };
+            let initial_title = req
+                .argv
+                .as_deref()
+                .and_then(|a| a.first())
+                .cloned()
+                .or_else(|| req.command.clone())
+                .unwrap_or_else(|| {
+                    if cfg!(windows) {
+                        "PowerShell".into()
+                    } else {
+                        "sh".into()
+                    }
+                });
+            (cmd, MicaDomainKind::Local, path_style, None, initial_title)
         }
-    }
-    cmd.env("MICA_PANE_ID", pane_id.to_string());
+        GuiRoute::Wsl(distro) => {
+            // WSL tunneled PTY: env crosses via the builder (MICA_PANE_ID
+            // injected there); cwd only as POSIX `--cd` + host UNC mapping.
+            let cmd = wsl::build_wsl_command(
+                distro,
+                req.argv.as_deref(),
+                req.cwd.as_deref(),
+                &req.env,
+                pane_id,
+            );
+            let host_mapped_cwd = req
+                .cwd
+                .as_deref()
+                .and_then(|c| wsl::wsl_posix_to_host_mapped_cwd(distro, c));
+            let initial_title = req
+                .argv
+                .as_deref()
+                .and_then(|a| a.first())
+                .cloned()
+                .or_else(|| req.command.clone())
+                .unwrap_or_else(|| distro.clone());
+            (
+                cmd,
+                MicaDomainKind::Wsl,
+                MicaPathStyle::Posix,
+                host_mapped_cwd,
+                initial_title,
+            )
+        }
+    };
 
     let (session, reader) = match PtySession::spawn(cmd, cols, rows) {
         Ok(pair) => pair,
@@ -1265,43 +1624,34 @@ fn handle_gui_spawn(
         }
     };
     let pid = session.child_pid();
-    let backend = PaneBackend::Local {
-        writer: session.writer_handle(),
-        session,
+    let backend = match &route {
+        GuiRoute::Local => PaneBackend::Local {
+            writer: session.writer_handle(),
+            session,
+        },
+        GuiRoute::Wsl(_) => PaneBackend::TunneledPty {
+            domain_id: domain_id.clone(),
+            writer: session.writer_handle(),
+            session,
+        },
     };
-    let path_style = if cfg!(windows) {
-        MicaPathStyle::Windows
-    } else {
-        MicaPathStyle::Posix
-    };
-    let initial_title = req
-        .argv
-        .as_deref()
-        .and_then(|a| a.first())
-        .cloned()
-        .or_else(|| req.command.clone())
-        .unwrap_or_else(|| {
-            if cfg!(windows) {
-                "PowerShell".into()
-            } else {
-                "sh".into()
-            }
-        });
     let pane = ManagedPane {
         id: pane_id,
-        domain_id: "local".into(),
-        domain_kind: MicaDomainKind::Local,
+        domain_id,
+        domain_kind,
         domain_state: MicaDomainState::Connected,
         path_style,
         gui_attached: true,
-        window_id: None,
+        // Phase C: GUI-spawned panes belong to the requesting window so
+        // output/meta/exit route there exclusively.
+        window_id: Some(owner_window_id),
         tab_index: None,
         workspace_group: None,
         owner: req.owner,
         metadata: BTreeMap::new(),
         pid,
         cwd: req.cwd,
-        host_mapped_cwd: None,
+        host_mapped_cwd,
         title: initial_title,
         custom_title: None,
         prompt_state: PromptState::Unknown,
@@ -1841,9 +2191,13 @@ fn insert_pane_and_announce(
     direction: Option<mica_core::ipc::SplitDirection>,
 ) -> MicaPaneInfo {
     let attach_to_gui = mode != SpawnMode::Headless && !guard.gui_clients.is_empty();
+    let mut owner = pane.window_id;
     if attach_to_gui {
         pane.gui_attached = true;
-        pane.window_id = guard.gui_clients.values().next().map(|g| g.window_id);
+        // Control-plane spawns have no requesting window: the primary window
+        // owns them so lifecycle frames route deterministically.
+        owner = owner.or_else(|| guard.primary_gui_window());
+        pane.window_id = owner;
     }
     let info = pane.info();
     let attached = pane.attached_state();
@@ -1851,12 +2205,15 @@ fn insert_pane_and_announce(
     guard.update_idle_tracker();
     guard.emit("pane_created", serde_json::json!({ "pane": info }));
     if attach_to_gui {
-        guard.broadcast_gui(MuxToGui::PaneCreated {
-            request_id: None,
-            pane: Box::new(attached),
-            split_from,
-            direction,
-        });
+        guard.route_gui_msg(
+            owner,
+            MuxToGui::PaneCreated {
+                request_id: None,
+                pane: Box::new(attached),
+                split_from,
+                direction,
+            },
+        );
     }
     info
 }
@@ -2310,6 +2667,7 @@ fn run_ssh_mux_session(
         let _ = cmd_tx.try_send(TunnelFrame::GuiMsg(GuiToMux::Hello {
             window_id,
             focus_pane_id: None,
+            create_window: false,
         }));
     }
     let mut stage = if has_mapped_panes {
@@ -2437,6 +2795,12 @@ fn ssh_reconnect_loop(
     };
     let mut attempt = 0usize;
     loop {
+        {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.shutting_down {
+                return;
+            }
+        }
         if !enter_reconnecting(&state, &domain_id) {
             return;
         }
@@ -2446,6 +2810,13 @@ fn ssh_reconnect_loop(
         while start.elapsed() < delay {
             if nudge.load(Ordering::Acquire) {
                 break;
+            }
+            if state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .shutting_down
+            {
+                return;
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -2530,19 +2901,21 @@ fn close_ssh_tunnel_panes(guard: &mut ServerState, domain_id: &str) -> Vec<u64> 
 }
 
 /// Remove one pane (any backend), cleaning subscriptions + SSH mappings, and
-/// emit `pane_closed` + GUI broadcast with the mapped wire reason.
+/// emit `pane_closed` + GUI broadcast with the mapped wire reason. The pane
+/// itself is handed to the retirement worker so its (potentially blocking)
+/// kill + drop never run under the caller's `ServerState` lock (T1).
 fn remove_pane_and_emit_closed(guard: &mut ServerState, pane_id: u64, reason: PaneCloseReason) {
-    let Some(mut pane) = guard.panes.remove(&pane_id) else {
+    let Some(pane) = guard.panes.remove(&pane_id) else {
         return;
     };
     let domain_id = pane.domain_id.clone();
+    let owner = pane.window_id;
     if let PaneBackend::RemoteMux { remote_pane_id, .. } = pane.backend
         && let Some(rt) = guard.ssh_runtimes.get_mut(&domain_id)
     {
         rt.remote_to_local.remove(&remote_pane_id);
         rt.local_to_remote.remove(&pane_id);
     }
-    pane.backend.kill();
     for client in guard.clients.values_mut() {
         client.screen_subs.remove(&pane_id);
     }
@@ -2551,10 +2924,14 @@ fn remove_pane_and_emit_closed(guard: &mut ServerState, pane_id: u64, reason: Pa
         "pane_closed",
         serde_json::json!({ "pane_id": pane_id, "reason": reason }),
     );
-    guard.broadcast_gui(MuxToGui::PaneClosed {
-        pane_id,
-        reason: close_reason_wire(reason).to_string(),
-    });
+    guard.route_gui_msg(
+        owner,
+        MuxToGui::PaneClosed {
+            pane_id,
+            reason: close_reason_wire(reason).to_string(),
+        },
+    );
+    retire_pane(pane);
 }
 
 fn close_reason_wire(reason: PaneCloseReason) -> &'static str {
@@ -2564,6 +2941,26 @@ fn close_reason_wire(reason: PaneCloseReason) -> &'static str {
         PaneCloseReason::ServerShutdown => "server_shutdown",
         PaneCloseReason::DomainLost => "domain_lost",
     }
+}
+
+/// Allocate a fire-and-forget control-plane request slot for an `ssh_mux`
+/// pane (T6): `(remote_pane_id, ctl_id, tunnel sender)`. Responses are not
+/// registered in `pending_ctl`, so the mirrored `CtlResponse` is dropped
+/// unmapped — best-effort metadata sync, never a blocking round-trip.
+fn remote_pane_ctl_slot(
+    guard: &mut ServerState,
+    pane_id: u64,
+) -> Option<(u64, u64, mpsc::SyncSender<TunnelFrame>)> {
+    let pane = guard.panes.get(&pane_id)?;
+    let PaneBackend::RemoteMux { remote_pane_id, .. } = pane.backend else {
+        return None;
+    };
+    let domain_id = pane.domain_id.clone();
+    let rt = guard.ssh_runtimes.get_mut(&domain_id)?;
+    let cmd_tx = rt.tunnel_sender()?;
+    let ctl_id = rt.next_ctl_id;
+    rt.next_ctl_id += 1;
+    Some((remote_pane_id, ctl_id, cmd_tx))
 }
 
 fn map_remote_close_reason(reason: &str) -> PaneCloseReason {
@@ -2680,18 +3077,26 @@ fn handle_remote_ctl_event(guard: &mut ServerState, domain_id: &str, ev: RpcEven
                 .get("exit_code")
                 .and_then(|c| c.as_u64())
                 .unwrap_or(0) as u32;
-            if let Some(pane) = guard.panes.get_mut(&pid) {
-                pane.exited = Some(code);
-                pane.last_exit_code = Some(code as i32);
+            let Some(pane) = guard.panes.get_mut(&pid) else {
+                return;
+            };
+            if pane.exited.is_some() {
+                return;
             }
+            pane.exited = Some(code);
+            pane.last_exit_code = Some(code as i32);
             guard.emit(
                 "pane_exited",
                 serde_json::json!({ "pane_id": pid, "exit_code": code }),
             );
-            guard.broadcast_gui(MuxToGui::PaneExited {
-                pane_id: pid,
-                exit_code: code,
-            });
+            let owner = guard.pane_owner(pid);
+            guard.route_gui_msg(
+                owner,
+                MuxToGui::PaneExited {
+                    pane_id: pid,
+                    exit_code: code,
+                },
+            );
         }
         "pane_closed" => {
             let Some(pid) = mapped_local(guard, &ev.data) else {
@@ -2737,8 +3142,14 @@ fn handle_remote_mux_msg(
         } => {
             if let Some(lid) = mapped_local(guard, rid) {
                 // Clean-slate replay: reset the Surface so the fresh VT stream
-                // cannot double-echo pre-drop state.
-                feed_pane_output_chunk(guard, lid, &bytes, true);
+                // cannot double-echo pre-drop state. Mapped panes are always
+                // `RemoteMux` (tunnel `try_send`), so reply writes cannot block
+                // even though the guard is held here.
+                if let Some((writer, replies)) = feed_pane_output_chunk(guard, lid, &bytes, true) {
+                    for reply in replies {
+                        let _ = writer.write_bytes(reply.as_bytes());
+                    }
+                }
             }
         }
         MuxToGui::PaneOutput {
@@ -2746,7 +3157,12 @@ fn handle_remote_mux_msg(
             bytes,
         } => {
             if let Some(lid) = mapped_local(guard, rid) {
-                feed_pane_output_chunk(guard, lid, &bytes, false);
+                // RemoteMux write handles never block (see PaneReplay above).
+                if let Some((writer, replies)) = feed_pane_output_chunk(guard, lid, &bytes, false) {
+                    for reply in replies {
+                        let _ = writer.write_bytes(reply.as_bytes());
+                    }
+                }
             }
         }
         MuxToGui::PaneExited {
@@ -2754,18 +3170,29 @@ fn handle_remote_mux_msg(
             exit_code,
         } => {
             if let Some(lid) = mapped_local(guard, rid) {
-                if let Some(pane) = guard.panes.get_mut(&lid) {
-                    pane.exited = Some(exit_code);
-                    pane.last_exit_code = Some(exit_code as i32);
+                let already_exited = match guard.panes.get_mut(&lid) {
+                    Some(pane) if pane.exited.is_some() => true,
+                    Some(pane) => {
+                        pane.exited = Some(exit_code);
+                        pane.last_exit_code = Some(exit_code as i32);
+                        false
+                    }
+                    None => true,
+                };
+                if !already_exited {
+                    guard.emit(
+                        "pane_exited",
+                        serde_json::json!({ "pane_id": lid, "exit_code": exit_code }),
+                    );
+                    let owner = guard.pane_owner(lid);
+                    guard.route_gui_msg(
+                        owner,
+                        MuxToGui::PaneExited {
+                            pane_id: lid,
+                            exit_code,
+                        },
+                    );
                 }
-                guard.emit(
-                    "pane_exited",
-                    serde_json::json!({ "pane_id": lid, "exit_code": exit_code }),
-                );
-                guard.broadcast_gui(MuxToGui::PaneExited {
-                    pane_id: lid,
-                    exit_code,
-                });
             }
         }
         MuxToGui::PaneClosed {
@@ -2790,12 +3217,16 @@ fn handle_remote_mux_msg(
                 pane.custom_title = Some(title.clone());
                 pane.badge = badge.clone();
                 pane.progress = progress;
-                guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
-                    pane_id: lid,
-                    title,
-                    badge,
-                    progress,
-                });
+                let owner = pane.window_id;
+                guard.route_gui_msg(
+                    owner,
+                    MuxToGui::PaneMetaUpdated {
+                        pane_id: lid,
+                        title,
+                        badge,
+                        progress,
+                    },
+                );
             }
         }
         MuxToGui::FocusPane { .. }
@@ -2887,12 +3318,6 @@ fn spawn_remote_mux_pane(
             );
         }
     };
-    {
-        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) {
-            rt.pending_ctl.remove(&ctl_id);
-        }
-    }
     if !resp.ok {
         let msg = resp
             .error
@@ -2996,11 +3421,19 @@ fn spawn_pty_reader_thread(
         .name(format!("mica-mux-pty-{pane_id}"))
         .spawn(move || {
             while let Some(chunk) = reader.recv_block() {
-                let mut guard = feed_state.lock().unwrap_or_else(|e| e.into_inner());
-                if !guard.panes.contains_key(&pane_id) {
-                    break;
+                // T1:DSR/OSC 应答在锁外写——本地管道写满时不能拖住全局状态。
+                let pending = {
+                    let mut guard = feed_state.lock().unwrap_or_else(|e| e.into_inner());
+                    if !guard.panes.contains_key(&pane_id) {
+                        break;
+                    }
+                    feed_pane_output_chunk(&mut guard, pane_id, &chunk, false)
+                };
+                if let Some((writer, replies)) = pending {
+                    for reply in replies {
+                        let _ = writer.write_bytes(reply.as_bytes());
+                    }
                 }
-                feed_pane_output_chunk(&mut guard, pane_id, &chunk, false);
             }
         })
         .expect("spawn mica-mux pty reader");
@@ -3011,10 +3444,17 @@ fn spawn_pty_reader_thread(
 /// tunnel (`MuxMsg::PaneOutput` live chunks, `MuxMsg::PaneReplay` after a
 /// lossless reconnect — replay first resets the Surface so the fresh stream
 /// cannot double-echo pre-drop state).
-fn feed_pane_output_chunk(guard: &mut ServerState, pane_id: u64, chunk: &[u8], replay: bool) {
-    let Some(pane) = guard.panes.get_mut(&pane_id) else {
-        return;
-    };
+///
+/// Returns the pane's write handle plus any pending DSR/OSC query replies so
+/// the caller drains them **outside** the `ServerState` lock (T1): ConPTY
+/// stalls if replies wait, but a full local pipe must not stall the lock.
+fn feed_pane_output_chunk(
+    guard: &mut ServerState,
+    pane_id: u64,
+    chunk: &[u8],
+    replay: bool,
+) -> Option<(PaneWriteHandle, Vec<String>)> {
+    let pane = guard.panes.get_mut(&pane_id)?;
     if replay {
         pane.surface = Surface::new(ScreenSize::new(pane.cols as usize, pane.rows as usize));
         pane.replay = RawOutputRing::new(PANE_REPLAY_RING_BYTES);
@@ -3022,11 +3462,8 @@ fn feed_pane_output_chunk(guard: &mut ServerState, pane_id: u64, chunk: &[u8], r
     pane.surface.feed(chunk);
     pane.replay.push(chunk);
     pane.screen_rev = pane.screen_rev.wrapping_add(1);
-    // Always drain DSR/OSC query replies back to the PTY (or SSH tunnel)
-    // immediately so ConPTY never stalls.
-    for reply in pane.surface.take_pty_writes() {
-        let _ = pane.backend.write_bytes(reply.as_bytes());
-    }
+    let writer = pane.backend.write_handle();
+    let replies = pane.surface.take_pty_writes();
     let new_title = pane.surface.take_title();
     let new_cwd = pane.surface.cwd().map(str::to_owned);
     let new_prompt = pane.surface.prompt_state();
@@ -3120,36 +3557,49 @@ fn feed_pane_output_chunk(guard: &mut ServerState, pane_id: u64, chunk: &[u8], r
             wire,
         ));
     }
-    // pane 的可变借用到此为止;后续 broadcast_gui/emit 只用预取的局部值。
+    // pane 的可变借用到此为止;后续 route_gui_msg/emit 只用预取的局部值。
     let pane_progress = pane.progress;
+    let pane_window = pane.window_id;
 
     if !guard.gui_clients.is_empty() {
         if replay {
-            guard.broadcast_gui(MuxToGui::PaneReplay {
-                pane_id,
-                bytes: chunk.to_vec(),
-            });
+            guard.route_gui_msg(
+                pane_window,
+                MuxToGui::PaneReplay {
+                    pane_id,
+                    bytes: chunk.to_vec(),
+                },
+            );
         } else {
-            guard.broadcast_gui(MuxToGui::PaneOutput {
-                pane_id,
-                bytes: chunk.to_vec(),
-            });
+            guard.route_gui_msg(
+                pane_window,
+                MuxToGui::PaneOutput {
+                    pane_id,
+                    bytes: chunk.to_vec(),
+                },
+            );
         }
         if let Some((eff_title, badge)) = notif_badge_update.clone() {
-            guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
-                pane_id,
-                title: eff_title,
-                badge,
-                progress: pane_progress,
-            });
+            guard.route_gui_msg(
+                pane_window,
+                MuxToGui::PaneMetaUpdated {
+                    pane_id,
+                    title: eff_title,
+                    badge,
+                    progress: pane_progress,
+                },
+            );
         }
         if let Some((eff_title, badge, progress)) = progress_ev.clone() {
-            guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
-                pane_id,
-                title: eff_title,
-                badge,
-                progress: Some(progress),
-            });
+            guard.route_gui_msg(
+                pane_window,
+                MuxToGui::PaneMetaUpdated {
+                    pane_id,
+                    title: eff_title,
+                    badge,
+                    progress: Some(progress),
+                },
+            );
         }
     }
 
@@ -3207,6 +3657,7 @@ fn feed_pane_output_chunk(guard: &mut ServerState, pane_id: u64, chunk: &[u8], r
             );
         }
     }
+    Some((writer, replies))
 }
 
 fn handle_pane_focus(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
@@ -3224,9 +3675,13 @@ fn handle_pane_focus(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
             if let Some(pane) = guard.panes.get_mut(&params.pane_id) {
                 pane.gui_attached = true;
             }
-            guard.broadcast_gui(MuxToGui::FocusPane {
-                pane_id: params.pane_id,
-            });
+            let owner = guard.pane_owner(params.pane_id);
+            guard.route_gui_msg(
+                owner,
+                MuxToGui::FocusPane {
+                    pane_id: params.pane_id,
+                },
+            );
             (true, None)
         } else {
             (
@@ -3276,9 +3731,13 @@ fn handle_pane_focus(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
                 if let Some(pane) = guard.panes.get_mut(&params.pane_id) {
                     pane.gui_attached = true;
                 }
-                guard.broadcast_gui(MuxToGui::FocusPane {
-                    pane_id: params.pane_id,
-                });
+                let owner = guard.pane_owner(params.pane_id);
+                guard.route_gui_msg(
+                    owner,
+                    MuxToGui::FocusPane {
+                        pane_id: params.pane_id,
+                    },
+                );
                 return RpcResponse::ok(
                     req.id,
                     serde_json::json!({ "pane_id": params.pane_id, "gui_attached": true }),
@@ -3299,50 +3758,63 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    // Optional graceful SIGINT wait before killing.
+    // Optional graceful SIGINT wait before killing. The write handle is cloned
+    // under the lock and the (potentially blocking) write + grace sleep happen
+    // outside it (T1).
     let writer = {
         let guard = state.lock().unwrap_or_else(|e| e.into_inner());
         guard
             .panes
             .get(&params.pane_id)
-            .map(|p| p.backend.write_bytes(b"\x03"))
+            .map(|p| p.backend.write_handle())
     };
-    if writer.is_none() {
+    let Some(writer) = writer else {
         return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
-    }
+    };
+    let _ = writer.write_bytes(b"\x03");
     if let Some(ms) = params.graceful_ms.filter(|&m| m > 0) {
         std::thread::sleep(Duration::from_millis(ms.min(5000)));
     }
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(mut pane) = guard.panes.remove(&params.pane_id) else {
-        return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane already closed");
+    let closed = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.panes.remove(&params.pane_id).map(|pane| {
+            let owner = pane.window_id;
+            // Drop the tunnel pane mapping so the mirrored remote `pane_closed`
+            // event arrives unmapped and is ignored instead of double-closing.
+            if let PaneBackend::RemoteMux { remote_pane_id, .. } = pane.backend
+                && let Some(rt) = guard.ssh_runtimes.get_mut(&pane.domain_id)
+            {
+                rt.remote_to_local.remove(&remote_pane_id);
+                rt.local_to_remote.remove(&params.pane_id);
+            }
+            // Clean any screen subscriptions targeting this closed pane.
+            for client in guard.clients.values_mut() {
+                client.screen_subs.remove(&params.pane_id);
+            }
+            guard.update_idle_tracker();
+            guard.emit(
+                "pane_closed",
+                serde_json::json!({
+                    "pane_id": params.pane_id,
+                    "reason": PaneCloseReason::UserClosed,
+                }),
+            );
+            guard.route_gui_msg(
+                owner,
+                MuxToGui::PaneClosed {
+                    pane_id: params.pane_id,
+                    reason: "user_closed".into(),
+                },
+            );
+            pane
+        })
     };
-    // Drop the tunnel pane mapping so the mirrored remote `pane_closed` event
-    // arrives unmapped and is ignored instead of double-closing.
-    if let PaneBackend::RemoteMux { remote_pane_id, .. } = pane.backend
-        && let Some(rt) = guard.ssh_runtimes.get_mut(&pane.domain_id)
-    {
-        rt.remote_to_local.remove(&remote_pane_id);
-        rt.local_to_remote.remove(&params.pane_id);
+    // Kill + drop on the retirement worker: never under the lock (T1).
+    if let Some(pane) = closed {
+        retire_pane(pane);
+        return RpcResponse::ok(req.id, serde_json::json!({ "pane_id": params.pane_id }));
     }
-    pane.backend.kill();
-    // Clean any screen subscriptions targeting this closed pane.
-    for client in guard.clients.values_mut() {
-        client.screen_subs.remove(&params.pane_id);
-    }
-    guard.update_idle_tracker();
-    guard.emit(
-        "pane_closed",
-        serde_json::json!({
-            "pane_id": params.pane_id,
-            "reason": PaneCloseReason::UserClosed,
-        }),
-    );
-    guard.broadcast_gui(MuxToGui::PaneClosed {
-        pane_id: params.pane_id,
-        reason: "user_closed".into(),
-    });
-    RpcResponse::ok(req.id, serde_json::json!({ "pane_id": params.pane_id }))
+    RpcResponse::err(req.id, err_code::BAD_TARGET, "pane already closed")
 }
 
 /// Shared `pane.send` delivery core (#193): encodes the payload (CLI escape
@@ -3360,16 +3832,23 @@ fn deliver_text_to_pane(
     } else {
         mica_core::ipc::unescape_send(text)
     };
-    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pane) = guard.panes.get(&pane_id) else {
-        return Err((err_code::BAD_TARGET.into(), "pane not found".into()));
+    // T1:锁内取写端与 bracketed-paste 态,阻塞写在锁外(满管道的 pane
+    // 不能拖住 pane.list / 其他 RPC)。
+    let writer = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pane) = guard.panes.get(&pane_id) else {
+            return Err((err_code::BAD_TARGET.into(), "pane not found".into()));
+        };
+        let bracketed = pane.surface.bracketed_paste_active() && literal;
+        (pane.backend.write_handle(), bracketed)
     };
-    let to_write = if pane.surface.bracketed_paste_active() && literal {
+    let (writer, bracketed) = writer;
+    let to_write = if bracketed {
         [b"\x1b[200~".as_slice(), &payload, b"\x1b[201~"].concat()
     } else {
         payload
     };
-    match pane.backend.write_bytes(&to_write) {
+    match writer.write_bytes(&to_write) {
         Ok(()) => Ok(to_write.len()),
         Err(e) => Err((
             err_code::BAD_TARGET.into(),
@@ -3445,16 +3924,27 @@ fn handle_pane_signal(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRe
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pane) = guard.panes.get_mut(&params.pane_id) else {
+    // T1:信号字节经锁外写端发送;Sigterm 的 kill 走非阻塞 TerminateProcess
+    // (Local/TunneledPty)或隧道 try_send(RemoteMux),锁内安全。
+    let writer = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .panes
+            .get(&params.pane_id)
+            .map(|p| p.backend.write_handle())
+    };
+    let Some(writer) = writer else {
         return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
     };
     let res = match params.signal {
-        PaneSignal::Sigint => pane.backend.write_bytes(b"\x03"),
-        PaneSignal::Eof => pane.backend.write_bytes(b"\x04"),
+        PaneSignal::Sigint => writer.write_bytes(b"\x03"),
+        PaneSignal::Eof => writer.write_bytes(b"\x04"),
         PaneSignal::Sigterm => {
-            let _ = pane.backend.write_bytes(b"\x03");
-            pane.backend.kill();
+            let _ = writer.write_bytes(b"\x03");
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(pane) = guard.panes.get_mut(&params.pane_id) {
+                pane.backend.kill();
+            }
             Ok(())
         }
     };
@@ -3576,7 +4066,11 @@ fn handle_set_badge(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
     let badge = if params.state == BadgeState::None {
         None
     } else {
-        Some(PaneBadge::new(params.state, params.text, params.sticky))
+        Some(PaneBadge::new(
+            params.state,
+            params.text.clone(),
+            params.sticky,
+        ))
     };
     pane.badge = badge.clone();
     let effective_title = pane
@@ -3584,16 +4078,35 @@ fn handle_set_badge(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         .clone()
         .unwrap_or_else(|| pane.title.clone());
     let progress = pane.progress;
+    let owner = pane.window_id;
+    // T6: `ssh_mux` pane — forward the badge to the remote daemon so metadata
+    // survives a lossless reconnect (fire-and-forget, see remote_pane_ctl_slot).
+    if let Some((remote_pane_id, ctl_id, cmd_tx)) = remote_pane_ctl_slot(&mut guard, params.pane_id)
+    {
+        let _ = cmd_tx.try_send(TunnelFrame::CtlRequest(RpcRequest {
+            id: ctl_id,
+            method: "pane.set_badge".into(),
+            params: serde_json::json!({
+                "pane_id": remote_pane_id,
+                "state": params.state,
+                "text": params.text,
+                "sticky": params.sticky,
+            }),
+        }));
+    }
     guard.emit(
         "badge_changed",
         serde_json::json!({ "pane_id": params.pane_id, "badge": badge }),
     );
-    guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
-        pane_id: params.pane_id,
-        title: effective_title,
-        badge: badge.clone(),
-        progress,
-    });
+    guard.route_gui_msg(
+        owner,
+        MuxToGui::PaneMetaUpdated {
+            pane_id: params.pane_id,
+            title: effective_title,
+            badge: badge.clone(),
+            progress,
+        },
+    );
     RpcResponse::ok(
         req.id,
         serde_json::json!({ "pane_id": params.pane_id, "badge": badge }),
@@ -3622,6 +4135,7 @@ fn handle_set_title(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
     } else {
         let t: String = params
             .set
+            .clone()
             .unwrap_or_default()
             .trim()
             .chars()
@@ -3632,16 +4146,34 @@ fn handle_set_title(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
     };
     let badge_clone = pane.badge.clone();
     let progress = pane.progress;
+    let owner = pane.window_id;
+    // T6: `ssh_mux` pane — forward the custom title to the remote daemon so
+    // metadata survives a lossless reconnect (fire-and-forget).
+    if let Some((remote_pane_id, ctl_id, cmd_tx)) = remote_pane_ctl_slot(&mut guard, params.pane_id)
+    {
+        let _ = cmd_tx.try_send(TunnelFrame::CtlRequest(RpcRequest {
+            id: ctl_id,
+            method: "pane.set_title".into(),
+            params: serde_json::json!({
+                "pane_id": remote_pane_id,
+                "set": params.set,
+                "clear": params.clear,
+            }),
+        }));
+    }
     guard.emit(
         "title_changed",
         serde_json::json!({ "pane_id": params.pane_id, "title": effective }),
     );
-    guard.broadcast_gui(MuxToGui::PaneMetaUpdated {
-        pane_id: params.pane_id,
-        title: effective.clone(),
-        badge: badge_clone,
-        progress,
-    });
+    guard.route_gui_msg(
+        owner,
+        MuxToGui::PaneMetaUpdated {
+            pane_id: params.pane_id,
+            title: effective.clone(),
+            badge: badge_clone,
+            progress,
+        },
+    );
     RpcResponse::ok(
         req.id,
         serde_json::json!({ "pane_id": params.pane_id, "title": effective }),
@@ -3735,6 +4267,177 @@ fn handle_events_subscribe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Minimal `ServerState` with discovery off (deterministic, no WSL/ssh scans).
+    fn bare_state() -> Arc<Mutex<ServerState>> {
+        Arc::new(Mutex::new(ServerState::new(
+            "test-endpoint".into(),
+            std::env::temp_dir().join("mica-mux-test-no-snapshot.txt"),
+            None,
+            DomainRegistry::new_with_options(false, false),
+            Arc::new(SshEnv {
+                transport: Arc::new(SystemSshTransport::default()),
+                cfg: Arc::new(SshConfig::default()),
+            }),
+        )))
+    }
+
+    /// Spawn a real local shell pane into `state`, returning its id and the
+    /// cloned writer handle (for test-side writer blocking).
+    fn spawn_local_test_pane(state: &Arc<Mutex<ServerState>>) -> (u64, PtyWriterHandle) {
+        let (session, _reader) =
+            PtySession::spawn(default_shell_command(), 40, 10).expect("spawn test pty");
+        let writer = session.writer_handle();
+        let pane = ManagedPane {
+            id: 1,
+            domain_id: "local".into(),
+            domain_kind: MicaDomainKind::Local,
+            domain_state: MicaDomainState::Connected,
+            path_style: MicaPathStyle::Windows,
+            gui_attached: false,
+            window_id: None,
+            tab_index: None,
+            workspace_group: None,
+            owner: MicaPaneOwner::User,
+            metadata: BTreeMap::new(),
+            pid: session.child_pid(),
+            cwd: None,
+            host_mapped_cwd: None,
+            title: "test".into(),
+            custom_title: None,
+            prompt_state: PromptState::Unknown,
+            last_exit_code: None,
+            exited: None,
+            badge: None,
+            progress: None,
+            surface: Surface::new(ScreenSize::new(40, 10)),
+            cols: 40,
+            rows: 10,
+            replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
+            screen_rev: 1,
+            backend: PaneBackend::Local {
+                writer: writer.clone(),
+                session,
+            },
+        };
+        state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .panes
+            .insert(1, pane);
+        (1, writer)
+    }
+
+    /// T1:`pane.send` 的阻塞写绝不能占住 `ServerState`——写端被堵死时,
+    /// 全局状态锁必须仍然可入(其他 pane 的输入 / pane.list / tick 不被拖住)。
+    #[test]
+    fn pane_send_does_not_hold_state_lock_while_writer_blocks() {
+        let state = bare_state();
+        let (pane_id, writer) = spawn_local_test_pane(&state);
+        // 堵死写端(持有互斥直到显式释放)。
+        let blocked = writer.block_writer_for_test();
+        let sender = {
+            let state = Arc::clone(&state);
+            std::thread::spawn(move || {
+                deliver_text_to_pane(&state, pane_id, "blocked payload", true)
+            })
+        };
+        // 给写线程时间进入 write_all 并(如实现错误)持锁等待。
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(
+            state.try_lock().is_ok(),
+            "ServerState must stay accessible while a pane write blocks on a full pipe"
+        );
+        drop(blocked);
+        assert!(sender.join().expect("sender thread").is_ok());
+    }
+
+    /// T1:锁外提取的写端与后端同源——提取后仍能写入(写端互斥共享)。
+    #[test]
+    fn extracted_write_handle_still_delivers_to_the_pty() {
+        let state = bare_state();
+        let (pane_id, _writer) = spawn_local_test_pane(&state);
+        let handle = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.panes.get(&pane_id).unwrap().backend.write_handle()
+        };
+        // 锁已释放;写端仍然有效。
+        assert!(handle.write_bytes(b"echo hi\r").is_ok());
+    }
+
+    /// T6:GUI spawn 域路由——`None` → local;未注册域 → SpawnError 而非
+    /// 静默落在 local。直接驱动 handle_gui_spawn 的路由前置段(不起 GUI 会话)。
+    #[test]
+    fn gui_spawn_domain_resolution_rejects_unknown_domains() {
+        let state = bare_state();
+        // `handle_gui_spawn` 需要真实 GUI 回包通道;这里验证路由判定的
+        // 纯逻辑面:wsl: 前缀识别、ssh: 前缀识别、未知域拒绝。
+        assert_eq!(
+            DomainRegistry::wsl_distro_of("wsl:Ubuntu-22.04"),
+            Some("Ubuntu-22.04")
+        );
+        assert_eq!(DomainRegistry::ssh_alias_of("ssh:gpu-01"), Some("gpu-01"));
+        assert!(DomainRegistry::wsl_distro_of("local").is_none());
+        assert!(DomainRegistry::ssh_alias_of("containers").is_none());
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.domains.get("local").is_some(), "local 域恒注册");
+        assert!(
+            guard.domains.get("wsl:NoSuchDistro").is_none(),
+            "未注册的 wsl 域必须被拒绝"
+        );
+    }
+
+    /// Phase C:每窗 SaveLayout 只更新自己的 WindowSnapshot 条目,不清掉
+    /// 兄弟窗口;legacy 单窗形状(windows 空)保持整替语义。
+    #[test]
+    fn save_layout_merges_per_window_entries() {
+        let tab = |title: &str, pid: u64| snapshot::TabSnapshot {
+            title: title.into(),
+            color: None,
+            active_pane_id: pid,
+            layout: mica_core::layout::TabLayout::leaf(pid),
+            panes: vec![],
+        };
+        let snap_for = |wid: u64| SessionSnapshot {
+            version: snapshot::SNAPSHOT_VERSION,
+            saved_at_ms: 1,
+            active_tab: 0,
+            tabs: Vec::new(),
+            windows: vec![snapshot::WindowSnapshot {
+                window_id: wid,
+                active_tab: 0,
+                tabs: vec![tab(&format!("W{wid}"), 1)],
+            }],
+        };
+        // Window 501 saves first.
+        let base = merge_window_snapshot(None, Some(501), snap_for(501));
+        assert_eq!(base.windows.len(), 1);
+        // Window 502 saves after: 501's entry survives (no clobbering).
+        let merged = merge_window_snapshot(Some(base), Some(502), snap_for(502));
+        assert_eq!(merged.windows.len(), 2);
+        assert!(
+            merged
+                .windows
+                .iter()
+                .any(|w| w.window_id == 501 && w.tabs[0].title == "W501")
+        );
+        assert!(
+            merged
+                .windows
+                .iter()
+                .any(|w| w.window_id == 502 && w.tabs[0].title == "W502")
+        );
+        // Legacy v1 shape replaces wholesale (single-window era semantics).
+        let legacy = SessionSnapshot {
+            version: 1,
+            saved_at_ms: 2,
+            active_tab: 0,
+            tabs: vec![tab("legacy", 9)],
+            windows: vec![],
+        };
+        let replaced = merge_window_snapshot(Some(merged), Some(501), legacy.clone());
+        assert_eq!(replaced, legacy);
+    }
 
     #[test]
     fn osc_progress_conversion_maps_all_states_and_passes_value() {

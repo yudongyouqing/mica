@@ -87,6 +87,10 @@ pub struct GuiSpawnRequest {
     pub env: std::collections::BTreeMap<String, String>,
     pub cols: u16,
     pub rows: u16,
+    /// Target domain (T6): `None` / empty = `local`; `wsl:<distro>` spawns a
+    /// tunneled WSL pane. Wire-compatible — older clients simply omit it.
+    #[serde(default)]
+    pub domain_id: Option<String>,
     #[serde(default)]
     pub owner: MicaPaneOwner,
     #[serde(default)]
@@ -99,9 +103,14 @@ pub struct GuiSpawnRequest {
 #[derive(Debug, Clone)]
 pub enum GuiToMux {
     /// Initial handshake registering a GUI window on the binary channel.
+    /// `create_window = true` (Phase C) requests a dedicated fresh window slot:
+    /// the server sends an empty Snapshot (no pane duplication) instead of
+    /// attaching every existing pane. `false` preserves the legacy attach-all
+    /// behavior for single-window / first attach.
     Hello {
         window_id: u64,
         focus_pane_id: Option<u64>,
+        create_window: bool,
     },
     /// High-frequency keyboard/paste bytes to write directly to a pane's PTY.
     PaneInput { pane_id: u64, bytes: Vec<u8> },
@@ -117,6 +126,10 @@ pub enum GuiToMux {
     Detach { window_id: u64 },
     /// Clear attention badge when user focuses a pane in GUI.
     ClearAttention { pane_id: u64 },
+    /// Move a mux pane's ownership to another GUI window (Phase C tab tear-off /
+    /// transfer): the daemon re-points `pane.window_id` so subsequent output,
+    /// resize, close and layout save route to the new owner.
+    TransferPane { pane_id: u64, target_window_id: u64 },
 }
 
 /// Messages sent from `mica-mux` (daemon) -> `mica-app` (GUI client).
@@ -169,6 +182,7 @@ const TAG_G2M_CLOSE_PANE: u8 = 0x05;
 const TAG_G2M_SAVE_LAYOUT: u8 = 0x06;
 const TAG_G2M_DETACH: u8 = 0x07;
 const TAG_G2M_CLEAR_ATTENTION: u8 = 0x08;
+const TAG_G2M_TRANSFER_PANE: u8 = 0x09;
 
 const TAG_M2G_SNAPSHOT: u8 = 0x10;
 const TAG_M2G_REPLAY: u8 = 0x11;
@@ -278,6 +292,9 @@ fn from_json_bytes<T: for<'de> Deserialize<'de>>(bytes: &[u8]) -> io::Result<T> 
 struct HelloWire {
     window_id: u64,
     focus_pane_id: Option<u64>,
+    /// Phase C dedicated-window attach; older clients omit it (`false`).
+    #[serde(default)]
+    create_window: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -323,10 +340,12 @@ pub fn write_gui_to_mux<W: Write>(w: &mut W, msg: &GuiToMux) -> io::Result<()> {
         GuiToMux::Hello {
             window_id,
             focus_pane_id,
+            create_window,
         } => {
             let p = to_json_bytes(&HelloWire {
                 window_id: *window_id,
                 focus_pane_id: *focus_pane_id,
+                create_window: *create_window,
             })?;
             write_raw_frame(w, TAG_G2M_HELLO, &p)
         }
@@ -357,6 +376,15 @@ pub fn write_gui_to_mux<W: Write>(w: &mut W, msg: &GuiToMux) -> io::Result<()> {
         GuiToMux::ClearAttention { pane_id } => {
             write_raw_frame(w, TAG_G2M_CLEAR_ATTENTION, &pane_id.to_le_bytes())
         }
+        GuiToMux::TransferPane {
+            pane_id,
+            target_window_id,
+        } => {
+            let mut p = [0u8; 16];
+            p[..8].copy_from_slice(&pane_id.to_le_bytes());
+            p[8..].copy_from_slice(&target_window_id.to_le_bytes());
+            write_raw_frame(w, TAG_G2M_TRANSFER_PANE, &p)
+        }
     }
 }
 
@@ -370,6 +398,7 @@ pub fn read_gui_to_mux<R: Read>(r: &mut R) -> io::Result<Option<GuiToMux>> {
             GuiToMux::Hello {
                 window_id: w.window_id,
                 focus_pane_id: w.focus_pane_id,
+                create_window: w.create_window,
             }
         }
         TAG_G2M_INPUT => {
@@ -422,6 +451,18 @@ pub fn read_gui_to_mux<R: Read>(r: &mut R) -> io::Result<Option<GuiToMux>> {
             }
             GuiToMux::ClearAttention {
                 pane_id: u64::from_le_bytes(payload.try_into().unwrap()),
+            }
+        }
+        TAG_G2M_TRANSFER_PANE => {
+            if payload.len() != 16 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid transfer_pane payload",
+                ));
+            }
+            GuiToMux::TransferPane {
+                pane_id: u64::from_le_bytes(payload[..8].try_into().unwrap()),
+                target_window_id: u64::from_le_bytes(payload[8..].try_into().unwrap()),
             }
         }
         other => {
@@ -615,6 +656,7 @@ mod tests {
             &GuiToMux::Hello {
                 window_id: 7,
                 focus_pane_id: Some(42),
+                create_window: false,
             },
         )
         .unwrap();
@@ -636,13 +678,22 @@ mod tests {
         )
         .unwrap();
         write_gui_to_mux(&mut wire, &GuiToMux::Detach { window_id: 7 }).unwrap();
+        write_gui_to_mux(
+            &mut wire,
+            &GuiToMux::TransferPane {
+                pane_id: 42,
+                target_window_id: 9,
+            },
+        )
+        .unwrap();
 
         let mut cur = Cursor::new(wire);
         assert!(matches!(
             read_gui_to_mux(&mut cur).unwrap(),
             Some(GuiToMux::Hello {
                 window_id: 7,
-                focus_pane_id: Some(42)
+                focus_pane_id: Some(42),
+                create_window: false
             })
         ));
         assert!(matches!(
@@ -661,7 +712,43 @@ mod tests {
             read_gui_to_mux(&mut cur).unwrap(),
             Some(GuiToMux::Detach { window_id: 7 })
         ));
+        assert!(matches!(
+            read_gui_to_mux(&mut cur).unwrap(),
+            Some(GuiToMux::TransferPane {
+                pane_id: 42,
+                target_window_id: 9
+            })
+        ));
         assert!(read_gui_to_mux(&mut cur).unwrap().is_none());
+    }
+
+    /// Phase C:Hello 携带 create_window 往返;老客户端 Hello(无该字段)
+    /// 解码兜 false —— 保留 attach-all 语义。
+    #[test]
+    fn hello_create_window_roundtrips_and_legacy_decodes_false() {
+        let mut wire = Vec::new();
+        write_gui_to_mux(
+            &mut wire,
+            &GuiToMux::Hello {
+                window_id: 12,
+                focus_pane_id: None,
+                create_window: true,
+            },
+        )
+        .unwrap();
+        let mut cur = Cursor::new(wire);
+        assert!(matches!(
+            read_gui_to_mux(&mut cur).unwrap(),
+            Some(GuiToMux::Hello {
+                window_id: 12,
+                focus_pane_id: None,
+                create_window: true
+            })
+        ));
+
+        let legacy = br#"{"window_id":12,"focus_pane_id":null}"#;
+        let w: HelloWire = serde_json::from_slice(legacy).expect("legacy HelloWire");
+        assert!(!w.create_window);
     }
 
     #[test]
@@ -729,6 +816,43 @@ mod tests {
         let legacy = br#"{"pane_id":42,"title":"old","badge":null}"#;
         let w: PaneMetaWire = serde_json::from_slice(legacy).expect("legacy PaneMetaWire");
         assert_eq!(w.progress, None);
+    }
+
+    #[test]
+    fn spawn_request_roundtrips_domain_and_decodes_legacy_frames() {
+        // T6: domain-aware spawn roundtrips.
+        let mut wire = Vec::new();
+        write_gui_to_mux(
+            &mut wire,
+            &GuiToMux::SpawnPane(GuiSpawnRequest {
+                request_id: 9,
+                cwd: Some("/home/dev".into()),
+                command: None,
+                argv: Some(vec!["bash".into()]),
+                env: Default::default(),
+                cols: 120,
+                rows: 36,
+                domain_id: Some("wsl:Ubuntu".into()),
+                owner: Default::default(),
+                split_from: None,
+                direction: None,
+            }),
+        )
+        .unwrap();
+        let mut cur = Cursor::new(wire);
+        match read_gui_to_mux(&mut cur).unwrap() {
+            Some(GuiToMux::SpawnPane(req)) => {
+                assert_eq!(req.domain_id.as_deref(), Some("wsl:Ubuntu"));
+                assert_eq!(req.cwd.as_deref(), Some("/home/dev"));
+            }
+            other => panic!("unexpected frame: {other:?}"),
+        }
+        assert!(read_gui_to_mux(&mut cur).unwrap().is_none());
+
+        // Legacy daemon-era frames without `domain_id` decode to None (serde default).
+        let legacy = br#"{"request_id":1,"cwd":null,"command":null,"argv":null,"env":{},"cols":80,"rows":24,"owner":"user","split_from":null,"direction":null}"#;
+        let req: GuiSpawnRequest = serde_json::from_slice(legacy).expect("legacy GuiSpawnRequest");
+        assert_eq!(req.domain_id, None);
     }
 
     #[test]

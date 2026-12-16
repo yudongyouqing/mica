@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mica_core::ipc::BadgeState;
 use mica_mux::client::MuxClient;
 use mica_mux::domain::ssh::{SshConfig, SshProbeOutcome, SshTransport};
 use mica_mux::protocol::{
@@ -662,6 +663,130 @@ fn ssh_mux_exhausted_reconnect_emits_disconnected_and_domain_lost() {
         respawn.error.as_ref().map(|e| e.code.as_str()),
         Some(err_code::DOMAIN_DISCONNECTED)
     );
+
+    local.shutdown();
+    remote.shutdown();
+}
+
+/// T6 metadata forwarding: `pane.set_title` / `pane.set_badge` on an `ssh_mux`
+/// pane are also applied on the remote daemon (visible via a direct
+/// control-plane connection to the remote server), so custom metadata is
+/// consistent across daemons and survives a local-daemon restart.
+#[test]
+fn ssh_mux_set_title_and_badge_forward_to_remote_daemon() {
+    let remote_ep = unique_endpoint("meta-remote");
+    let mut remote = server::start(MuxConfig {
+        endpoint: remote_ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(300),
+        ..MuxConfig::default()
+    })
+    .expect("start remote mux server");
+
+    let transport = Arc::new(FakeTransport {
+        ctl_endpoint: remote_ep.clone(),
+        no_mux_hostname: String::new(),
+        no_mux: false,
+        fail_after: usize::MAX,
+        calls: AtomicUsize::new(0),
+        bridge: Mutex::new(None),
+    });
+
+    let local_ep = unique_endpoint("meta-local");
+    let mut local = server::start(MuxConfig {
+        endpoint: local_ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(300),
+        extra_domains: vec![ssh_domain_stub("meta-01")],
+        ssh_transport: Some(transport.clone() as Arc<dyn SshTransport>),
+        ssh: test_ssh_config(),
+        ..MuxConfig::default()
+    })
+    .expect("start local mux server");
+
+    let mut client = MuxClient::connect(&local_ep).expect("connect local");
+    assert!(client.hello("conflux", false).expect("hello").ok);
+
+    let spawned = client
+        .call(
+            "pane.spawn",
+            json!({
+                "mode": "headless",
+                "domain_id": "ssh:meta-01",
+                "argv": interactive_shell_argv(),
+                "owner": "conflux",
+            }),
+            Duration::from_secs(20),
+        )
+        .expect("spawn remote pane");
+    assert!(spawned.ok, "remote spawn failed: {:?}", spawned.error);
+    let info: MicaPaneInfo =
+        serde_json::from_value(spawned.result.expect("spawn result")).expect("pane info");
+
+    // Custom title + attention badge set locally...
+    let titled = client
+        .call(
+            "pane.set_title",
+            json!({ "pane_id": info.pane_id, "set": "deploy pipeline" }),
+            Duration::from_secs(3),
+        )
+        .expect("set_title");
+    assert!(titled.ok, "set_title failed: {:?}", titled.error);
+    let badged = client
+        .call(
+            "pane.set_badge",
+            json!({
+                "pane_id": info.pane_id,
+                "state": "attention",
+                "text": "awaiting approval",
+                "sticky": true,
+            }),
+            Duration::from_secs(3),
+        )
+        .expect("set_badge");
+    assert!(badged.ok, "set_badge failed: {:?}", badged.error);
+
+    // ...must reach the remote daemon (fire-and-forget over the tunnel: poll
+    // the remote control plane until the mirrored pane carries them).
+    let mut remote_client = MuxClient::connect(&remote_ep).expect("connect remote");
+    assert!(
+        remote_client
+            .hello("meta-verifier", false)
+            .expect("hello")
+            .ok
+    );
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let panes: Vec<MicaPaneInfo> = serde_json::from_value(
+            remote_client
+                .call("pane.list", json!({}), Duration::from_secs(3))
+                .expect("remote pane.list")
+                .result
+                .unwrap(),
+        )
+        .expect("remote panes");
+        let Some(mirrored) = panes.first() else {
+            panic!("remote pane never appeared");
+        };
+        let badge_ok = mirrored
+            .badge
+            .as_ref()
+            .is_some_and(|b| b.state == BadgeState::Attention && b.sticky);
+        if mirrored.title == "deploy pipeline" && badge_ok {
+            assert_eq!(
+                mirrored.badge.as_ref().and_then(|b| b.text.clone()),
+                Some("awaiting approval".to_string())
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "remote daemon never mirrored the forwarded metadata: {mirrored:?}"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     local.shutdown();
     remote.shutdown();

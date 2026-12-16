@@ -114,25 +114,42 @@ fn run_wsl_bounded(args: &[&str]) -> Option<(std::process::ExitStatus, Vec<u8>)>
     // Hidden console: no flashing window when the daemon probes WSL.
     let _ = std::os::windows::process::CommandExt::creation_flags(&mut cmd, CREATE_NO_WINDOW);
     let mut child = cmd.spawn().ok()?;
+    // Drain stdout concurrently so >4 KiB output cannot deadlock the OS pipe buffer.
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        std::thread::spawn(move || {
+            let mut raw = Vec::new();
+            let _ = out.read_to_end(&mut raw);
+            raw
+        })
+    });
     let deadline = Instant::now() + WSL_INVOCATION_TIMEOUT;
     loop {
         match child.try_wait() {
             Ok(Some(status)) => {
-                let mut raw = Vec::new();
-                if let Some(mut out) = child.stdout.take() {
-                    let _ = out.read_to_end(&mut raw);
-                }
+                let raw = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 return Some((status, raw));
             }
             Ok(None) => {
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
                     return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(25));
             }
-            Err(_) => return None,
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                return None;
+            }
         }
     }
 }

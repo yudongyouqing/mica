@@ -68,7 +68,7 @@ fn gui_detach_preserves_panes_and_conflux_stream_then_reattach_replays_vt_and_la
     );
 
     // 1. GUI client #1 attaches on binary channel.
-    let gui1 = GuiClient::connect(&gui_ep, 101, None, None).expect("gui1 connect");
+    let gui1 = GuiClient::connect(&gui_ep, 101, None, false, None).expect("gui1 connect");
     let snap1 = gui1
         .recv_timeout(Duration::from_secs(2))
         .expect("initial snapshot");
@@ -85,6 +85,7 @@ fn gui_detach_preserves_panes_and_conflux_stream_then_reattach_replays_vt_and_la
         env: Default::default(),
         cols: 100,
         rows: 30,
+        domain_id: None,
         owner: MicaPaneOwner::User,
         split_from: None,
         direction: None,
@@ -149,6 +150,7 @@ fn gui_detach_preserves_panes_and_conflux_stream_then_reattach_replays_vt_and_la
                 shell: None,
             }],
         }],
+        windows: Vec::new(),
     };
     gui1.send(&GuiToMux::SaveLayout(saved_layout))
         .expect("SaveLayout");
@@ -229,7 +231,7 @@ fn gui_detach_preserves_panes_and_conflux_stream_then_reattach_replays_vt_and_la
     );
 
     // 2. GUI client #2 re-attaches -> receives persisted layout + VT replay of BOTH markers!
-    let gui2 = GuiClient::connect(&gui_ep, 202, None, None).expect("gui2 connect");
+    let gui2 = GuiClient::connect(&gui_ep, 202, None, false, None).expect("gui2 connect");
     let snap2 = gui2
         .recv_timeout(Duration::from_secs(2))
         .expect("gui2 snapshot");
@@ -312,7 +314,7 @@ fn pane_focus_attach_gui_invokes_launcher_and_focuses_headless_pane() {
         let focus_slot = Arc::clone(&launched_focus_cb);
         let holder = Arc::clone(&held_gui_cb);
         std::thread::spawn(move || {
-            let client = GuiClient::connect(&gui_ep_inner, 303, target_pane, None)
+            let client = GuiClient::connect(&gui_ep_inner, 303, target_pane, false, None)
                 .expect("launched GUI connects");
             // Drain until FocusPane arrives.
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -379,6 +381,329 @@ fn pane_focus_attach_gui_invokes_launcher_and_focuses_headless_pane() {
     assert_eq!(srv.gui_client_count(), 1);
 
     held_gui.lock().unwrap().take();
+    srv.shutdown();
+    if let Some(parent) = snap_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Phase C: true multi-window (per-window routing / TransferPane / SaveLayout)
+// ---------------------------------------------------------------------------
+
+use mica_mux::snapshot::WindowSnapshot;
+
+fn spawn_shell_pane(gui: &GuiClient, request_id: u64) -> u64 {
+    gui.send(&GuiToMux::SpawnPane(GuiSpawnRequest {
+        request_id,
+        cwd: None,
+        command: None,
+        argv: Some(interactive_shell_argv()),
+        env: Default::default(),
+        cols: 100,
+        rows: 30,
+        domain_id: None,
+        owner: MicaPaneOwner::User,
+        split_from: None,
+        direction: None,
+    }))
+    .expect("send SpawnPane");
+    loop {
+        match gui
+            .recv_timeout(Duration::from_secs(3))
+            .expect("spawn reply")
+        {
+            MuxToGui::PaneCreated {
+                request_id: Some(id),
+                pane,
+                ..
+            } if id == request_id => return pane.info.pane_id,
+            _ => continue,
+        }
+    }
+}
+
+/// Echo `marker` on `pane` and wait until `gui` receives it in `PaneOutput`.
+fn wait_output_marker(gui: &GuiClient, pane: u64, marker: &str) {
+    gui.send(&GuiToMux::PaneInput {
+        pane_id: pane,
+        bytes: format!("echo {marker}\r").into_bytes(),
+    })
+    .expect("send PaneInput");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(MuxToGui::PaneOutput { pane_id, bytes }) =
+            gui.recv_timeout(Duration::from_millis(100))
+            && pane_id == pane
+        {
+            buf.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&buf).contains(marker) {
+                return;
+            }
+        }
+    }
+    panic!(
+        "marker {marker} not observed on pane {pane}: {}",
+        String::from_utf8_lossy(&buf)
+    );
+}
+
+/// Drain every currently queued frame on `gui` (until its channel is empty).
+fn drain_gui(gui: &GuiClient) -> Vec<MuxToGui> {
+    let mut frames = Vec::new();
+    while let Ok(frame) = gui.try_recv() {
+        frames.push(frame);
+    }
+    frames
+}
+
+/// Phase C 场景 1:第二个窗口以 `create_window: true` 附着拿到空 Snapshot
+/// (不复制 pane);两窗各自 spawn 的 pane 输出只路由到所属窗口。
+#[test]
+fn create_window_secondary_gets_empty_snapshot_and_output_routes_only_to_owner() {
+    let (ep, snap_path) = unique_paths("multiwindow-route");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        snapshot_path: Some(snap_path.clone()),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+
+    let gui1 = GuiClient::connect(&gui_ep, 601, None, false, None).expect("gui1 connect");
+    let snap1 = gui1
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui1 snapshot");
+    assert!(
+        matches!(snap1, MuxToGui::Snapshot { window_id: 601, ref panes, .. } if panes.is_empty())
+    );
+
+    // Secondary window: dedicated slot — empty snapshot, no layout replay.
+    let gui2 = GuiClient::connect(&gui_ep, 602, None, true, None).expect("gui2 connect");
+    match gui2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui2 snapshot")
+    {
+        MuxToGui::Snapshot {
+            window_id: 602,
+            panes,
+            layout,
+            ..
+        } => {
+            assert!(panes.is_empty(), "create_window must not duplicate panes");
+            assert!(layout.is_none(), "create_window gets no layout replay");
+        }
+        other => panic!("unexpected snapshot: {other:?}"),
+    }
+
+    let pane_a = spawn_shell_pane(&gui1, 1);
+    let pane_b = spawn_shell_pane(&gui2, 2);
+
+    // pane_a output → ONLY window 601.
+    let mut leaked = Vec::new();
+    gui1.send(&GuiToMux::PaneInput {
+        pane_id: pane_a,
+        bytes: b"echo ROUTE_OWNER_ONE_A\r".to_vec(),
+    })
+    .expect("send pane_a input");
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut buf = Vec::new();
+    while Instant::now() < deadline {
+        if let Ok(MuxToGui::PaneOutput { pane_id, bytes }) =
+            gui1.recv_timeout(Duration::from_millis(100))
+            && pane_id == pane_a
+        {
+            buf.extend_from_slice(&bytes);
+            if String::from_utf8_lossy(&buf).contains("ROUTE_OWNER_ONE_A") {
+                break;
+            }
+        }
+        for frame in drain_gui(&gui2) {
+            if let MuxToGui::PaneOutput { pane_id, .. } = frame {
+                leaked.push(pane_id);
+            }
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&buf).contains("ROUTE_OWNER_ONE_A"),
+        "owner window must receive its pane output"
+    );
+    assert!(
+        !leaked.contains(&pane_a),
+        "pane_a output leaked to window 602"
+    );
+
+    // pane_b output → ONLY window 602 (symmetric).
+    let mut leaked = Vec::new();
+    wait_output_marker(&gui2, pane_b, "ROUTE_OWNER_TWO_B");
+    for frame in drain_gui(&gui1) {
+        if let MuxToGui::PaneOutput { pane_id, .. } = frame {
+            leaked.push(pane_id);
+        }
+    }
+    assert!(
+        !leaked.contains(&pane_b),
+        "pane_b output leaked to window 601"
+    );
+
+    drop(gui1);
+    drop(gui2);
+    srv.shutdown();
+    if let Some(parent) = snap_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+/// Phase C 场景 2:`TransferPane` 把 pane 所有权从窗口 1 移到窗口 2,后续
+/// 输出改路由到窗口 2(窗口 1 不再收到该 pane 的输出)。
+#[test]
+fn transfer_pane_moves_ownership_and_reroutes_subsequent_output() {
+    let (ep, snap_path) = unique_paths("multiwindow-transfer");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        snapshot_path: Some(snap_path.clone()),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+
+    let gui1 = GuiClient::connect(&gui_ep, 901, None, false, None).expect("gui1 connect");
+    let _ = gui1
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui1 snapshot");
+    let gui2 = GuiClient::connect(&gui_ep, 902, None, true, None).expect("gui2 connect");
+    let _ = gui2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui2 snapshot");
+
+    let pane = spawn_shell_pane(&gui1, 1);
+    // Baseline: window 1 receives the pane's echo.
+    wait_output_marker(&gui1, pane, "PRE_TRANSFER");
+    // Quiet window 1's channel so later frames prove the routing flip.
+    std::thread::sleep(Duration::from_millis(300));
+    drain_gui(&gui1);
+
+    // Frames on one connection are processed in order: TransferPane strictly
+    // precedes any later PaneInput echo on gui1's socket.
+    gui1.send(&GuiToMux::TransferPane {
+        pane_id: pane,
+        target_window_id: 902,
+    })
+    .expect("send TransferPane");
+    wait_output_marker(&gui2, pane, "AFTER_TRANSFER");
+    std::thread::sleep(Duration::from_millis(200));
+
+    let stray = drain_gui(&gui1)
+        .into_iter()
+        .filter(|f| matches!(f, MuxToGui::PaneOutput { pane_id, .. } if *pane_id == pane))
+        .count();
+    assert_eq!(
+        stray, 0,
+        "window 1 must not receive output after the transfer"
+    );
+
+    drop(gui1);
+    drop(gui2);
+    srv.shutdown();
+    if let Some(parent) = snap_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+/// Phase C 场景 3:两窗各自 `SaveLayout`,持久化快照保留两个窗口的
+/// `WindowSnapshot` 条目(后存者不清掉先存者)。
+#[test]
+fn multiwindow_save_layout_preserves_both_windows_without_clobbering() {
+    let (ep, snap_path) = unique_paths("multiwindow-save");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        snapshot_path: Some(snap_path.clone()),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+
+    let gui1 = GuiClient::connect(&gui_ep, 801, None, false, None).expect("gui1 connect");
+    let _ = gui1
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui1 snapshot");
+    let gui2 = GuiClient::connect(&gui_ep, 802, None, true, None).expect("gui2 connect");
+    let _ = gui2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui2 snapshot");
+
+    let pane_a = spawn_shell_pane(&gui1, 1);
+    let pane_b = spawn_shell_pane(&gui2, 2);
+
+    let layout_for = |window_id: u64, pane: u64, title: &str| {
+        let tab = TabSnapshot {
+            title: title.into(),
+            color: None,
+            active_pane_id: pane,
+            layout: TabLayout::leaf(pane),
+            panes: vec![PaneSnapshot {
+                pane_id: pane,
+                cwd: None,
+                title: title.into(),
+                shell: None,
+            }],
+        };
+        SessionSnapshot {
+            version: SNAPSHOT_VERSION,
+            saved_at_ms: 1,
+            active_tab: 0,
+            tabs: vec![tab.clone()],
+            windows: vec![WindowSnapshot {
+                window_id,
+                active_tab: 0,
+                tabs: vec![tab],
+            }],
+        }
+    };
+    gui1.send(&GuiToMux::SaveLayout(layout_for(801, pane_a, "W1 Shell")))
+        .expect("gui1 SaveLayout");
+    // Give the daemon a moment to persist before the second save lands.
+    std::thread::sleep(Duration::from_millis(150));
+    gui2.send(&GuiToMux::SaveLayout(layout_for(802, pane_b, "W2 Shell")))
+        .expect("gui2 SaveLayout");
+
+    // Poll until BOTH window entries have landed (the two saves are async).
+    let mut persisted = None;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(Some(snap)) = mica_mux::snapshot::load(&snap_path) {
+            let has = |wid: u64, title: &str| {
+                snap.windows
+                    .iter()
+                    .any(|w| w.window_id == wid && w.tabs.first().is_some_and(|t| t.title == title))
+            };
+            if has(801, "W1 Shell") && has(802, "W2 Shell") {
+                persisted = Some(snap);
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let snap = persisted.expect("both window entries persisted");
+    let w1 = snap
+        .windows
+        .iter()
+        .find(|w| w.window_id == 801)
+        .expect("window 801 entry survives");
+    assert_eq!(w1.tabs[0].title, "W1 Shell");
+    let w2 = snap
+        .windows
+        .iter()
+        .find(|w| w.window_id == 802)
+        .expect("window 802 entry present");
+    assert_eq!(w2.tabs[0].title, "W2 Shell");
+
+    drop(gui1);
+    drop(gui2);
     srv.shutdown();
     if let Some(parent) = snap_path.parent() {
         let _ = std::fs::remove_dir_all(parent);

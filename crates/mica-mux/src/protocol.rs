@@ -472,7 +472,6 @@ pub mod err_code {
     pub const SPAWN_FAILED: &str = "spawn_failed";
     pub const PROTOCOL_MISMATCH: &str = "protocol_mismatch";
     pub const INVALID_PARAMS: &str = "invalid_params";
-    pub const RATE_LIMITED: &str = "rate_limited";
     pub const SHUTDOWN_IN_PROGRESS: &str = "shutdown_in_progress";
     pub const GUI_NOT_ATTACHED: &str = "gui_not_attached";
 }

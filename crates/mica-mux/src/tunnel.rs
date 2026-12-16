@@ -491,6 +491,7 @@ mod tests {
             env: Default::default(),
             cols: 80,
             rows: 24,
+            domain_id: Some("wsl:Ubuntu".into()),
             owner: Default::default(),
             split_from: None,
             direction: None,

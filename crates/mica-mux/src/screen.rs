@@ -48,14 +48,13 @@ impl ScreenSubState {
 
     /// True if enough time has passed and `screen_rev` advanced since the last emitted frame.
     pub fn is_due(&self, current_rev: u64, now: Instant) -> bool {
-        if self.last_sent.is_none() {
+        let Some(last) = self.last_sent else {
             return true;
-        }
+        };
         if current_rev == self.last_rev {
             return false;
         }
-        self.last_sent
-            .is_none_or(|t| now.saturating_duration_since(t) >= self.throttle)
+        now.saturating_duration_since(last) >= self.throttle
     }
 
     /// Build the next `MicaScreenFrame` from `surface`.

@@ -362,12 +362,7 @@ impl Listener {
                 return Err(io::Error::from_raw_os_error(err.0 as i32));
             }
         };
-        if !ready {
-            unsafe {
-                let _ = CloseHandle(pipe);
-            }
-            return Ok(None);
-        }
+        let _ = ready;
         // Immediately pre-create the next pipe instance so concurrent clients never see ENOENT.
         if !self.stop.load(Ordering::Acquire)
             && let Ok(next) = create_pipe_instance(&self.endpoint, false)

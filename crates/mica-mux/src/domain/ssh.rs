@@ -89,7 +89,9 @@ impl SystemSshTransport {
         let mut cmd = Command::new("ssh");
         cmd.arg("-T")
             .args(["-o", "BatchMode=yes"])
-            .args(["-o", "ConnectTimeout=5"]);
+            .args(["-o", "ConnectTimeout=5"])
+            .args(["-o", "ServerAliveInterval=15"])
+            .args(["-o", "ServerAliveCountMax=3"]);
         for opt in &self.ssh_options {
             cmd.args(["-o", opt]);
         }
@@ -124,6 +126,7 @@ impl SshTransport for SystemSshTransport {
         // own Hello while a bare host ignores stdin and prints the marker line.
         if let Err(e) = write_tunnel_frame(&mut stdin, &tunnel_hello_frame()) {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(io::Error::new(
                 e.kind(),
                 format!("ssh probe write failed for `{alias}`: {e}"),
@@ -132,10 +135,22 @@ impl SshTransport for SystemSshTransport {
 
         let mut peek = BufReader::new(stdout);
         loop {
-            let first = read_one_byte(&mut peek)?;
+            let first = match read_one_byte(&mut peek) {
+                Ok(b) => b,
+                Err(e) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
+            };
             if first == b'_' {
-                let mut line = String::new();
-                peek.read_line(&mut line)?;
+                // `first` already consumed the leading `_`, so restore it before parsing.
+                let mut line = String::from("_");
+                if let Err(e) = peek.read_line(&mut line) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(e);
+                }
                 if let Some(hostname) = parse_no_mux_line(&line) {
                     // The remote exits on its own; reap to avoid a zombie.
                     let mut stdin = stdin;
@@ -156,7 +171,11 @@ impl SshTransport for SystemSshTransport {
             }
             // Any other leading byte is shell noise: skip the line and retry.
             let mut skip = String::new();
-            peek.read_line(&mut skip)?;
+            if let Err(e) = peek.read_line(&mut skip) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
         }
     }
 
@@ -168,6 +187,10 @@ impl SshTransport for SystemSshTransport {
     ) -> CommandBuilder {
         let mut cmd = CommandBuilder::new("ssh");
         cmd.arg("-tt");
+        for opt in &self.ssh_options {
+            cmd.arg("-o");
+            cmd.arg(opt);
+        }
         cmd.arg(alias);
         if let Some(remote) = build_raw_remote_command(cwd, argv) {
             cmd.arg("sh");
@@ -224,6 +247,9 @@ impl SshChildReader {
 
 impl Read for SshChildReader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
         if let Some(byte) = self.pending.take() {
             buf[0] = byte;
             return Ok(1);
@@ -236,6 +262,15 @@ impl Read for SshChildReader {
             }
         }
         n
+    }
+}
+
+impl Drop for SshChildReader {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
     }
 }
 
@@ -270,12 +305,7 @@ pub(crate) fn sh_single_quote(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
     }
-    if !s.contains('\'')
-        && !s.contains('$')
-        && !s.contains('\\')
-        && !s.contains('`')
-        && !s.contains('"')
-    {
+    if !s.contains('\'') {
         return format!("'{s}'");
     }
     let mut out = String::with_capacity(s.len() + 2);
@@ -308,6 +338,9 @@ pub(crate) fn build_raw_remote_command(
             exec.push_str(&sh_single_quote(arg));
         }
         parts.push(exec);
+    } else if !parts.is_empty() {
+        // cwd-only raw SSH: start the user's login shell after `cd`, otherwise `sh -c "cd ..."` exits immediately.
+        parts.push("exec \"${SHELL:-/bin/sh}\" -l".to_string());
     }
     if parts.is_empty() {
         None
@@ -366,7 +399,7 @@ mod tests {
         );
         assert_eq!(
             build_raw_remote_command(Some("/tmp"), None).as_deref(),
-            Some("cd '/tmp'")
+            Some("cd '/tmp' && exec \"${SHELL:-/bin/sh}\" -l")
         );
         assert_eq!(build_raw_remote_command(None, None), None);
         // Hostile argv entries stay inert inside single quotes.

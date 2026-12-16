@@ -41,10 +41,13 @@ impl GuiClient {
     /// Connect to `gui_endpoint`, send `GuiToMux::Hello`, and start receiving `MuxToGui` frames.
     /// Optional `on_frame_wake` is called whenever a frame arrives (e.g., to post `WM_APP_MUX`
     /// to a Win32 HWND without introducing any Win32 dependency into `mica-mux`).
+    /// `create_window = true` (Phase C) requests a dedicated fresh window slot on
+    /// the daemon instead of attaching every existing pane.
     pub fn connect(
         gui_endpoint: &str,
         window_id: u64,
         focus_pane_id: Option<u64>,
+        create_window: bool,
         on_frame_wake: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> io::Result<Self> {
         let (reader, mut writer) = transport::connect(gui_endpoint)?;
@@ -53,6 +56,7 @@ impl GuiClient {
             &GuiToMux::Hello {
                 window_id,
                 focus_pane_id,
+                create_window,
             },
         )?;
         let writer = Arc::new(Mutex::new(writer));
@@ -79,6 +83,7 @@ impl GuiClient {
         })
     }
 
+    /// The window id this client registered with (`GuiToMux::Hello`).
     pub fn window_id(&self) -> u64 {
         self.window_id
     }
