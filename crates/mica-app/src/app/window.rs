@@ -141,17 +141,12 @@ pub(super) fn resize_border() -> i32 {
     (6.0 * DPI_SCALE.with(std::cell::Cell::get)) as i32
 }
 
-/// 光标所在显示器工作区的左上偏移(#41 落位锚):混合 DPI 多屏下
-/// CW_USEDEFAULT 可能落在边界另一侧,大窗口 majority 跨屏被系统重派
-/// → WM_DPICHANGED 按建议矩形缩水;锚定光标屏创建则全程同屏。
-/// 失败(极小概率 API 挂)回落 CW_USEDEFAULT 语义(返回原值)
-fn cursor_workarea_origin() -> (i32, i32) {
-    // SAFETY: 只读查询;失败走 CW_USEDEFAULT 兜底
+/// 光标所在显示器工作区(物理像素);None = 查询失败。
+fn cursor_workarea() -> Option<RECT> {
+    // SAFETY: 只读查询
     unsafe {
         let mut pt = windows::Win32::Foundation::POINT { x: 0, y: 0 };
-        if windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).is_err() {
-            return (CW_USEDEFAULT, CW_USEDEFAULT);
-        }
+        windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt).ok()?;
         let mon = windows::Win32::Graphics::Gdi::MonitorFromPoint(
             pt,
             windows::Win32::Graphics::Gdi::MONITOR_DEFAULTTONEAREST,
@@ -160,10 +155,46 @@ fn cursor_workarea_origin() -> (i32, i32) {
             cbSize: std::mem::size_of::<windows::Win32::Graphics::Gdi::MONITORINFO>() as u32,
             ..Default::default()
         };
-        if windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi) == false {
-            return (CW_USEDEFAULT, CW_USEDEFAULT);
+        if !windows::Win32::Graphics::Gdi::GetMonitorInfoW(mon, &mut mi).as_bool() {
+            return None;
         }
-        (mi.rcWork.left + 60, mi.rcWork.top + 60)
+        Some(mi.rcWork)
+    }
+}
+
+/// 光标所在显示器工作区的左上偏移(#41 落位锚):混合 DPI 多屏下
+/// CW_USEDEFAULT 可能落在边界另一侧,大窗口 majority 跨屏被系统重派
+/// → WM_DPICHANGED 按建议矩形缩水;锚定光标屏创建则全程同屏。
+/// 失败(极小概率 API 挂)回落 CW_USEDEFAULT 语义(返回原值)
+fn cursor_workarea_origin() -> (i32, i32) {
+    cursor_workarea().map_or((CW_USEDEFAULT, CW_USEDEFAULT), |w| {
+        (w.left + 60, w.top + 60)
+    })
+}
+
+/// 副窗级联序号(B2):每个新副窗 +1,进程级单调。
+static CASCADE_SEQ: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// B2 级联落位(纯函数):第 n 个副窗相对锚点 +28n/+28n,越出工作区
+/// (锚点外留 60px 边裕)后取模回卷——不再每窗完全同位堆叠。
+pub(super) fn cascade_position(anchor: (i32, i32), work: RECT, index: usize) -> (i32, i32) {
+    let usable_w = i64::from(work.right - work.left - 60).max(1);
+    let usable_h = i64::from(work.bottom - work.top - 60).max(1);
+    let step = 28 * index as i64;
+    (
+        anchor.0 + (step % usable_w) as i32,
+        anchor.1 + (step % usable_h) as i32,
+    )
+}
+
+/// 副窗落位:光标屏工作区锚点 + 级联偏移(每窗 +28px 回卷)。
+fn secondary_cascade_origin() -> (i32, i32) {
+    match cursor_workarea() {
+        Some(work) => {
+            let index = CASCADE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            cascade_position((work.left + 60, work.top + 60), work, index)
+        }
+        None => (CW_USEDEFAULT, CW_USEDEFAULT),
     }
 }
 
@@ -253,6 +284,7 @@ fn seed_window_settings(settings: &Settings) -> bool {
     // 光标闪烁(D20):默认不闪;cursor-blink = true 时窗口创建后开定时器
     CURSOR_BLINK.with(|b| b.set(settings.cursor_blink));
     TAB_SEED.with(|s| *s.borrow_mut() = (settings.font_families.clone(), settings.font_size_pt));
+    SCROLLBACK_LIMIT.with(|l| l.set(settings.scrollback_limit));
     SESSION_COMMAND.with(|s| *s.borrow_mut() = settings.command.clone());
     CONTENT_PADDING
         .with(|p| *p.borrow_mut() = (settings.window_padding_x, settings.window_padding_y));
@@ -261,6 +293,7 @@ fn seed_window_settings(settings: &Settings) -> bool {
     QUICK_TERMINAL_KEY.with(|k| *k.borrow_mut() = settings.quick_terminal_key.clone());
     STRIP_CFG.with(|c| *c.borrow_mut() = settings.strip.clone());
     CURRENT_PALETTE.with(|p| *p.borrow_mut() = settings.palette);
+    super::update::seed_from_settings(settings);
     start_translucent
 }
 
@@ -433,7 +466,8 @@ unsafe fn create_and_place_window(
 ) -> Option<HWND> {
     // 窗口先建(哑尺寸):DPI 播种需要 hwnd,而字体 router 的 pt 又要
     // 乘 DPI_SCALE;精确网格尺寸在播种后 SetWindowPos 定。
-    // 落位优先级(#89):主窗 window-position 配置 > 光标屏锚定(#41),副窗恒光标屏。
+    // 落位优先级(#89):主窗 window-position 配置 > 光标屏锚定(#41);
+    // 副窗 = 光标屏锚点 + 级联偏移(B2,每窗 +28px 回卷)
     let (wx, wy) = if let Some(pt) = drop_at {
         (pt.x - 40, pt.y - 16)
     } else if is_primary {
@@ -441,10 +475,11 @@ unsafe fn create_and_place_window(
             .window_position
             .unwrap_or_else(cursor_workarea_origin)
     } else {
-        cursor_workarea_origin()
+        secondary_cascade_origin()
     };
     let title = HSTRING::from("Mica");
-    let hwnd = CreateWindowExW(
+    // B2:副窗创建失败优雅降级(记日志返回 None),不再 expect 崩进程
+    let hwnd = match CreateWindowExW(
         WINDOW_EX_STYLE::default(),
         w!("mica_app_class"),
         &title,
@@ -457,12 +492,16 @@ unsafe fn create_and_place_window(
         None,
         Some(hinstance),
         None,
-    )
-    .expect(if is_primary {
-        "CreateWindowExW failed"
-    } else {
-        "CreateWindowExW (second window)"
-    });
+    ) {
+        Ok(hwnd) => hwnd,
+        Err(error) => {
+            eprintln!(
+                "[window] CreateWindowExW 失败({error})——{}窗口放弃创建",
+                if is_primary { "主" } else { "副" }
+            );
+            return None;
+        }
+    };
 
     configure_window_chrome(hwnd, &settings.palette);
 
@@ -495,7 +534,7 @@ unsafe fn create_and_place_window(
                 Err(error) => {
                     warn_box(&format!("Font/atlas resource unavailable: {error}"));
                     // WM_DESTROY decrements the count, even before registration.
-                    WINDOW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    super::window_created();
                     let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
                     return None;
                 }
@@ -564,7 +603,7 @@ unsafe fn bootstrap_window(
     SHARED_HWND.with(|s| *s.borrow_mut() = Some(Arc::clone(&hwnd_slot)));
     window_ipc::register(hwnd);
     window_registry::register(&hwnd_slot); // T04:进程级窗口表
-    WINDOW_COUNT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    super::window_created();
 
     let gpu = match init_window_gpu(hwnd) {
         Ok(gpu) => gpu,
@@ -578,8 +617,13 @@ unsafe fn bootstrap_window(
 
     if drop_at.is_none() {
         let mut hydrated_from_mux = false;
-        if let Some(focus_target) = ATTACH_MUX_TARGET.with(std::cell::Cell::take) {
-            match mux_bridge::attach(hwnd, Arc::clone(&hwnd_slot), focus_target) {
+        // C3:进程级附着队列——主窗 attach-all / mux 模式下的新副窗专属槽
+        if let Some(target) = mux_bridge::take_window_attach() {
+            let (focus_target, create_window) = match target {
+                mux_bridge::MuxAttachTarget::AttachAll { focus_pane_id } => (focus_pane_id, false),
+                mux_bridge::MuxAttachTarget::NewWindow => (None, true),
+            };
+            match mux_bridge::attach(hwnd, Arc::clone(&hwnd_slot), focus_target, create_window) {
                 Ok(hydrated) => hydrated_from_mux = hydrated,
                 Err(e) => {
                     eprintln!("[mux] attach failed, falling back to local tab: {e}");
@@ -653,8 +697,9 @@ unsafe fn bootstrap_window(
 
 /// Mode 2 GUI entry point: attaches this window to `mica-mux`'s binary GUI channel,
 /// hydrates any live panes & persisted layout snapshot, and optionally focuses `focus_pane_id`.
+/// C3:附着目标存进程级(副窗创建跨线程可取),不再走主线程 TLS。
 pub fn run_attach_mux(focus_pane_id: Option<u64>) {
-    ATTACH_MUX_TARGET.with(|slot| slot.set(Some(focus_pane_id)));
+    mux_bridge::enable_mux_mode(focus_pane_id);
     run();
 }
 
@@ -738,8 +783,7 @@ pub fn run() {
         // Simultaneous first launches may race this reservation; the loser
         // forwards exactly its original request and returns its real response.
         match ipc::serve() {
-            Ok(rx) => {
-                *IPC_RX.lock().unwrap_or_else(|e| e.into_inner()) = Some(rx);
+            Ok(()) => {
                 events::serve();
             }
             Err(true) => {
@@ -794,12 +838,13 @@ pub fn run() {
         message_loop(hwnd_slot);
     }
 
-    // 多窗口寿命(2026-10-12):主窗退出序已毕(其标签已拆、watcher 已停),
-    // 副窗各在各线程;计数归零才让 main 返回(进程退出)。期间主线程
-    // 纯 park,不再拥有任何窗口资源
-    while WINDOW_COUNT.load(std::sync::atomic::Ordering::SeqCst) > 0 {
-        std::thread::sleep(Duration::from_millis(120));
-    }
+    // 多窗口寿命(2026-10-12;B2 2026-12):主窗退出序已毕(其标签已拆、
+    // watcher 已停),副窗各在各线程;计数归零(条件变量,零轮询)才让
+    // main 返回(进程退出)。期间主线程纯 park,不再拥有任何窗口资源
+    wait_all_windows_closed();
+    // B1:最后一窗已关——收尾 QT 专属线程(投 WM_CLOSE → 注销热键 +
+    // 回收会话,join 等它退出),再清孤儿注册表
+    quickterm::shutdown_dedicated();
     // #124 诊断:主线程离开 park 即将 process::exit——此后仍不退出 =
     // CRT/DLL 卸载(loader lock)卡死,不是窗口逻辑
     orphan::clear_sessions_for_exit();
@@ -885,6 +930,10 @@ fn spawn_window_impl(
     detach: Option<(POINT, SharedHwnd, mpsc::Sender<EmptyWindow>)>,
     cwd: Option<String>,
 ) {
+    // C3:mux 模式下每个新副窗都向 daemon 申请专属窗口槽(create_window)
+    if detach.is_none() && mux_bridge::mux_mode_enabled() {
+        mux_bridge::queue_window_attach();
+    }
     if let Err(err) = std::thread::Builder::new()
         .name("mica-window".into())
         .spawn(move || unsafe {
@@ -922,6 +971,97 @@ fn spawn_window_impl(
     }
 }
 
+/// B2 NextWindow/PrevWindow:跨存活窗口循环聚焦(SetForegroundWindow,
+/// 最小化则先还原)。注册表顺序稳定(登记序);不足两窗为 no-op。
+pub(super) fn cycle_window(current: HWND, forward: bool) {
+    let windows = window_registry::alive_windows();
+    if windows.len() < 2 {
+        return;
+    }
+    let pos = windows.iter().position(|h| *h == current);
+    let next = match pos {
+        Some(p) => {
+            let delta = if forward { 1i64 } else { -1i64 };
+            ((p as i64 + delta).rem_euclid(windows.len() as i64)) as usize
+        }
+        None => 0,
+    };
+    let target = windows[next];
+    // SAFETY: 焦点切换到登记窗口(句柄来自存活注册表)
+    unsafe {
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(target).as_bool() {
+            let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
+                target,
+                windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
+            );
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(target);
+    }
+}
+
+/// 进程级单次合窗仲裁:防止两扇窗口同时触发 MergeAllWindows 时互发
+/// SendMessageTimeoutW(SMTO_BLOCK, 5s) 导致双窗同时卡顿 5s。
+static MERGE_IN_FLIGHT: std::sync::LazyLock<Mutex<Option<(isize, std::time::Instant)>>> =
+    std::sync::LazyLock::new(|| Mutex::new(None));
+
+/// B2 MergeAllWindows(发起窗):请求其余存活窗口把全部标签迁来——经
+/// WM_APP_MERGE_WINDOWS 在各源窗自己的线程执行 transfer(TAB TLS 属主)。
+pub(super) fn merge_all_windows(target: HWND) {
+    let target_raw = target.0 as isize;
+    let now = std::time::Instant::now();
+    {
+        let mut active = MERGE_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, started)) = *active
+            && owner != target_raw
+            && now.saturating_duration_since(started) < std::time::Duration::from_secs(6)
+        {
+            return;
+        }
+        *active = Some((target_raw, now));
+    }
+    for source in window_registry::alive_windows() {
+        if source != target {
+            // SAFETY: 投递到登记窗口;lparam 携带目标窗句柄
+            unsafe {
+                let _ = PostMessageW(
+                    Some(source),
+                    WM_APP_MERGE_WINDOWS,
+                    WPARAM(0),
+                    LPARAM(target_raw),
+                );
+            }
+        }
+    }
+}
+
+/// B2 MergeAllWindows(接收窗,WM_APP_MERGE_WINDOWS 处理器):逐标签经
+/// transfer 送往目标窗;全部迁出后 transfer 自身的空窗退出路径收尾。
+pub(super) fn merge_into_target(dest: HWND) {
+    if dest.0.is_null() || !window_registry::alive_windows().contains(&dest) {
+        return;
+    }
+    let dest_raw = dest.0 as isize;
+    {
+        let active = MERGE_IN_FLIGHT.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((owner, started)) = *active
+            && owner != dest_raw
+            && started.elapsed() < std::time::Duration::from_secs(6)
+        {
+            return;
+        }
+    }
+    let tab_ids: Vec<u64> = TABS.with(|tabs| {
+        tabs.borrow()
+            .iter()
+            .filter_map(|t| t.panes.first().map(|p| p.id))
+            .collect()
+    });
+    for id in tab_ids {
+        // usize::MAX 在接收侧钳到末尾(追加)
+        transfer::send(id, dest, usize::MAX);
+    }
+}
+
 /// #59 非关键初始化(首帧后一拍,主线程):孤儿清理 / jumplist COM /
 /// profile 扫描 / Quick Terminal。全在主线程执行——
 /// 这些件吃 TLS(GPU/SHARED_HWND),后台线程会撞双实例 TLS。
@@ -933,22 +1073,24 @@ pub(super) unsafe fn deferred_init(hwnd: HWND) {
     let t = std::time::Instant::now();
     // 孤儿会话清理(T02,2026-11-01 重造):只清注册表里能证明归属本项目
     // 旧实例的会话(child 活着 + 创建时间一致 + owner 已死),不再按全机
-    // 进程名+父 PID 泛杀。首标签 pty 属存活的本进程,天然跳过
-    let orphans = orphan::sweep_owned(
-        &orphan::Registry::new(orphan::Registry::default_path()),
+    // 进程名+父 PID 泛杀。首标签 pty 属存活的本进程,天然跳过。
+    // T2:进程快照/跨进程锁/磁盘全在 orphan-worker,主线程只入队。
+    orphan::sweep_owned_async(
+        orphan::Registry::new(orphan::Registry::default_path()),
         true,
     );
-    if orphans > 0 {
-        eprintln!("[orphan] 清杀 {orphans} 个上个实例遗留的孤儿会话");
-    }
     // M3a:AUMID + jump list(profile 任务直达;COM 实例化是慢路径)
     jumplist::set_appuser_model_id();
     let exe = std::env::current_exe()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_default();
     jumplist::install_cached_profiles(&exe);
-    // M3b:Quick Terminal(独立 GPU surface,重)
-    let _ = quickterm::init(hwnd);
+    // M3b/B1:Quick Terminal 挪到专属 UI 线程(每进程一次)——主窗关闭
+    // 不再杀 QT 会话/失联热键,QT 活到最后一窗关闭(shutdown_dedicated)
+    quickterm::spawn_dedicated(hwnd);
+    // Phase A:后台更新检查(check-updates != off 且未设 MICA_NO_UPDATE_CHECK;
+    // 网络全在后台线程,发现新版本广播 WM_APP_UPDATE 出胶囊)
+    super::update::spawn_startup_check();
     if std::env::var_os("MICA_DEBUG_TIMING").is_some() {
         let total = START_T0
             .with(std::cell::Cell::get)
@@ -992,12 +1134,16 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
 
     // 退出序 = T5 序的推广(哨兵 → 断源 → join):
     // #124 诊断:退出序分相计时(单调毫秒,自 WM_QUIT 起)。close_terminal
-    // 内部还有 per-pane 细分,由 EXIT_TRACING 门控(正常运行不刷屏)
+    // 内部还有 per-pane 细分,由 EXIT_TRACING 门控(正常运行不刷屏)。
+    // B2(2026-12):只在**最终**进程关闭时开——副窗关闭而其余窗口仍活
+    // 时不再永久污染剩余存活窗口的 close_terminal 噪声
     let exit_t0 = std::time::Instant::now();
     let phase = |name: &str| {
         eprintln!("[exit] {name} (+{}ms)", exit_t0.elapsed().as_millis());
     };
-    lifecycle::EXIT_TRACING.store(true, std::sync::atomic::Ordering::Relaxed);
+    if super::window_count() == 0 {
+        lifecycle::EXIT_TRACING.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     phase("step1: sentinel None");
     *hwnd_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     phase("step2: watcher 留存(进程级,副窗仍在时热重载继续)");
@@ -1023,10 +1169,22 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
     if let Some(gpu) = gpu.as_mut() {
         gpu.renderer.release_atlas_resources();
     }
+    // Deliberately leak the wgpu driver shell instead of dropping it
+    // (014e9ca, bad-driver-stack workaround): destroying the D3D12 device /
+    // swapchain at window close can hang on affected driver stacks, so the
+    // exit path forgets the handle on purpose. `release_atlas_resources`
+    // above already freed every heavy per-window GPU resource (atlas +
+    // inline-image textures, background image, bind-group caches, byte
+    // leases); what remains forgotten is the minimal shell (device/queue
+    // clones, shared-pipeline Arcs, small uniform buffers, surface handle)
+    // and its retirement slot is recycled by the shared retirement pump, so
+    // repeated secondary-window open/close cycles stay bounded.
     std::mem::forget(gpu);
     phase("step5b: atlas released");
+    // B1:QT 状态在专属线程——窗口线程 TLS 为空,这里是防御性 no-op
+    // (QT 真正的回收走 shutdown_dedicated → QT 线程自己的 WM_DESTROY)
     crate::app::quickterm::forget_state();
-    phase("step5c: qt state forgotten");
+    phase("step5c: qt state check");
     DETACHING.with(|pending| pending.borrow_mut().clear());
     phase("step5d: registry cleared");
     let (ok, fallback, inflight, degraded) = lifecycle::reaper_stats();
@@ -1038,7 +1196,6 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
 }
 
 thread_local! {
-    static ATTACH_MUX_TARGET: std::cell::Cell<Option<Option<u64>>> = const { std::cell::Cell::new(None) };
     static INITIAL_REQUEST: RefCell<Option<IpcRequest>> = const {RefCell::new(None)};
     static INITIAL_RESPONSE: RefCell<Option<IpcResponse>> = const {RefCell::new(None)};
     static INITIAL_DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const {std::cell::Cell::new(None)};
@@ -1047,6 +1204,10 @@ pub(super) fn spawn_controlled_window(
     req: IpcRequest,
     deadline: std::time::Instant,
 ) -> IpcResponse {
+    // C3:mux 模式下 IPC `new-window` 同样附着专属窗口槽
+    if mux_bridge::mux_mode_enabled() {
+        mux_bridge::queue_window_attach();
+    }
     let id = req.id;
     let (tx, rx) = mpsc::sync_channel(1);
     if std::thread::Builder::new()
@@ -1074,4 +1235,59 @@ pub(super) fn spawn_controlled_window(
     }
     rx.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
         .unwrap_or_else(|_| IpcResponse::error(id, IpcError::Timeout))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// B2 级联落位:每窗 +28px;越界取模回卷,坐标始终留在工作区内
+    /// (锚点起、右侧/下侧留 60px 边裕)。
+    #[test]
+    fn cascade_position_steps_by_28_and_wraps_within_workarea() {
+        let work = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1040,
+        };
+        assert_eq!(cascade_position((60, 60), work, 0), (60, 60));
+        assert_eq!(cascade_position((60, 60), work, 1), (88, 88));
+        assert_eq!(cascade_position((60, 60), work, 5), (200, 200));
+        // 大序号回卷后仍在合法区间内
+        let (x, y) = cascade_position((60, 60), work, 1000);
+        assert!((60..1920 - 60).contains(&x), "x={x}");
+        assert!((60..1040 - 60).contains(&y), "y={y}");
+        // 非零原点显示器同样成立
+        let work2 = RECT {
+            left: -1920,
+            top: 300,
+            right: 0,
+            bottom: 1380,
+        };
+        let anchor = (-1920 + 60, 300 + 60);
+        assert_eq!(
+            cascade_position(anchor, work2, 2),
+            (anchor.0 + 56, anchor.1 + 56)
+        );
+        let (x, y) = cascade_position(anchor, work2, 500);
+        assert!((-1920 + 60..0 - 60).contains(&x), "x={x}");
+        assert!((300 + 60..1380 - 60).contains(&y), "y={y}");
+    }
+
+    /// B2 窗口寿命:计数在归零时经条件变量唤醒等待者(取代 120ms 轮询)。
+    /// 进程级全局——并发窗口测试在跑时跳过唤醒断言(只验证增减语义)。
+    #[test]
+    fn window_lifecycle_condvar_waits_for_zero() {
+        if super::super::window_count() != 0 {
+            return;
+        }
+        super::super::window_created();
+        let waiter = std::thread::spawn(super::super::wait_all_windows_closed);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+        assert!(!waiter.is_finished(), "尚有一窗存活时等待者必须 park");
+        assert_eq!(super::super::window_destroyed(), 0);
+        waiter.join().expect("归零后等待者被唤醒并返回");
+        assert_eq!(super::super::window_count(), 0);
+    }
 }

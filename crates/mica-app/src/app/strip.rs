@@ -715,22 +715,11 @@ pub(super) fn tab_title_safe(tab: &TabState) -> String {
 /// command 取 argv[0] 同一意图:标题=正在跑的程序名。
 pub(super) fn pretty_title(raw: &str) -> String {
     let t = raw.trim();
-    let lower = t.to_ascii_lowercase();
+    let base = t.rsplit(['\\', '/']).next().unwrap_or(t);
+    let lower = base.to_ascii_lowercase();
     if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
-        let base = t.rsplit(['\\', '/']).next().unwrap_or(t);
-        return base
-            .strip_suffix({
-                let l = base.to_ascii_lowercase();
-                if l.ends_with(".exe") {
-                    ".exe"
-                } else if l.ends_with(".cmd") {
-                    ".cmd"
-                } else {
-                    ".bat"
-                }
-            })
-            .unwrap_or(base)
-            .to_string();
+        // 扩展名固定 4 个 ASCII 字节,按字节切片兼容大写 .EXE/.CMD/.BAT
+        return base[..base.len() - 4].to_string();
     }
     t.to_string()
 }

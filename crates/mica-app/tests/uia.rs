@@ -2,7 +2,7 @@
 //! WM_GETOBJECT 入口,IUIAutomation 读回 Name 断言(COM 全链路)。
 #![cfg(windows)]
 
-use mica_app::app::uia::{UIA_NAME, handle_getobject};
+use mica_app::app::uia::{clear_window_name, handle_getobject, set_window_name};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
@@ -59,7 +59,7 @@ fn uia_reads_window_name_end_to_end() {
         )
         .expect("test window");
 
-        *UIA_NAME.lock().unwrap() = "Mica,3 个标签,PowerShell".into();
+        set_window_name(hwnd, "Mica,3 个标签,PowerShell".into());
 
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         assert!(hr.is_ok());
@@ -94,7 +94,50 @@ fn uia_reads_window_name_end_to_end() {
         // 未实现的 pattern 应优雅返回 Err/空对象,而非 UB 崩溃
         let _ = element.GetCurrentPattern(UIA_TextPatternId);
         let _ = element.GetCurrentPattern(UIA_ValuePatternId);
+
+        // T4 per-HWND 隔离:第二扇窗口写入自己的条目,两扇窗口的 Name
+        // 互不覆盖(旧进程级单值会被后写者抢走)。
+        let hwnd2 = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            cls,
+            w!("mica uia test 2"),
+            WS_OVERLAPPEDWINDOW,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            400,
+            300,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("second test window");
+        set_window_name(hwnd2, "Mica,1 个标签,cmd".into());
+        let element2: IUIAutomationElement =
+            uia.ElementFromHandle(hwnd2).expect("ElementFromHandle #2");
+        assert_eq!(
+            element2.CurrentName().expect("CurrentName #2").to_string(),
+            "Mica,1 个标签,cmd",
+            "第二扇窗口读自己的条目"
+        );
+        assert_eq!(
+            element
+                .CurrentName()
+                .expect("CurrentName re-read")
+                .to_string(),
+            "Mica,3 个标签,PowerShell",
+            "第一扇窗口的条目不被第二扇覆盖"
+        );
+        // 清理:条目随窗口销毁移除。
+        clear_window_name(hwnd2);
+        assert_eq!(mica_app::app::uia::window_name(hwnd2), "");
+        assert_eq!(
+            mica_app::app::uia::window_name(hwnd),
+            "Mica,3 个标签,PowerShell"
+        );
+
         CoUninitialize();
+        let _ = DestroyWindow(hwnd2);
         let _ = DestroyWindow(hwnd);
     }
 }

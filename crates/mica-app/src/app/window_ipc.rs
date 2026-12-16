@@ -169,6 +169,25 @@ pub(super) fn dispatch(req: IpcRequest, deadline: Instant) -> IpcResponse {
     if req.op == "new-window" {
         return window::spawn_controlled_window(req, deadline);
     }
+    // Phase B `--window <id>`:定向投递到指定窗口(与 `mica list` 的
+    // WINDOW 列同源);窗口不存在 → bad_target。list 只枚举该窗口。
+    if let Some(window_id) = req.window_id {
+        let target = if let Some(qt) = quickterm::global_hwnd() {
+            (qt.0 as u64 == window_id).then_some(qt)
+        } else {
+            None
+        }
+        .or_else(|| {
+            ready_windows()
+                .into_iter()
+                .find(|h| h.0 as u64 == window_id)
+        });
+        let Some(hwnd) = target else {
+            return IpcResponse::error(req.id, IpcError::BadTarget);
+        };
+        // list 走同一窗口枚举;其余操作按窗口定向投递
+        return call(hwnd, req, deadline);
+    }
     if req.op == "list" {
         let mut panes = Vec::<serde_json::Value>::new();
         let mut windows = ready_windows();
@@ -518,6 +537,11 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
                 return false;
             }
             let removed = tab.panes.remove(pos);
+            GPU.with(|g| {
+                if let Some(gpu) = g.borrow_mut().as_mut() {
+                    gpu.renderer.release_pane_images(pid);
+                }
+            });
             lifecycle::close_terminal(removed.terminal);
             tab.focused = tab.focused.min(tab.panes.len() - 1);
             tab.prune_broadcast_after_close();

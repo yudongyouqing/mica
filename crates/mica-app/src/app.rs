@@ -64,12 +64,13 @@ use windows::core::{HSTRING, PCWSTR, w};
 /// +1 = WM_APP_RENDER(T7,pty 转发线程唤醒渲染);+2 = WM_APP_CONFIG(T5,热重载)
 const WM_APP_RENDER: u32 = 0x8000 + 1;
 const WM_APP_CONFIG: u32 = 0x8000 + 2;
-const WM_APP_IPC: u32 = 0x8000 + 3;
 const WM_APP_TRANSFER: u32 = 0x8004;
 const WM_APP_CLOSE_EMPTY: u32 = 0x8005;
 const WM_APP_DETACH_READY: u32 = 0x8006;
 const WM_APP_WINDOW_IPC: u32 = 0x8007;
 const WM_APP_MUX: u32 = 0x8008;
+/// B2 MergeAllWindows:接收窗把全部标签经 transfer 送给 lparam 指定的目标窗
+const WM_APP_MERGE_WINDOWS: u32 = 0x800A;
 /// watch/转发线程共持的窗口句柄哨兵,唯一语义是"窗口是否存活":退出序第一
 /// 步统一落 None,两个后台线程自此不再向窗口投递消息;Post 到死句柄本就无害,
 /// 纪律照守。存裸 isize 而非 HWND——windows-rs 的句柄包着 *mut c_void,不是
@@ -101,6 +102,7 @@ mod tabs;
 mod taskbar;
 mod transfer;
 pub mod uia;
+pub(crate) mod update;
 mod window;
 mod window_ipc;
 pub mod window_registry; // pub:tests 直入(真窗口生命周期回归,T04)
@@ -125,6 +127,10 @@ thread_local! {
     /// 新建标签所需的字体/度量种子(load_settings 快照):热重载后建的
     /// 标签跟随当前设置,而不是启动时的
     static TAB_SEED: RefCell<(Vec<String>, f32)> = const { RefCell::new((Vec::new(), 12.0)) };
+    /// 回滚历史上限种子(T5 `scrollback-limit`):只影响之后新建的 pane
+    /// (既有会话的 scrollback 不动,同 Ghostty 语义)。
+    static SCROLLBACK_LIMIT: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(mica_core::surface::SCROLLBACK_LIMIT) };
     /// Default launch command for future terminals; existing sessions keep theirs.
     static QUICK_TERMINAL_KEY: RefCell<Option<String>> = const { RefCell::new(None) };
     static QUICK_TERMINAL_HEIGHT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
@@ -348,20 +354,49 @@ static GPU_LOST_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU
 /// 进程级共享 GPU 后端(#187):多窗口与 QuickTerminal 共享单一 `wgpu::Instance` /
 /// `Adapter` / `Device` / `Queue` / `RenderPipeline` 与 `SharedAtlasPool`。
 static SHARED_GPU: Mutex<Option<(u64, Arc<SharedGpu>)>> = Mutex::new(None);
-/// IPC 服务端消息队列(T06):**进程级**而非 TLS——窗口表会把
-/// WM_APP_IPC 投给任意存活窗口(主窗先关时副窗接管),任意窗口线程
-/// 都必须能排空;请求带单槽回复通道,处理完必须应答。
-static IPC_RX: std::sync::Mutex<Option<std::sync::mpsc::Receiver<ipc::IncomingRequest>>> =
-    std::sync::Mutex::new(None);
 
 /// 配置 watcher 的进程级持有:在首帧之后、主窗进入消息循环前建立,
 /// **不随主窗销毁**——主窗先关、副窗仍在时热重载必须继续工作。
 /// 进程退出时随进程回收(watcher Drop 停后端,线程随进程结束)。
 static CONFIG_WATCHER: Mutex<Option<ReloadHandle>> = Mutex::new(None);
 
-/// 存活窗口计数(2026-10-12 多窗口):创建 +1 / WM_DESTROY -1;
-/// 主窗退出序后按此数等剩余窗口,归零才进程退出
-static WINDOW_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// 存活窗口计数(2026-10-12 多窗口;B2 2026-12 换 Mutex+Condvar):创建
+/// +1 / WM_DESTROY -1 且归零 notify_all——run() 尾部条件等待取代 120ms
+/// 轮询 park,最终退出即时唤醒
+static WINDOW_LIFECYCLE: (Mutex<usize>, std::sync::Condvar) =
+    (Mutex::new(0), std::sync::Condvar::new());
+
+/// 窗口创建成功后递增存活计数(CreateWindowExW 成功之后才调用)。
+pub(crate) fn window_created() {
+    *WINDOW_LIFECYCLE.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+}
+
+/// WM_DESTROY 递减;返回剩余窗口数,归零时唤醒 run() 的等待者。
+pub(crate) fn window_destroyed() -> usize {
+    let mut count = WINDOW_LIFECYCLE.0.lock().unwrap_or_else(|e| e.into_inner());
+    *count = count.saturating_sub(1);
+    let remaining = *count;
+    if remaining == 0 {
+        WINDOW_LIFECYCLE.1.notify_all();
+    }
+    remaining
+}
+
+/// 当前存活窗口数(诊断/退出序判定)。
+pub(crate) fn window_count() -> usize {
+    *WINDOW_LIFECYCLE.0.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 主线程 park:等待最后一窗关闭(条件变量,零轮询)。
+pub(crate) fn wait_all_windows_closed() {
+    let mut count = WINDOW_LIFECYCLE.0.lock().unwrap_or_else(|e| e.into_inner());
+    while *count > 0 {
+        count = WINDOW_LIFECYCLE
+            .1
+            .wait(count)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+}
 
 /// 窗口级 GPU 资源(T7 + #187):`shared` 为进程级共享 Device/Pipeline/图集池;
 /// 每窗仅持有轻量级 `wgpu_surface` + `config` + `renderer`(独立 globals/instance 缓冲)。
@@ -1529,6 +1564,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_LBUTTONUP => {
             let (px, py) = mouse_xy(lparam);
+            // Phase A 更新胶囊点击(NCHITTEST 判 HTCLIENT 才会到这):非
+            // 拖选/拖标签的干净点击 → 后台安装流(消息框确认,不阻塞 UI)
+            if !MOUSE_DOWN.with(std::cell::Cell::get)
+                && DRAG_TAB.with(std::cell::Cell::get).is_none()
+                && update::pill_hit(px, py)
+            {
+                update::begin_install_flow();
+                return LRESULT(0);
+            }
             if search_release(px, py) {
                 return LRESULT(0);
             }
@@ -1596,7 +1640,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             if search_press(hwnd, px, py) {
                 return LRESULT(0);
             }
-            let (px, py) = mouse_xy(lparam);
             // 双击记位(供随后 450ms 内第三下 WM_LBUTTONDOWN 升格行选择);
             // 连续第二次双击也兼容升格行选择
             let ty = LAST_DBLCLK.with_borrow_mut(|l| {
@@ -1668,34 +1711,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // delta 正 = 滚轮向上 = 看历史(上游 Scroll::Delta 正值增 offset)
             let delta = ((wparam.0 >> 16) & 0xffff) as u16 as i16 as i32;
             // strip 上的滚轮 = 标签列表滚动(T8 溢出);lparam 是屏幕坐标
-            {
-                let mut pt = windows::Win32::Foundation::POINT {
-                    x: (lparam.0 & 0xffff) as i16 as i32,
-                    y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
-                };
-                // SAFETY: 坐标换算,输出写回本侧 POINT;失败仅停留在屏幕系
-                unsafe {
-                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            let mut pt = windows::Win32::Foundation::POINT {
+                x: (lparam.0 & 0xffff) as i16 as i32,
+                y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
+            };
+            // SAFETY: 坐标换算,输出写回本侧 POINT;失败仅停留在屏幕系
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
+            }
+            if pt.y >= 0 && (pt.y as f32) < strip_h() {
+                // 滚轮向上 = 看左侧标签(减小 TAB_SCROLL),向下 = 看右侧标签(增大)
+                if tab_scroll_adjust(if delta > 0 { -1 } else { 1 }) {
+                    draw_frame();
                 }
-                if pt.y >= 0 && (pt.y as f32) < strip_h() {
-                    // 滚轮向上 = 看左侧标签(减小 TAB_SCROLL),向下 = 看右侧标签(增大)
-                    if tab_scroll_adjust(if delta > 0 { -1 } else { 1 }) {
-                        draw_frame();
-                    }
-                    return LRESULT(0);
-                }
+                return LRESULT(0);
             }
             // 应用捕获鼠标:滚轮上报(64=上/65=下,每 120 一事件)优先
             // 于滚回——yazi/TUI 用它滚列表
             {
-                let mut pt = windows::Win32::Foundation::POINT {
-                    x: (lparam.0 & 0xffff) as i16 as i32,
-                    y: ((lparam.0 >> 16) & 0xffff) as i16 as i32,
-                };
-                // SAFETY: 坐标换算,输出写回本侧 POINT
-                unsafe {
-                    let _ = windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut pt);
-                }
                 let notches = (delta.abs() / 120).max(1);
                 let btn = if delta > 0 { 64 } else { 65 };
                 let mut sent = false;
@@ -1878,7 +1911,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // OSC 133 行属性表(D37):core 持久累积(上限内),app 不再
                 // 排空;jump(T2)与 exit 状态点(T3)经 shell_marks() 消费
                 let sync_open = t.term.sync_output_active();
-                let mut flush = sync_open; // 放帧时刻需要全量重绘
                 let was_held = SYNC_HELD.replace(false);
                 if sync_open {
                     t.force_full = true;
@@ -1906,7 +1938,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     } else if was_held {
                         // 窗口刚关(2026-l 到达):放一帧全量
                         windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 2).ok();
-                        flush = true;
                         drew = true; // l 即刻放帧
                     } else {
                         drew = true;
@@ -1914,7 +1945,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 } else {
                     guard[tab_idx].dirty = true;
                 }
-                let _ = flush;
             });
             // 合帧去抖(2026-10-07):应用重绘是几十次独立小写入,逐块
             // 立绘 = 肉眼可见的"一块一块长出来"(用户实测 Claude Code)。
@@ -2039,7 +2069,6 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 2 => {
                     windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), 2).ok();
                     if SYNC_HELD.with(std::cell::Cell::take) {
-                        SYNC_HELD.with(|f| f.set(false));
                         TABS.with(|tabs| {
                             if let Some(t) = tabs.borrow_mut().get_mut(ACTIVE.get())
                                 && let Some(p) = t.active_pane()
@@ -2139,6 +2168,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         }
                         return LRESULT(HTCLOSE as isize);
                     }
+                    // Phase A 更新胶囊:命中判 HTCLIENT(点击走 WM_LBUTTONUP
+                    // 的安装流);矩形 = 最近一帧 update_pill_rect 的几何
+                    if update::pill_hit(cx, cy) {
+                        return LRESULT(HTCLIENT as isize);
+                    }
                     return LRESULT(HTCAPTION as isize);
                 }
                 if strip_hit(cx, cy).is_some() {
@@ -2228,23 +2262,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             mux_bridge::drain(hwnd);
             LRESULT(0)
         }
-        WM_APP_IPC => {
-            // IPC 客户端请求(M3a → T06):主线程排空消息队列,逐条应用并
-            // **应答**(请求带单槽回复通道,服务端在管道上等这个响应)
-            loop {
-                let incoming = {
-                    let mut slot = IPC_RX.lock().unwrap_or_else(|e| e.into_inner());
-                    slot.as_mut().and_then(|rx| rx.try_recv().ok())
-                };
-                let Some(incoming) = incoming else { break };
-                let resp = unsafe { apply_ipc_request(hwnd, &incoming.req) };
-                if let Some(resp) = resp {
-                    incoming.reply(resp);
-                }
-            }
-            // activate 语义:前置既有窗口
-            let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd) };
-            draw_frame();
+        WM_APP_MERGE_WINDOWS => {
+            // B2 MergeAllWindows:本窗是源,把全部标签迁往目标窗后自空退出
+            window::merge_into_target(HWND(lparam.0 as *mut std::ffi::c_void));
             LRESULT(0)
         }
         WM_PAINT => {
@@ -2284,6 +2304,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             reload_config(hwnd);
             LRESULT(0)
         }
+        update::WM_APP_UPDATE => {
+            // Phase A:后台更新检查发现新版本——胶囊由渲染帧从进程级
+            // AVAILABLE_UPDATE 取版本串,这里只需重绘一帧让它出现
+            draw_frame();
+            LRESULT(0)
+        }
         WM_CLOSE => {
             // T04 统一关闭入口:一切关闭(Alt+F4 走 DefWindowProc 同途、
             // caption ×、最后标签)都到达这里,真实销毁 HWND;WM_DESTROY
@@ -2300,18 +2326,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 .unwrap_or_else(|| Arc::new(Mutex::new(Some(hwnd.0 as isize))));
             window_ipc::unregister(hwnd);
             window_registry::unregister(&slot);
-            WINDOW_COUNT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+            // T4:清掉本窗口的 UIA Name 条目(多窗口开合不再累积)。
+            uia::clear_window_name(hwnd);
+            window_destroyed();
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
-}
-
-/// T06:应用一条 IPC 请求并生成应答。参数校验在这里(服务端只挡未知
-/// op);send-text 成功仅承诺字节写入 PTY——不承诺 shell 执行完毕。
-unsafe fn apply_ipc_request(hwnd: HWND, req: &IpcRequest) -> Option<IpcResponse> {
-    Some(window_ipc::apply(hwnd, req))
 }
 
 /// 粘贴入口(复核 3/4):**与提交同一个事务组件**——`stage_into`

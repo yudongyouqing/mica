@@ -11,10 +11,38 @@ pub(crate) enum Command {
         pane_id: Option<u64>,
         events: Option<String>,
     },
+    /// Phase A:`mica +check-update [--json]`(本地执行,不走 IPC)。
+    CheckUpdate { json: bool },
+    /// Phase A:`mica +update [--yes]`(下载→校验→安装蹦床)。
+    Update { yes: bool },
 }
 
 pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
     let command = args.first().ok_or("缺少命令")?.as_str();
+    // 本地自更新命令(Phase A):不建 IPC 请求,只解析各自旗标
+    match command {
+        "+check-update" => {
+            let mut json = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--json" => json = true,
+                    other => return Err(format!("+check-update: 不支持参数 {other}")),
+                }
+            }
+            return Ok(Command::CheckUpdate { json });
+        }
+        "+update" => {
+            let mut yes = false;
+            for arg in &args[1..] {
+                match arg.as_str() {
+                    "--yes" => yes = true,
+                    other => return Err(format!("+update: 不支持参数 {other}")),
+                }
+            }
+            return Ok(Command::Update { yes });
+        }
+        _ => {}
+    }
     // 启动类选项(--cwd/--command/--env):split 复用同一条 pane 创建管线
     let launch = matches!(command, "new-tab" | "new-window" | "split");
     // profile 位与字号只属于整标签/整窗启动;split 不收
@@ -79,6 +107,7 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                     | "--set"
                     | "--delta"
                     | "--with"
+                    | "--window"
             );
             let value = if takes_value {
                 Some(match inline {
@@ -139,6 +168,18 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                     }
                     request.tab = Some(-1);
                     target_set = true;
+                }
+                // Phase B 多窗 IPC 寻址:--window <id> 定向到指定窗口
+                // (id 与 `mica list` 的 WINDOW 列同源);focus 下亦算一种目标
+                "--window" if matches!(command, "new-tab" | "focus" | "list") => {
+                    let id: u64 = value
+                        .unwrap()
+                        .parse()
+                        .map_err(|_| "--window 应为非负整数(mica list 的 WINDOW 列)")?;
+                    request.window_id = Some(id);
+                    if command == "focus" {
+                        target_set = true;
+                    }
                 }
                 "--cwd" if launch => request.cwd = Some(value.unwrap().into()),
                 "--command" if launch => request.command = Some(value.unwrap().into()),
@@ -320,6 +361,42 @@ mod tests {
 
     fn args(values: &[&str]) -> Vec<String> {
         values.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn update_commands_parse_flags_and_reject_unknowns() {
+        let Command::CheckUpdate { json } = parse(&args(&["+check-update"]), 1).unwrap() else {
+            panic!("check-update");
+        };
+        assert!(!json);
+        let Command::CheckUpdate { json } = parse(&args(&["+check-update", "--json"]), 1).unwrap()
+        else {
+            panic!("check-update --json");
+        };
+        assert!(json);
+        let Command::Update { yes } = parse(&args(&["+update"]), 1).unwrap() else {
+            panic!("update");
+        };
+        assert!(!yes);
+        let Command::Update { yes } = parse(&args(&["+update", "--yes"]), 1).unwrap() else {
+            panic!("update --yes");
+        };
+        assert!(yes);
+        for invalid in [
+            vec!["+check-update", "--yes"],
+            vec!["+check-update", "extra"],
+            vec!["+check-update", "--json=1"],
+            vec!["+update", "--json"],
+            vec!["+update", "--yes=1"],
+            vec!["+update", "now"],
+        ] {
+            assert!(parse(&args(&invalid), 1).is_err(), "{invalid:?}");
+        }
+        // 旧命令不受影响:仍是 Control
+        assert!(matches!(
+            parse(&args(&["list"]), 1).unwrap(),
+            Command::Control { .. }
+        ));
     }
 
     #[test]
@@ -568,6 +645,46 @@ mod tests {
         };
         assert_eq!(pane_id, Some(4));
         assert_eq!(events.as_deref(), Some("cwd,prompt,badge"));
+    }
+
+    #[test]
+    fn window_target_flag_routes_to_specific_window() {
+        // new-tab / focus / list 接受 --window <id>
+        let Command::Control { request, .. } =
+            parse(&args(&["new-tab", "--window", "197804", "--json"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "new-tab");
+        assert_eq!(request.window_id, Some(197804));
+
+        // focus --window 满足目标要求(聚焦该窗口的活跃标签)
+        let Command::Control { request, .. } =
+            parse(&args(&["focus", "--window=197804"]), 2).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.window_id, Some(197804));
+
+        let Command::Control { request, .. } =
+            parse(&args(&["list", "--window=197804", "--json"]), 3).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.op, "list");
+        assert_eq!(request.window_id, Some(197804));
+
+        // 坏值与其余命令上的使用均拒绝
+        for invalid in [
+            vec!["new-tab", "--window", "abc"],
+            vec!["new-tab", "--window", "-1"],
+            vec!["send", "--window=5", "hi"],
+            vec!["close", "--window=5"],
+            vec!["watch", "--window=5"],
+            vec!["read", "--window=5"],
+        ] {
+            assert!(parse(&args(&invalid), 1).is_err(), "{invalid:?}");
+        }
     }
 
     #[test]

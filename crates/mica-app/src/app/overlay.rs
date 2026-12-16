@@ -862,12 +862,10 @@ pub(super) fn normalize_path_token(token: &str) -> Option<String> {
     }
     // 剥离 :N[:N] 定位后缀(仅当剩余部分像路径)
     let mut path = token;
-    let mut num = 0;
     while let Some(idx) = path.rfind(':') {
         let tail = &path[idx + 1..];
         if !tail.is_empty() && tail.chars().all(|c| c.is_ascii_digit()) {
             path = &path[..idx];
-            num += 1;
         } else {
             break;
         }
@@ -895,6 +893,5 @@ pub(super) fn normalize_path_token(token: &str) -> Option<String> {
     if !is_path || slashes == 0 && !looks_abs && !rel_start {
         return None; // 无任何分隔符的裸词
     }
-    let _ = num;
     Some(path.replace('/', "\\"))
 }

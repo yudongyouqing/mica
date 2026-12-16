@@ -322,7 +322,6 @@ fn monitor_success_does_not_clear_newer_failure() {
     wake.fail_at(0); // push A 的装配投递失败
     wake.fail_at(2); // push B 的装配投递失败(0=失败,1=monitor 补投成功,2=失败)
     let b = PtyBacklog::new(80, PANE_BUDGET_BYTES, wake.clone());
-    b.spawn_monitor();
     // push A:arm 失败 → retry=true
     b.push(0, b"A").unwrap();
     assert!(b.retry_pending(), "首投失败置 retry");
@@ -391,7 +390,6 @@ fn wakes_coalesce_and_no_duplicate_after_success() {
     let _g = budget_guard();
     let wake = ScriptWake::new();
     let b = PtyBacklog::new(6, PANE_BUDGET_BYTES, wake.clone());
-    b.spawn_monitor();
     for i in 0..100u32 {
         b.push(0, format!("c{i}").as_bytes()).unwrap();
     }
@@ -410,7 +408,6 @@ fn last_output_then_eof_still_delivered() {
     let wake = ScriptWake::new();
     wake.fail_at(0);
     let b = PtyBacklog::new(8, PANE_BUDGET_BYTES, wake.clone());
-    b.spawn_monitor();
     b.push(0, b"final bytes").unwrap(); // 之后立即 EOF(无更多 push)
     let deadline = Instant::now() + Duration::from_secs(5);
     while wake.total() < 2 && Instant::now() < deadline {

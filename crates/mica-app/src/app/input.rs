@@ -422,6 +422,32 @@ pub(super) fn arm_hover(hwnd: HWND) {
 
 /// 执行终端外语义动作。返回 true = 已消费(不再走 pty 编码)。
 pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
+    // Phase A 更新动作:后台线程执行(网络/下载/消息框确认),不借 TABS
+    // 也不阻塞 UI;无活跃标签也可用(面板/自定义键位直达)
+    match action {
+        Action::CheckForUpdates => {
+            super::update::begin_check_flow();
+            return true;
+        }
+        Action::InstallUpdate => {
+            super::update::begin_install_flow();
+            return true;
+        }
+        // Phase B 多窗导航/整理:窗口级动作,无活跃标签也可用
+        Action::NextWindow => {
+            window::cycle_window(hwnd, true);
+            return true;
+        }
+        Action::PrevWindow => {
+            window::cycle_window(hwnd, false);
+            return true;
+        }
+        Action::MergeAllWindows => {
+            window::merge_all_windows(hwnd);
+            return true;
+        }
+        _ => {}
+    }
     let mut need_draw = false;
     let mut restart = false; // 延迟执行(块内自借 TABS 会 panic——冒烟实证)
     let mut search_toggle = false; // #57:段外 toggle(不借 TABS)
@@ -526,6 +552,12 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
                     Action::CommandPalette => toggle_palette = true,
                     Action::JumpNextAttention => jump_attention = true,
                     Action::ToggleBroadcast => toggle_broadcast = true,
+                    // Phase A/Phase B:已在函数头处理并 return;此处仅保穷尽
+                    Action::CheckForUpdates
+                    | Action::InstallUpdate
+                    | Action::NextWindow
+                    | Action::PrevWindow
+                    | Action::MergeAllWindows => {}
                 }
             }
         }
@@ -586,9 +618,31 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
         }
     }
     if toggle_opacity {
-        // #78 两档切换:apply_window_alpha 同步更新 WINDOW_TRANSLUCENT
+        // #78 两档切换(T4 修复):Mica/Acrylic(DWM 逐像素材质)下绝不能
+        // 叠加旧版整窗 WS_EX_LAYERED + LWA_ALPHA——文字会整体发虚;切换
+        // 渲染管线的 surface alpha(文字/光标保持不透明,背景在 1.0 与
+        // 配置的材质透明度间换挡)。仅 backdrop = none 时才走整窗 LWA_ALPHA。
+        let backdrop = WINDOW_BACKDROP.with(std::cell::Cell::get);
         let to_translucent = !WINDOW_TRANSLUCENT.with(std::cell::Cell::get);
-        apply_window_alpha(hwnd, to_translucent);
+        if backdrop == mica_core::config::settings::WindowBackdrop::None {
+            apply_window_alpha(hwnd, to_translucent);
+        } else {
+            WINDOW_TRANSLUCENT.with(|t| t.set(to_translucent));
+            let opacity = WINDOW_BG_OPACITY.with(std::cell::Cell::get);
+            let alpha = if to_translucent {
+                effective_backdrop_alpha(backdrop, opacity)
+            } else {
+                1.0
+            };
+            GPU.with(|g| {
+                if let Some(gpu) = g.borrow_mut().as_mut() {
+                    gpu.renderer.set_surface_alpha(alpha);
+                }
+            });
+            // surface alpha 只影响清屏色:立即重绘一帧让它生效
+            // (need_draw 段已在上方消费完毕)。
+            draw_frame();
+        }
     }
     if rename_tab {
         let idx = ACTIVE.get();

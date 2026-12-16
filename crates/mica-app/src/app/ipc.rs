@@ -60,9 +60,9 @@ pub fn pipe_name() -> String {
     )
 }
 
-/// 服务端启动结果:Ok(接收通道) = 本进程是首实例;
+/// 服务端启动结果:Ok(()) = 本进程是首实例;
 /// Err(true) = 管道已被占(已有实例);Err(false) = 其他错误(降级单开)。
-pub fn serve() -> Result<mpsc::Receiver<IncomingRequest>, bool> {
+pub fn serve() -> Result<(), bool> {
     let wide: HSTRING = pipe_name().into();
     let sec = match build_user_acl() {
         Some(v) => v,
@@ -98,35 +98,21 @@ pub fn serve() -> Result<mpsc::Receiver<IncomingRequest>, bool> {
         }
         h => h,
     };
-    let (tx, rx) = mpsc::channel::<IncomingRequest>();
     // HANDLE 不是 Send(包 *mut c_void)——裸 isize 过线程,同 SharedHwnd 纪律
     let raw = pipe.0 as isize;
     std::thread::Builder::new()
         .name("ipc-server".into())
         .spawn(move || {
             let pipe = HANDLE(raw as *mut std::ffi::c_void);
-            accept_loop(pipe, tx);
+            accept_loop(pipe);
             // SAFETY: 服务收尾关句柄
             unsafe { CloseHandle(pipe).ok() };
         })
         .expect("spawn ipc server");
-    Ok(rx)
+    Ok(())
 }
 
-/// UI 侧拿到的请求:消息体 + 单槽回复通道。
-pub struct IncomingRequest {
-    pub req: IpcRequest,
-    reply: mpsc::SyncSender<IpcResponse>,
-}
-
-impl IncomingRequest {
-    /// UI 应答(非阻塞:服务端已断开时静默丢弃)。
-    pub fn reply(&self, resp: IpcResponse) {
-        let _ = self.reply.try_send(resp);
-    }
-}
-
-fn accept_loop(pipe: HANDLE, tx: mpsc::Sender<IncomingRequest>) {
+fn accept_loop(pipe: HANDLE) {
     loop {
         // SAFETY: 阻塞等待连接;ERROR_PIPE_CONNECTED = 客户端在 Connect
         // 之前已连上(合法竞态,当成功;旧实现当错误直接停服)
@@ -137,20 +123,20 @@ fn accept_loop(pipe: HANDLE, tx: mpsc::Sender<IncomingRequest>) {
             eprintln!("ipc: ConnectNamedPipe 失败,服务停止");
             return;
         }
-        serve_one_connection(pipe, &tx);
+        serve_one_connection(pipe);
         // SAFETY: 断开当前客户端,回到 accept;句柄复用
         unsafe { DisconnectNamedPipe(pipe).ok() };
     }
 }
 
-/// 服务单个连接:读帧(带期限)→ 校验 → 入队+唤醒 → 等应答 → 写响应
+/// 服务单个连接:读帧(带期限)→ 校验 → 投递至窗口邮箱 → 等应答 → 写响应
 /// (有界收尾)。写响应集中到唯一出口,任何路径都不跳过收尾宽限。
-fn serve_one_connection(pipe: HANDLE, tx: &mpsc::Sender<IncomingRequest>) {
-    let resp = process_request(pipe, tx);
+fn serve_one_connection(pipe: HANDLE) {
+    let resp = process_request(pipe);
     write_response_and_finish(pipe, &resp);
 }
 
-fn process_request(pipe: HANDLE, tx: &mpsc::Sender<IncomingRequest>) -> IpcResponse {
+fn process_request(pipe: HANDLE) -> IpcResponse {
     // ---- 读一帧(增量 + 期限)----
     let mut buf: Vec<u8> = Vec::with_capacity(256);
     let req = match read_request(pipe, &mut buf) {
@@ -178,7 +164,6 @@ fn process_request(pipe: HANDLE, tx: &mpsc::Sender<IncomingRequest>) -> IpcRespo
         }
     }
 
-    let _ = tx; // The IPC worker dispatches directly to each owning UI mailbox.
     super::window_ipc::dispatch(req, request_started + REPLY_DEADLINE)
 }
 

@@ -23,7 +23,9 @@ use mica_core::surface::{ScreenSize, Surface};
 use mica_mux::gui_client::{GuiClient, GuiSender};
 use mica_mux::gui_proto::{AttachedPaneState, GuiSpawnRequest, GuiToMux, MuxToGui};
 use mica_mux::protocol::{MicaPaneOwner, MicaProgressKind, MicaProgressState};
-use mica_mux::snapshot::{PaneSnapshot, SNAPSHOT_VERSION, SessionSnapshot, TabSnapshot};
+use mica_mux::snapshot::{
+    PaneSnapshot, SNAPSHOT_VERSION, SessionSnapshot, TabSnapshot, WindowSnapshot,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetClientRect, IsIconic, PostMessageW, SW_RESTORE, SetForegroundWindow, ShowWindow, WM_CLOSE,
@@ -32,6 +34,54 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::*;
 
 static NEXT_WINDOW_ID: AtomicU64 = AtomicU64::new(1);
+
+/// C3:进程级附着目标——主窗 attach-all 一次,每个新副窗 NewWindow 一次;
+/// 各窗口线程 bootstrap 时弹出。队列而非单槽:并发开窗不互踩,副窗不再
+/// 静默回落本地 ConPTY。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MuxAttachTarget {
+    /// 主窗/重附着:水合全部存活 pane + 布局快照(legacy attach-all)。
+    AttachAll { focus_pane_id: Option<u64> },
+    /// 新副窗:`create_window = true` 专属空窗口槽,自起 mux pane。
+    NewWindow,
+}
+
+static MUX_MODE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PENDING_ATTACH: std::sync::LazyLock<Mutex<VecDeque<MuxAttachTarget>>> =
+    std::sync::LazyLock::new(|| Mutex::new(VecDeque::new()));
+
+/// 进入 mux 模式(`--attach-mux` / mux attach / pane.focus 启动):本进程
+/// 此后新开的窗口都附着到 mica-mux;主窗请求一次 attach-all。
+pub(super) fn enable_mux_mode(focus_pane_id: Option<u64>) {
+    MUX_MODE.store(true, Ordering::Release);
+    PENDING_ATTACH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(MuxAttachTarget::AttachAll { focus_pane_id });
+}
+
+pub(super) fn mux_mode_enabled() -> bool {
+    MUX_MODE.load(Ordering::Acquire)
+}
+
+/// 新副窗请求专属窗口槽(spawn_window / spawn_controlled_window)。
+pub(super) fn queue_window_attach() {
+    PENDING_ATTACH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push_back(MuxAttachTarget::NewWindow);
+}
+
+/// bootstrap_window 取走本窗的附着请求(先到先得;非 mux 进程恒 None)。
+pub(super) fn take_window_attach() -> Option<MuxAttachTarget> {
+    if !mux_mode_enabled() {
+        return None;
+    }
+    PENDING_ATTACH
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .pop_front()
+}
 
 thread_local! {
     static MUX_CLIENT: RefCell<Option<Rc<GuiClient>>> = const { RefCell::new(None) };
@@ -60,10 +110,14 @@ pub(super) fn is_attached() -> bool {
 
 /// Connect this window to `mica-mux`'s binary GUI channel, hydrate any surviving panes
 /// and persisted `SessionSnapshot`, and return `Ok(true)` if at least one tab was hydrated.
+/// `create_window = true` (C3) requests a dedicated fresh window slot: the daemon
+/// answers an empty Snapshot (no pane duplication) and this window spawns its own
+/// mux-backed panes instead of falling back to a local ConPTY.
 pub(super) unsafe fn attach(
     hwnd: HWND,
     hwnd_slot: SharedHwnd,
     focus_pane_id: Option<u64>,
+    create_window: bool,
 ) -> Result<bool, String> {
     let gui_ep = mica_mux::endpoint::gui_endpoint();
     let window_id = NEXT_WINDOW_ID.fetch_add(1, Ordering::Relaxed);
@@ -77,8 +131,9 @@ pub(super) unsafe fn attach(
         }
     });
 
-    let client = GuiClient::connect(&gui_ep, window_id, focus_pane_id, Some(wake))
-        .map_err(|e| format!("failed to connect to mica-mux GUI channel ({gui_ep}): {e}"))?;
+    let client =
+        GuiClient::connect(&gui_ep, window_id, focus_pane_id, create_window, Some(wake))
+            .map_err(|e| format!("failed to connect to mica-mux GUI channel ({gui_ep}): {e}"))?;
     let client = Rc::new(client);
 
     // Wait for initial Snapshot frame (buffer any unexpected frames just in case).
@@ -158,7 +213,12 @@ unsafe fn build_mux_pane_state(
     );
     let (cols, rows) = grid_size(area, &metrics);
 
-    let mut term = Surface::new(ScreenSize::new(cols as usize, rows as usize));
+    // T5:attach 到 mux 的 pane 重建同样跟随配置的 scrollback-limit
+    // (Surface 只承载本地渲染视图;scrollback 存量在 daemon 侧)。
+    let mut term = Surface::new_with_scrollback(
+        ScreenSize::new(cols as usize, rows as usize),
+        super::SCROLLBACK_LIMIT.with(std::cell::Cell::get),
+    );
     term.set_cell_metrics(
         metrics.cell_width.round() as u16,
         metrics.line_height.round() as u16,
@@ -258,8 +318,16 @@ unsafe fn hydrate_snapshot(
     let mut initial_active_tab = 0usize;
 
     if let Some(snap) = layout {
-        initial_active_tab = snap.active_tab;
-        for tab_snap in snap.tabs {
+        // C3 v2:多窗快照在 attach-all 窗口侧扁平化——全部窗口的标签依序
+        // 水合;v1(空 windows)直接读顶层 tabs。
+        let active = snap.active_tab;
+        let tabs: Vec<TabSnapshot> = if snap.windows.is_empty() {
+            snap.tabs
+        } else {
+            snap.windows.into_iter().flat_map(|w| w.tabs).collect()
+        };
+        initial_active_tab = active;
+        for tab_snap in tabs {
             let mut tab_panes = Vec::new();
             for pid in tab_snap.layout.panes() {
                 if let Some(attached) = pane_map.remove(&pid) {
@@ -366,9 +434,8 @@ pub(super) unsafe fn create_mux_pane(
     } else {
         families.iter().map(String::as_str).collect()
     };
-    let router = DwriteRouter::new(size_pt, &families)
+    let (metrics, _) = DwriteRouter::measure_metrics(size_pt, &families)
         .map_err(|e| format!("Font/atlas resource unavailable: {e}"))?;
-    let metrics = router.metrics();
     let mut rect = RECT::default();
     let _ = GetClientRect(hwnd, &mut rect);
     let area = terminal_area(
@@ -377,7 +444,6 @@ pub(super) unsafe fn create_mux_pane(
         strip_h(),
     );
     let (cols, rows) = grid_size(area, &metrics);
-    drop(router);
 
     let req_id = MUX_NEXT_REQ_ID.with(|c| {
         let v = c.get();
@@ -394,6 +460,9 @@ pub(super) unsafe fn create_mux_pane(
             env,
             cols,
             rows,
+            // T6: app-side GUI spawns stay on the local domain (the daemon
+            // routes wsl:/ssh: panes itself when a domain is ever chosen here).
+            domain_id: None,
             owner: MicaPaneOwner::User,
             split_from: None,
             direction: None,
@@ -454,11 +523,14 @@ pub(super) fn clear_attention(pane_id: u64) {
 }
 
 /// Snapshot current window tabs + `TabLayout` trees and persist via `mica-mux`.
+/// C3 v2:本窗以自己的 `WindowSnapshot` 条目上报——daemon 按 window_id
+/// 合并,不再清掉兄弟窗口的标签;顶层 legacy 镜像保持 v1 可读。
 pub(super) fn save_current_layout() {
     let client = MUX_CLIENT.with(|c| c.borrow().clone());
     let Some(client) = client else {
         return;
     };
+    let window_id = client.window_id();
     let snap = TABS.with(|tabs| {
         let tabs = tabs.borrow();
         let tab_snaps: Vec<TabSnapshot> = tabs
@@ -492,14 +564,54 @@ pub(super) fn save_current_layout() {
                 }
             })
             .collect();
+        let active_tab = ACTIVE.get();
         SessionSnapshot {
             version: SNAPSHOT_VERSION,
             saved_at_ms: mica_mux::protocol::now_ms(),
-            active_tab: ACTIVE.get(),
-            tabs: tab_snaps,
+            active_tab,
+            tabs: tab_snaps.clone(),
+            windows: vec![WindowSnapshot {
+                window_id,
+                active_tab,
+                tabs: tab_snaps,
+            }],
         }
     });
     let _ = client.send(&GuiToMux::SaveLayout(snap));
+}
+
+/// C3:接收跨窗迁入的 mux pane——输入管道换绑到本窗的 GUI 连接(先建新
+/// 再关旧,零输入空窗;源窗此后 detach 不再影响本 pane 的输入),并通
+/// 知 daemon 把所有权改到本窗(输出/resize/close/布局保存路由新属主)。
+pub(super) fn adopt_mux_pane(t: &mut Terminal) {
+    if !t.mux_backed {
+        return;
+    }
+    let Some(client) = MUX_CLIENT.with(|c| c.borrow().clone()) else {
+        eprintln!(
+            "[mux] pane {} 迁入但本窗未附着 mica-mux——输入仍走源窗连接",
+            t.pane_id
+        );
+        return;
+    };
+    let writeq = WriteQueue::new();
+    {
+        let wq = Arc::clone(&writeq);
+        let sink = Arc::new(MuxByteSink {
+            pane_id: t.pane_id,
+            sender: client.sender(),
+        });
+        let _ = std::thread::Builder::new()
+            .name(format!("mux-writer-{}", t.pane_id))
+            .spawn(move || pty_bridge::writer_loop(wq, sink));
+    }
+    let old = std::mem::replace(&mut t.writeq, writeq);
+    old.close();
+    t.input_stage.clear();
+    let _ = client.send(&GuiToMux::TransferPane {
+        pane_id: t.pane_id,
+        target_window_id: client.window_id(),
+    });
 }
 
 /// Window `×` Detach: saves layout snapshot, sends `GuiToMux::Detach`, and clears TLS client.
@@ -533,7 +645,9 @@ pub(super) unsafe fn drain(hwnd: HWND) {
 
     for msg in frames {
         match msg {
-            MuxToGui::PaneReplay { pane_id, bytes } | MuxToGui::PaneOutput { pane_id, bytes } => {
+            MuxToGui::PaneReplay { pane_id, ref bytes }
+            | MuxToGui::PaneOutput { pane_id, ref bytes } => {
+                let is_replay = matches!(msg, MuxToGui::PaneReplay { .. });
                 if bytes.is_empty() {
                     continue;
                 }
@@ -543,7 +657,26 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                         let is_active_pane = tab.active_pane_id() == Some(pane_id);
                         if let Some(p) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
                             let t = &mut p.terminal;
-                            t.term.feed(&bytes);
+                            if is_replay {
+                                // Full replay (initial attach or post-transfer resync): reset
+                                // Surface cleanly so mid-transfer lost bytes cannot corrupt VT state.
+                                let mut fresh = Surface::new_with_scrollback(
+                                    ScreenSize::new(t.cols as usize, t.rows as usize),
+                                    SCROLLBACK_LIMIT.with(std::cell::Cell::get),
+                                );
+                                fresh.set_cell_metrics(
+                                    t.metrics.cell_width.round() as u16,
+                                    t.metrics.line_height.round() as u16,
+                                );
+                                fresh.set_palette(&t.palette);
+                                fresh.set_clipboard_provider(Arc::new(|| {
+                                    clipboard::get_text().unwrap_or_default()
+                                }));
+                                t.term = fresh;
+                                t.row_insts.clear();
+                                t.force_full = true;
+                            }
+                            t.term.feed(bytes);
                             t.content_gen = t.content_gen.wrapping_add(1);
                             // mica-mux already answers DSR/OSC queries on its authoritative Surface.
                             let _ = t.term.take_pty_writes();
@@ -644,6 +777,12 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                     for (ti, tab) in guard.iter_mut().enumerate() {
                         if let Some(pos) = tab.panes.iter().position(|p| p.id == pane_id) {
                             let removed = tab.panes.remove(pos);
+                            GPU.with(|g| {
+                                if let Some(gpu) = g.borrow_mut().as_mut() {
+                                    gpu.renderer.release_pane_images(pane_id);
+                                }
+                            });
+                            window_ipc::pane_closed(pane_id);
                             lifecycle::detach_terminal(removed.terminal);
                             if tab.panes.is_empty() {
                                 empty_tab_idx = Some(ti);

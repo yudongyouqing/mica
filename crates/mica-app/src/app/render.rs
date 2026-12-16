@@ -398,8 +398,12 @@ pub(super) fn draw_frame() {
             return;
         };
         active.dirty = false;
-        // UIA Name 快照(M5c/T2):Narrator 随时可读;仅标签数或活跃标题
-        // 变化才锁互斥量并重写(零每帧 String 克隆/format)
+        // UIA Name 快照(M5c/T2 + T4 per-HWND):Narrator 随时可读;仅标签数
+        // 或活跃标题变化才锁互斥量并重写(零每帧 String 克隆/format)。
+        // 每窗口写自己的条目——多窗口互不覆盖。
+        let uia_hwnd = SHARED_HWND
+            .with(|s| s.borrow().clone())
+            .and_then(|slot| slot.lock().ok().and_then(|g| *g));
         TITLE_SNAP.with(|s| {
             let snap = s.borrow();
             let count = snap.len();
@@ -410,8 +414,11 @@ pub(super) fn draw_frame() {
             UIA_SNAP.with(|u| {
                 let mut prev = u.borrow_mut();
                 if prev.0 != count || prev.1 != summary {
-                    if let Ok(mut name) = uia::UIA_NAME.lock() {
-                        *name = format!("Mica,{count} 个标签,{summary}");
+                    if let Some(raw) = uia_hwnd {
+                        uia::set_window_name(
+                            HWND(raw as _),
+                            format!("Mica,{count} 个标签,{summary}"),
+                        );
                     }
                     prev.0 = count;
                     prev.1.clear();
@@ -785,6 +792,19 @@ pub(super) fn draw_frame() {
                 });
                 ex.new_tab = super::strip::new_tab_progress();
                 ex.close_tab = super::strip::close_tab_progress();
+                // Phase A 更新胶囊:进程级 AVAILABLE_UPDATE → 本帧版本串
+                // (原地复用容量);命中矩形同步进 TLS(NCHITTEST/点击共用)
+                match (&mut ex.update_version, update::pill_version()) {
+                    (Some(dst), Some(src)) => {
+                        if dst.as_str() != src {
+                            dst.clear();
+                            dst.push_str(&src);
+                        }
+                    }
+                    (slot, Some(src)) => *slot = Some(src),
+                    (slot, None) => *slot = None,
+                }
+                update::set_pill_rect(mica_render::frame::update_pill_rect(area_w, &sm, &ex));
                 STRIP_CACHE.with(|cache| {
                     strip_buf.extend_from_slice(cache.borrow_mut().get_borrowed(
                         &titles, strip_r, hint_r, &ui_m, &t.palette, &sm, &ex, atlas_key,

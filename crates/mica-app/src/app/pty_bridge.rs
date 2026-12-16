@@ -324,10 +324,6 @@ impl PtyBacklog {
         })
     }
 
-    /// 兼容接口:唤醒重试已收敛为全进程共享惰性 `wake-monitor` 线程,
-    /// 不再为每个 pane 额外派生常驻 OS 线程。
-    pub fn spawn_monitor(self: &Arc<Self>) {}
-
     pub(super) fn move_wake(&self, slot: super::SharedHwnd) {
         let needs_retry = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -463,7 +459,7 @@ impl PtyBacklog {
     }
 
     /// 测试/诊断面:是否有待重试的唤醒。
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn retry_pending(&self) -> bool {
         self.state
             .lock()
@@ -766,7 +762,7 @@ impl WriteQueue {
         }
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub fn queued_bytes(&self) -> usize {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).bytes
     }
@@ -1004,12 +1000,10 @@ impl InputStage {
         self.flushed_total.get()
     }
 
-    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
 
-    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.data.len()
     }

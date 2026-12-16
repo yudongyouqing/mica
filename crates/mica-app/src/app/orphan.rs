@@ -769,12 +769,117 @@ impl Registry {
 }
 
 // ---------------------------------------------------------------------------
+// 后台 worker(T2):UI 线程零阻塞入队
+// ---------------------------------------------------------------------------
+
+/// 孤儿注册表的后台操作。UI 线程只做 channel send(纳秒级);进程快照
+/// (CreateToolhelp32Snapshot)、跨进程命名互斥体等待、临时文件写入与
+/// `sync_all` + `MoveFileExW` 原子替换全部在 worker 线程执行。单一 FIFO
+/// 保序:同一 pane 的 Track → MarkClosing → Remove 顺序与入队顺序一致。
+///
+/// 各变体携带自己的 `Registry`(默认路径由公开包装构造;测试可注入临时
+/// 路径),worker 不共享可变路径状态。
+enum OrphanOp {
+    /// spawn 差分的 after 快照 + 注册表登记(见 [`track_since_impl`])。
+    Track {
+        registry: Registry,
+        before: Vec<ProcRow>,
+        child_pid: u32,
+    },
+    /// 关闭在途标记(记录保留)。
+    MarkClosing { registry: Registry, child_pid: u32 },
+    /// 回收确认后的记录移除。
+    Remove { registry: Registry, child_pid: u32 },
+    /// 启动期清杀(含进程快照与可能的 TerminateProcess)。
+    Sweep { registry: Registry, execute: bool },
+    /// 排空确认(`clear_sessions_for_exit` 退出序用,限时等待)。
+    Flush(std::sync::mpsc::Sender<()>),
+}
+
+fn orphan_worker_tx() -> &'static std::sync::mpsc::Sender<OrphanOp> {
+    static TX: std::sync::OnceLock<std::sync::mpsc::Sender<OrphanOp>> = std::sync::OnceLock::new();
+    TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::channel::<OrphanOp>();
+        std::thread::Builder::new()
+            .name("orphan-worker".into())
+            .spawn(move || {
+                for op in rx {
+                    match op {
+                        OrphanOp::Track {
+                            registry,
+                            before,
+                            child_pid,
+                        } => {
+                            track_since_impl(&registry, &SpawnProbe { before }, child_pid);
+                        }
+                        OrphanOp::MarkClosing {
+                            registry,
+                            child_pid,
+                        } => {
+                            registry.mark_closing(child_pid);
+                        }
+                        OrphanOp::Remove {
+                            registry,
+                            child_pid,
+                        } => {
+                            registry.remove(child_pid);
+                        }
+                        OrphanOp::Sweep { registry, execute } => {
+                            let killed = sweep_owned(&registry, execute);
+                            if killed > 0 {
+                                eprintln!("[orphan] 清杀 {killed} 个上个实例遗留的孤儿会话");
+                            }
+                        }
+                        OrphanOp::Flush(ack) => {
+                            let _ = ack.send(());
+                        }
+                    }
+                }
+            })
+            .expect("spawn orphan worker");
+        tx
+    })
+}
+
+/// UI 线程的登记入口(T2):入队即返回——after 快照差分、创建时间查询、
+/// 跨进程互斥体事务、磁盘原子替换全在 worker。`before` 快照仍在调用方
+/// (spawn 之前)采集:它是差分的必要前置。
+pub fn track_session_since_async(probe: SpawnProbe, child_pid: u32) {
+    let _ = orphan_worker_tx().send(OrphanOp::Track {
+        registry: Registry::new(Registry::default_path()),
+        before: probe.before,
+        child_pid,
+    });
+}
+
+/// UI 线程的关闭标记入口(T2):入队即返回。
+pub fn mark_session_closing_async(child_pid: u32) {
+    let _ = orphan_worker_tx().send(OrphanOp::MarkClosing {
+        registry: Registry::new(Registry::default_path()),
+        child_pid,
+    });
+}
+
+/// 回收线程的移除入口(T2):走同一 FIFO,保证与 Track/MarkClosing 的
+/// 先后序(同步版会被并发的在途登记反超,造成死 pane 的陈旧记录)。
+pub fn remove_closed_session_async(child_pid: u32) {
+    let _ = orphan_worker_tx().send(OrphanOp::Remove {
+        registry: Registry::new(Registry::default_path()),
+        child_pid,
+    });
+}
+
+/// 启动期清杀的异步入口(T2):deferred_init 在 UI 线程只入队。
+pub fn sweep_owned_async(registry: Registry, execute: bool) {
+    let _ = orphan_worker_tx().send(OrphanOp::Sweep { registry, execute });
+}
+
+// ---------------------------------------------------------------------------
 // 顶层入口
 // ---------------------------------------------------------------------------
 
-/// 登记新会话(pty spawn 成功后调用;probe 来自 spawn 前的 before_spawn)。
-/// 登记失败只静默——注册表是崩溃清理的辅助面,不影响运行。
-pub fn track_session_since(probe: &SpawnProbe, child_pid: u32) {
+/// 登记实现(worker 用):after 快照差分出宿主身份 → 注册表事务。
+fn track_since_impl(registry: &Registry, probe: &SpawnProbe, child_pid: u32) {
     let Some(child_start) = query_creation(child_pid) else {
         return;
     };
@@ -783,7 +888,7 @@ pub fn track_session_since(probe: &SpawnProbe, child_pid: u32) {
         return;
     };
     let (host_pid, host_start) = probe.host_identity().unwrap_or((0, 0));
-    Registry::new(Registry::default_path()).track(SessionRecord {
+    registry.track(SessionRecord {
         mica_pid,
         mica_start,
         child_pid,
@@ -794,18 +899,14 @@ pub fn track_session_since(probe: &SpawnProbe, child_pid: u32) {
     });
 }
 
-/// 发起关闭:标记 Closing(记录保留)。回收确认后由 remove_closed 移除。
-pub fn mark_session_closing(child_pid: u32) {
-    Registry::new(Registry::default_path()).mark_closing(child_pid);
-}
-
-/// 后台回收成功的确认:记录移除(reaper Drop 完成后调用)。
-pub fn remove_closed_session(child_pid: u32) {
-    Registry::new(Registry::default_path()).remove(child_pid);
-}
-
-/// 进程退出序:本进程记录全清。
+/// 进程退出序:本进程记录全清。先限时等 worker 排空在途登记(T2:
+/// 异步 Track 尚未落盘时直接清理会漏删,残留记录由下次启动 sweep 兜底,
+/// 但排空能避免常见的"快速开关标签"窗口)。
 pub fn clear_sessions_for_exit() {
+    let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+    if orphan_worker_tx().send(OrphanOp::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
     Registry::new(Registry::default_path()).clear_for(std::process::id());
 }
 
@@ -1169,6 +1270,48 @@ mod tests {
         assert_eq!(legacy[0].child_pid, 9);
         assert_eq!(legacy[0].host_pid, 0, "旧版行无宿主身份");
         assert_eq!(legacy[0].state, RecordState::Running);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// T2:后台 worker 按入队序执行(FIFO)且 Flush 后可见——Track →
+    /// MarkClosing 的先后序由单一通道保证(快速开关标签的正确性基础)。
+    #[test]
+    fn orphan_worker_executes_ops_in_fifo_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "mica-orphan-worker-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(dir.join("sessions.txt"));
+        // 用本测试进程当"child":创建时间可查,after 差分无新增宿主
+        // (测试进程不产 conhost)→ host 记 0/0,合法记录。
+        let child_pid = std::process::id();
+        let _ = orphan_worker_tx().send(OrphanOp::Track {
+            registry: Registry::new(reg.path_ref().to_path_buf()),
+            before: Vec::new(),
+            child_pid,
+        });
+        let _ = orphan_worker_tx().send(OrphanOp::MarkClosing {
+            registry: Registry::new(reg.path_ref().to_path_buf()),
+            child_pid,
+        });
+        let (ack_tx, ack_rx) = std::sync::mpsc::channel();
+        let _ = orphan_worker_tx().send(OrphanOp::Flush(ack_tx));
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker must ack flush");
+        let got = reg.records();
+        assert_eq!(got.len(), 1, "Track 落盘且 MarkClosing 未移除");
+        assert_eq!(got[0].child_pid, child_pid);
+        assert_eq!(
+            got[0].state,
+            RecordState::Closing,
+            "FIFO:MarkClosing 必须发生在 Track 之后"
+        );
+        assert_eq!(got[0].mica_pid, std::process::id());
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -63,8 +63,9 @@ fn reaper_tx() -> &'static SyncSender<ReapTask> {
                     REAPER_IN_FLIGHT.fetch_sub(1, Ordering::Relaxed);
                     REAPED_OK.fetch_add(1, Ordering::Relaxed);
                     if let Some(pid) = done_pid {
-                        // 回收确认:Closing → Closed,记录移除
-                        super::orphan::remove_closed_session(pid);
+                        // 回收确认:Closing → Closed,记录移除(走同一 FIFO,
+                        // 与在途 Track 保持先后序——T2)
+                        super::orphan::remove_closed_session_async(pid);
                     }
                 }
             })
@@ -332,7 +333,7 @@ pub(super) fn restart_session_fields_with_options(
     session.kill_child();
     let old_pid = session.child_pid();
     if let Some(pid) = old_pid {
-        super::orphan::mark_session_closing(pid);
+        super::orphan::mark_session_closing_async(pid);
     }
     // ② Stopped 化:停止接受输入 + 欠账作废 + 换代(此后任何失败都安全)
     writeq.close();
@@ -366,7 +367,7 @@ pub(super) fn restart_session_fields_with_options(
         }
     };
     if let Some(new_pid) = new_session.child_pid() {
-        super::orphan::track_session_since(&probe, new_pid);
+        super::orphan::track_session_since_async(probe, new_pid);
     }
     // ⑤ 回收旧 PTY + 组装新会话/新队列/writer(旧 writer 只面对旧
     //    队列,close 后自然退场)
@@ -432,7 +433,7 @@ pub fn close_terminal(mut t: super::Terminal) {
     t.session.kill_child();
     let child_pid = t.session.child_pid();
     if let Some(pid) = child_pid {
-        super::orphan::mark_session_closing(pid);
+        super::orphan::mark_session_closing_async(pid);
     }
     let super::Terminal {
         term,

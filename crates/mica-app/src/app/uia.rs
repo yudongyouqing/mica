@@ -1,8 +1,11 @@
 //! 最小 UIA(M5c/T2,D33):自定义 IRawElementProviderSimple 只答
 //! Name(窗口语义摘要),矩形/默认属性经 Host provider(UiaHostProviderFromHwnd)
 //! 透传白给——"Narrator 能读出窗口语义"即收,完整 provider 全家是 1.1 票。
-//! Name 走进程级 Mutex 快照(draw_frame 更新,UIA 工作线程读;TLS 会看错线程)。
+//! Name 走 per-HWND 快照(T4 多窗口隔离:draw_frame 各窗口线程更新自己
+//! 的条目,provider 只读本 hwnd 的条目;旧进程级单值会让后绘制的窗口
+//! 覆盖所有窗口的朗读文案)。
 
+use std::collections::HashMap;
 use std::sync::Mutex;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
@@ -14,8 +17,33 @@ use windows::Win32::UI::Accessibility::{
 };
 use windows::core::{Error, IUnknown, Result, implement};
 
-/// UIA Name 的进程级快照:draw_frame 每帧刷新(N 个标签,活跃标题)。
-pub static UIA_NAME: Mutex<String> = Mutex::new(String::new());
+/// UIA Name 的 per-HWND 快照(T4):key = hwnd 原始值。draw_frame 每帧刷新
+/// 本窗口条目(仅标签数或活跃标题变化才写);WM_DESTROY 清条目防泄漏。
+static UIA_NAMES: std::sync::LazyLock<Mutex<HashMap<isize, String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// 更新一扇窗口的 UIA Name(draw_frame 用;锁中毒=沿用旧值,不炸渲染)。
+pub fn set_window_name(hwnd: HWND, name: String) {
+    if let Ok(mut names) = UIA_NAMES.lock() {
+        names.insert(hwnd.0 as isize, name);
+    }
+}
+
+/// WM_DESTROY 清理:窗口销毁后条目不再可达,防止长期多窗口开合的累积。
+pub fn clear_window_name(hwnd: HWND) {
+    if let Ok(mut names) = UIA_NAMES.lock() {
+        names.remove(&(hwnd.0 as isize));
+    }
+}
+
+/// 测试/诊断面:读取一扇窗口的当前 Name。
+pub fn window_name(hwnd: HWND) -> String {
+    UIA_NAMES
+        .lock()
+        .ok()
+        .and_then(|names| names.get(&(hwnd.0 as isize)).cloned())
+        .unwrap_or_default()
+}
 
 /// BSTR 变体手工构造(windows 0.62 的 VARIANT 无 From 便捷)。
 fn bstr_variant(s: &str) -> VARIANT {
@@ -56,7 +84,8 @@ impl IRawElementProviderSimple_Impl for MicaProvider_Impl {
             eprintln!("[uia-probe] GetPropertyValue({})", id.0);
         }
         if id == UIA_NamePropertyId {
-            let name = UIA_NAME.lock().map(|s| s.clone()).unwrap_or_default();
+            // 只读本窗口自己的条目(T4:多窗口各自隔离)。
+            let name = window_name(self.hwnd);
             Ok(bstr_variant(&name))
         } else {
             Ok(VARIANT::default()) // VT_EMPTY:其余属性交 Host provider 兜

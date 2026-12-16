@@ -56,6 +56,24 @@ pub fn unregister(slot: &SharedHwnd) {
     reg.retain(|s| !Arc::ptr_eq(s, slot));
 }
 
+/// 窗口的进程内稳定数值 id(Phase B 多窗 IPC 寻址):取 HWND 值——
+/// 窗口存活期内唯一稳定,且与 `mica list` 的 WINDOW 列 / PaneInfo.
+/// window_id 同源,用户可直接复制定位。
+pub fn window_id_of(hwnd: HWND) -> u64 {
+    hwnd.0 as u64
+}
+
+/// 反查:id → 存活窗口句柄(未登记/已销毁返回 None)。
+pub fn hwnd_by_window_id(window_id: u64) -> Option<HWND> {
+    registry()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter_map(|s| *s.lock().unwrap_or_else(|e| e.into_inner()))
+        .find(|raw| *raw as u64 == window_id)
+        .map(|raw| HWND(raw as _))
+}
+
 /// 向第一个仍存活的窗口投递消息(存活 = slot 当前为 Some(hwnd))。
 /// 返回是否投出——没有存活窗口(进程退出中)返回 false,调用方据此
 /// 丢弃或保留通知。
@@ -148,5 +166,19 @@ mod tests {
         // None slot 不会被投递(post 返回 false,若无其他存活窗口)
         // ——此处不断言全局 false(其他测试可能已登记),只验证不 panic
         let _ = post_to_alive(0xB001, WPARAM(0), LPARAM(0));
+    }
+
+    /// Phase B:window_id_of 与 hwnd_by_window_id 互为反查;注销后查不到。
+    #[test]
+    fn window_id_lookup_roundtrips_and_unregisters() {
+        let raw = 0x1234_5600_isize;
+        let slot: SharedHwnd = Arc::new(Mutex::new(Some(raw)));
+        register(&slot);
+        let hwnd = HWND(raw as *mut std::ffi::c_void);
+        let id = window_id_of(hwnd);
+        assert_eq!(hwnd_by_window_id(id), Some(hwnd));
+        // 注销后不再寻址到
+        unregister(&slot);
+        assert_eq!(hwnd_by_window_id(id), None);
     }
 }

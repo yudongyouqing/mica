@@ -202,6 +202,25 @@ pub(super) fn receive(hwnd: HWND, token: usize, index: usize) {
         };
         offer.fonts.clone()
     };
+    // C3:迁入 mux 标签的目标窗必须已附着 mica-mux——未附着(撕出独立
+    // 新窗的常态)先以专属窗口槽附着;失败则放弃接收,offer 留存由
+    // 发送侧复原(标签不丢)。
+    let carries_mux = {
+        let offers = OFFERS.lock().unwrap();
+        offers
+            .get(&token)
+            .is_some_and(|o| o.tab.panes.iter().any(|p| p.terminal.mux_backed))
+    };
+    if carries_mux && !mux_bridge::is_attached() {
+        let Some(slot) = SHARED_HWND.with(|s| s.borrow().clone()) else {
+            return;
+        };
+        // SAFETY: 本线程拥有目标窗口;附着只建 GUI 连接与水合(空窗快照)
+        if let Err(e) = unsafe { mux_bridge::attach(hwnd, slot, None, true) } {
+            eprintln!("[mux] 迁入窗口附着失败,标签留在源窗: {e}");
+            return;
+        }
+    }
     let mut routers = Vec::new();
     for (pt, families) in fonts {
         let families: Vec<_> = families.iter().map(String::as_str).collect();
@@ -232,6 +251,8 @@ pub(super) fn receive(hwnd: HWND, token: usize, index: usize) {
         t.term.set_palette(&t.palette);
         t.pty_buf.move_wake(owner.clone());
         window_ipc::set_owner(p.id, hwnd);
+        // C3:mux pane 换绑输入管道到本窗连接 + 所有权 TransferPane
+        mux_bridge::adopt_mux_pane(t);
     }
     let idx = TABS.with(|tabs| {
         let mut tabs = tabs.borrow_mut();

@@ -16,12 +16,6 @@ mod mux_tray;
 #[cfg(windows)]
 mod config_ui;
 
-/// GUI 入口(main 无参数 / IPC 连不上时的自启动路径)。
-#[cfg(windows)]
-pub fn run() {
-    app::run();
-}
-
 /// CLI 分发(M3a):返回 process exit code(main 使用)。
 /// - 无参:先试 IPC activate(已有实例→退出 0),否则自启动
 /// - `new-tab [profile]` / `wsl [distro]` / `list-profiles`
@@ -52,12 +46,12 @@ pub fn handle_cli() -> i32 {
         }
         Some("--help" | "-h") => {
             println!(
-                "mica [new-tab|new-window] [profile] [--cwd DIR] [--command CMD] [--env KEY=VALUE] [--font-size N] [--json]\n\
+                "mica [new-tab|new-window] [profile] [--cwd DIR] [--command CMD] [--env KEY=VALUE] [--font-size N] [--window ID] [--json]\n\
 mica split [--target PANE_ID] [--direction right|down|horizontal|vertical] [--cwd DIR] [--command CMD] [--env KEY=VALUE] [--json]\n\
 mica close (--pane=ID|--tab=N)\n\
 mica title [--pane=ID] (--set TEXT|--clear)\n\
-mica list [--json]\n\
-mica focus (--pane=ID|--tab=N|--qt)\n\
+mica list [--json] [--window ID]\n\
+mica focus (--pane=ID|--tab=N|--qt|--window ID)\n\
 mica send [--pane=ID|--tab=N|--qt] [--literal] [--] TEXT...\n\
 mica read [--pane=ID|--tab=N|--qt] [--lines N] [--scrollback] [--json]\n\
 mica badge [--pane=ID|--tab=N|--qt] --state none|idle|running|attention [--text TEXT] [--sticky]\n\
@@ -67,6 +61,7 @@ mica swap-pane [--pane=ID] [--with PANE_ID] [--json]\n\
 mica break-pane [--pane=ID] [--json]\n\
 mica watch [--pane=ID] [--events exit,cwd,prompt,title,badge,lifecycle]\n\
 mica mux (endpoint|status|start|attach|kill-server) [--json] [--daemon]\n\
+mica +check-update [--json] | +update [--yes]\n\
 mica wsl [distro] | list-profiles | +show-config --default | +validate-config | +config-ui"
             );
             0
@@ -163,11 +158,31 @@ mica wsl [distro] | list-profiles | +show-config --default | +validate-config | 
             }
         }
         Some("mux") => mux_cli::run(&args[1..]),
+        // Phase A 自更新(本地执行,不经 IPC):+check-update [--json] /
+        // +update [--yes]
+        Some("+check-update" | "+update") => match cli::parse(&args, next_id()) {
+            Ok(cli::Command::CheckUpdate { json }) => app::update::cli_check_update(json),
+            Ok(cli::Command::Update { yes }) => app::update::cli_update(yes),
+            Ok(_) => {
+                eprintln!("mica: 命令路由错误");
+                2
+            }
+            Err(error) => {
+                eprintln!("mica: {error}");
+                2
+            }
+        },
         Some(
             "new-tab" | "new-window" | "split" | "close" | "title" | "list" | "focus" | "send"
             | "read" | "badge" | "watch" | "zoom" | "resize-pane" | "swap-pane" | "break-pane",
         ) => match cli::parse(&args, next_id()) {
             Ok(cli::Command::Control { request, json }) => run_control(*request, json),
+            // +check-update/+update 走上面的独立分发臂,不经 IPC 命令集;
+            // 穷尽性兜底(理论不可达)
+            Ok(cli::Command::CheckUpdate { .. } | cli::Command::Update { .. }) => {
+                eprintln!("mica: 命令路由错误");
+                2
+            }
             Ok(cli::Command::Watch { pane_id, events }) => {
                 match app::events::watch(pane_id, events.as_deref()) {
                     Ok(()) => 0,
@@ -491,11 +506,6 @@ fn output_response(op: &str, response: mica_core::ipc::IpcResponse, json: bool) 
         return 1;
     }
     0
-}
-
-#[cfg(not(windows))]
-pub fn run() {
-    eprintln!("mica-app only runs on Windows.");
 }
 
 #[cfg(not(windows))]

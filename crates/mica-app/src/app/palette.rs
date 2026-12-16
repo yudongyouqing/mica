@@ -328,15 +328,19 @@ fn execute_target(target: PaletteTarget, hwnd: HWND) {
             }
         }
         PaletteTarget::FocusMuxPane(pane_id) => {
-            let ctl_ep = mica_mux::endpoint::ctl_endpoint();
-            if let Ok(mut client) = mica_mux::client::MuxClient::connect(&ctl_ep) {
-                let _ = client.hello("mica-palette", false);
-                let _ = client.call(
-                    "pane.focus",
-                    serde_json::json!({ "pane_id": pane_id, "attach_gui": true }),
-                    Duration::from_secs(3),
-                );
-            }
+            let _ = std::thread::Builder::new()
+                .name("palette-focus-mux-pane".into())
+                .spawn(move || {
+                    let ctl_ep = mica_mux::endpoint::ctl_endpoint();
+                    if let Ok(mut client) = mica_mux::client::MuxClient::connect(&ctl_ep) {
+                        let _ = client.hello("mica-palette", false);
+                        let _ = client.call(
+                            "pane.focus",
+                            serde_json::json!({ "pane_id": pane_id, "attach_gui": true }),
+                            Duration::from_secs(3),
+                        );
+                    }
+                });
         }
         PaletteTarget::OpenDomain(domain_id) => {
             // Run SSH/WSL probe + spawn off the Win32 UI thread so probing never stalls frames.

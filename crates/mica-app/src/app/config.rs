@@ -281,13 +281,14 @@ pub(super) unsafe fn reload_config(hwnd: HWND) {
         }
     }
     TAB_SEED.with(|s| *s.borrow_mut() = (settings.font_families.clone(), settings.font_size_pt));
+    // T5:热重载后新建的 pane 跟随新的 scrollback-limit(既有会话不动)。
+    SCROLLBACK_LIMIT.with(|l| l.set(settings.scrollback_limit));
     SESSION_COMMAND.with(|s| *s.borrow_mut() = settings.command.clone());
     CONTENT_PADDING
         .with(|p| *p.borrow_mut() = (settings.window_padding_x, settings.window_padding_y));
     UNFOCUSED_SPLIT_OPACITY.with(|opacity| opacity.set(settings.unfocused_split_opacity));
     QUICK_TERMINAL_HEIGHT.with(|h| h.set(settings.quick_terminal_height));
     QUICK_TERMINAL_KEY.with(|k| *k.borrow_mut() = settings.quick_terminal_key.clone());
-    quickterm::apply_hotkey(settings.quick_terminal_key.as_deref());
     CURSOR_BLINK.with(|c| c.set(settings.cursor_blink));
     BLINK_PHASE.with(|p| p.set(true));
     if settings.cursor_blink {
@@ -309,6 +310,7 @@ pub(super) unsafe fn reload_config(hwnd: HWND) {
     });
     STRIP_CFG.with(|c| *c.borrow_mut() = settings.strip.clone());
     CURRENT_PALETTE.with(|p| *p.borrow_mut() = settings.palette);
+    super::update::seed_from_settings(&settings);
     ADAPTIVE_THEME_MODE.with(|mode| mode.set(system_mode));
     window::apply_theme_chrome(hwnd, &settings.palette);
     // title 锁定值即时应用;清空 title = 时恢复当前活跃标签标题
@@ -323,7 +325,9 @@ pub(super) unsafe fn reload_config(hwnd: HWND) {
     });
     let _ = SetWindowTextW(hwnd, &HSTRING::from(win_title));
     resize_all_grids(rect.right.max(1) as f32, rect.bottom.max(1) as f32);
-    quickterm::reload_appearance(&settings);
+    // B1:QT 活在专属线程——热键/外观重载经 sync_settings 投递过去,
+    // 由 QT 线程在自己的 TLS 上应用
+    quickterm::sync_settings(&settings);
     // draw_frame 自己也要借 TABS/GPU,必须在 with 之外调用
     draw_frame();
 }

@@ -202,7 +202,10 @@ pub(super) fn restart_active_pane() -> bool {
             eprintln!("[restart] {:?}", restarted.err().unwrap());
             return;
         };
-        let mut term = Surface::new(ScreenSize::new(cols as usize, rows as usize));
+        let mut term = Surface::new_with_scrollback(
+            ScreenSize::new(cols as usize, rows as usize),
+            SCROLLBACK_LIMIT.with(std::cell::Cell::get),
+        );
         term.set_cell_metrics(
             t.metrics.cell_width.round() as u16,
             t.metrics.line_height.round() as u16,
@@ -933,7 +936,11 @@ pub(super) unsafe fn create_pane_with_options(
         strip_h(),
     );
     let (cols, rows) = grid_size(area, &metrics);
-    let mut term = Surface::new(ScreenSize::new(cols as usize, rows as usize));
+    // T5:新 pane 用配置的 scrollback-limit(热重载后跟随当前值)。
+    let mut term = Surface::new_with_scrollback(
+        ScreenSize::new(cols as usize, rows as usize),
+        SCROLLBACK_LIMIT.with(std::cell::Cell::get),
+    );
     term.set_cell_metrics(
         metrics.cell_width.round() as u16,
         metrics.line_height.round() as u16,
@@ -964,7 +971,8 @@ pub(super) unsafe fn create_pane_with_options(
     let (session, reader) = PtySession::spawn(cmd, cols, rows)
         .map_err(|e| format!("无法启动 shell({shell_command}):{e}"))?;
     if let Some(pid) = session.child_pid() {
-        orphan::track_session_since(&probe, pid);
+        // T2:after 快照差分 + 注册表落盘在 orphan-worker,UI 线程只入队。
+        orphan::track_session_since_async(probe, pid);
     }
     let slot = SHARED_HWND.with(|s| s.borrow().clone());
     let pty_buf = PtyBacklog::new(
@@ -975,7 +983,6 @@ pub(super) unsafe fn create_pane_with_options(
             msg: WM_APP_RENDER,
         }),
     );
-    pty_buf.spawn_monitor();
     let writeq = WriteQueue::new();
     let writer = session.writer_handle();
     {
@@ -1275,6 +1282,11 @@ pub(super) fn close_tab(idx: usize) {
             }
         }
         for pane in removed.panes {
+            GPU.with(|g| {
+                if let Some(gpu) = g.borrow_mut().as_mut() {
+                    gpu.renderer.release_pane_images(pane.id);
+                }
+            });
             lifecycle::close_terminal(pane.terminal);
         }
         let len = guard.len();

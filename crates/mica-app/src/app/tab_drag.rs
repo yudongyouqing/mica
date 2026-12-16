@@ -198,7 +198,21 @@ pub(super) fn menu(hwnd: HWND, index: usize, pt: POINT) {
             .collect();
         for (i, other) in windows.iter().enumerate() {
             let mut title = [0u16; 128];
-            let len = GetWindowTextW(*other, &mut title) as usize;
+            let mut len = 0usize;
+            let ok = SendMessageTimeoutW(
+                *other,
+                WM_GETTEXT,
+                WPARAM(title.len()),
+                LPARAM(title.as_mut_ptr() as isize),
+                SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                150,
+                Some(&mut len),
+            );
+            let len = if ok.0 != 0 {
+                len.min(title.len().saturating_sub(1))
+            } else {
+                0
+            };
             let title = String::from_utf16_lossy(&title[..len]).replace('&', "&&");
             let _ = AppendMenuW(
                 menu,

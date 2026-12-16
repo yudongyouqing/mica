@@ -26,10 +26,11 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, IDC_ARROW, IsWindowVisible,
-    LoadCursorW, RegisterClassExW, SW_HIDE, ShowWindow, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP,
-    WM_CHAR, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER,
-    WNDCLASSEXW, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
+    IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SW_HIDE, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
+    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_POPUP,
 };
 use windows::core::{HSTRING, w};
 
@@ -60,7 +61,20 @@ thread_local! {
     /// QT owns its frame clock: activity in the main window must not postpone it.
     static QT_LAST_FRAME: std::cell::Cell<Option<std::time::Instant>> =
         const { std::cell::Cell::new(None) };
+    /// B1(2026-12):本线程是否为 QT 专属 UI 线程——仅它可在 WM_DESTROY
+    /// PostQuitMessage 结束自己的消息循环(窗口线程持 QT 时代的禁令解除)
+    static OWNS_QT_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
+
+/// B1:QT 专属线程只起一次(进程级 guard;句柄留待最终退出 join)。
+static QT_THREAD_GUARD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static QT_THREAD: std::sync::Mutex<Option<std::thread::JoinHandle<()>>> =
+    std::sync::Mutex::new(None);
+/// B1:配置热重载跨线程投递槽——窗口线程把 Settings 塞入并投
+/// WM_APP_QT_CONFIG,QT 线程在自己的 TLS 上应用(不与他窗线程串号)。
+static QT_CONFIG_SLOT: std::sync::Mutex<Vec<Settings>> = std::sync::Mutex::new(Vec::new());
+/// QT 消息域内的配置同步消息(WM_APP 空闲段;仅投给 QT 窗口)
+const WM_APP_QT_CONFIG: u32 = 0x8000 + 3;
 
 /// 创建 Quick Terminal(主窗 run() 尾调用;失败仅记日志——QT 是增强件)。
 /// 返回热键 id(0 = 未注册)。
@@ -164,7 +178,11 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
 
     let area = Rect::new(0.0, 0.0, w_px as f32, h_px as f32);
     let (cols, rows) = super::grid_size(area, &metrics);
-    let mut term = Surface::new(ScreenSize::new(cols as usize, rows as usize));
+    // T5:QT 与普通标签同用配置的 scrollback-limit。
+    let mut term = Surface::new_with_scrollback(
+        ScreenSize::new(cols as usize, rows as usize),
+        super::SCROLLBACK_LIMIT.with(std::cell::Cell::get),
+    );
     term.set_cell_metrics(
         metrics.cell_width.round() as u16,
         metrics.line_height.round() as u16,
@@ -192,7 +210,8 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
         .inspect_err(|e| eprintln!("quickterm: pty 失败 {e:?},QT 禁用"))
         .map_err(|_| ())?;
     if let Some(pid) = session.child_pid() {
-        crate::app::orphan::track_session_since(&probe, pid); // 入注册表(T02,同主窗)
+        // 入注册表(T02,同主窗;T2:快照差分/落盘在 orphan-worker)。
+        crate::app::orphan::track_session_since_async(probe, pid);
     }
     // T08:QT 输出积压/写队列(WPARAM 0xFF00 寻址 QT 窗口)
     let wake_hwnd = Arc::new(Mutex::new(Some(hwnd_qt.0 as isize)));
@@ -218,7 +237,6 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
             })
             .expect("spawn qt writer");
     }
-    pty_buf.spawn_monitor(); // 独立唤醒重试(不依赖转发线程)
     term.set_clipboard_provider(Arc::new(|| {
         crate::app::clipboard::get_text().unwrap_or_default()
     }));
@@ -297,6 +315,116 @@ pub unsafe fn init(hwnd_main: HWND) -> Result<(), ()> {
     Ok(())
 }
 
+/// B1:QT 专属线程的 TLS 播种——`init` 读的每一项(TAB_SEED/
+/// SESSION_COMMAND/SCROLLBACK_LIMIT/QUICK_* /CURRENT_PALETTE/KEY_REMAP)。
+fn seed_qt_thread_tls(settings: &Settings) {
+    super::TAB_SEED
+        .with(|s| *s.borrow_mut() = (settings.font_families.clone(), settings.font_size_pt));
+    super::SESSION_COMMAND.with(|s| *s.borrow_mut() = settings.command.clone());
+    super::SCROLLBACK_LIMIT.with(|l| l.set(settings.scrollback_limit));
+    super::QUICK_TERMINAL_HEIGHT.with(|h| h.set(settings.quick_terminal_height));
+    super::QUICK_TERMINAL_KEY.with(|k| *k.borrow_mut() = settings.quick_terminal_key.clone());
+    super::CURRENT_PALETTE.with(|p| *p.borrow_mut() = settings.palette);
+    super::KEY_REMAP.with(|k| *k.borrow_mut() = settings.key_remap.clone());
+}
+
+/// B1:QT 专属 UI 线程主体:播种 TLS → init(建窗/热键/会话)→ 自有
+/// 消息循环直到 WM_QUIT(仅 `shutdown_dedicated` 投 WM_CLOSE 触发)。
+fn qt_thread_body(settings: Settings, anchor_raw: usize) {
+    OWNS_QT_LOOP.with(|o| o.set(true));
+    seed_qt_thread_tls(&settings);
+    // SAFETY: 本线程拥有即将创建的 QT 窗口;anchor 仅用于显示器查询
+    // (tests 传 null → 默认显示器)
+    let created = unsafe { init(HWND(anchor_raw as *mut std::ffi::c_void)) }.is_ok();
+    if !created {
+        return;
+    }
+    let mut msg = MSG::default();
+    loop {
+        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if ret.0 == -1 {
+            eprintln!("[qt] GetMessageW failed,QT 线程消息循环退出");
+            break;
+        }
+        if ret.0 == 0 {
+            break; // WM_QUIT:WM_DESTROY(专属线程)投出
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// B1:把 Quick Terminal 挪到专属 `mica-quickterm` UI 线程(每进程一次)。
+/// 主窗关闭不再杀 QT 会话/失联热键——QT 活到最后一窗关闭;窗口线程的
+/// forget_state() 因 TLS 为空自然 no-op。失败仅记日志(QT 是增强件)。
+pub(super) fn spawn_dedicated(anchor: HWND) {
+    if QT_THREAD_GUARD.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return;
+    }
+    let anchor_raw = anchor.0 as usize;
+    let spawned = std::thread::Builder::new()
+        .name("mica-quickterm".into())
+        .spawn(move || {
+            qt_thread_body(super::load_settings(), anchor_raw);
+        });
+    match spawned {
+        Ok(handle) => {
+            *QT_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+        }
+        Err(e) => {
+            eprintln!("quickterm: 无法启动专属线程({e}),QT 本轮禁用");
+            QT_THREAD_GUARD.store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+}
+
+/// B1:最终进程退出(WINDOW_COUNT 归零后)——投 WM_CLOSE 让 QT 线程走
+/// WM_DESTROY(注销热键 + forget_state 回收会话/子进程),再 join 收尾。
+pub fn shutdown_dedicated() {
+    if let Some(hwnd) = global_hwnd() {
+        // SAFETY: 请求 QT 线程关闭自己拥有的窗口
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+        }
+    }
+    if let Some(handle) = QT_THREAD.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        let _ = handle.join();
+    }
+    QT_THREAD_GUARD.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// B1:配置热重载同步到 QT。QT 的 TLS 在专属线程上——同线程直接应用
+/// (回归测试路径),跨线程经 WM_APP_QT_CONFIG 投递由 QT 线程应用。
+pub fn sync_settings(settings: &Settings) {
+    let Some(hwnd) = global_hwnd() else {
+        return;
+    };
+    // SAFETY: 只读窗口线程归属查询
+    let qt_thread =
+        unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId(hwnd, None) };
+    let current = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    if qt_thread == current {
+        apply_local_settings(settings);
+        return;
+    }
+    QT_CONFIG_SLOT
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(settings.clone());
+    // SAFETY: 投递到 QT 自有窗口
+    unsafe {
+        let _ = PostMessageW(Some(hwnd), WM_APP_QT_CONFIG, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// 本线程已持有 QT 时直接应用(热键 + 外观重载)。
+fn apply_local_settings(settings: &Settings) {
+    unsafe { apply_hotkey(settings.quick_terminal_key.as_deref()) };
+    reload_appearance(settings);
+}
+
 /// 重开 QT 会话(#37):同 shell 新 pty + 干净 Surface(复用 pane 槽),
 /// 挂新转发线程 + 重启退出轮询。会话族(permit/写队列/回收)全走
 /// `lifecycle::restart_session_fields` 共享流——失败留 Stopped 态可重试
@@ -321,12 +449,18 @@ unsafe fn qt_respawn(t: &mut crate::app::Terminal, hwnd: HWND) {
     );
     match restarted {
         Ok((reader, new_gen)) => {
-            let mut term = Surface::new(ScreenSize::new(cols as usize, rows as usize));
+            let mut term = Surface::new_with_scrollback(
+                ScreenSize::new(cols as usize, rows as usize),
+                super::SCROLLBACK_LIMIT.with(std::cell::Cell::get),
+            );
             term.set_cell_metrics(
                 t.metrics.cell_width.round() as u16,
                 t.metrics.line_height.round() as u16,
             );
             term.set_palette(&t.palette);
+            term.set_clipboard_provider(Arc::new(|| {
+                crate::app::clipboard::get_text().unwrap_or_default()
+            }));
             t.term = term;
             t.row_insts.clear();
             t.force_full = true;
@@ -768,12 +902,27 @@ unsafe extern "system" fn qt_wndproc(
             // 高度变化重算网格(M3b:初始即定尺寸,此分支留 resize 期)
             LRESULT(0)
         }
+        WM_APP_QT_CONFIG => {
+            // B1:窗口线程转来的配置热重载——在 QT 自己的 TLS 上应用
+            let pending: Vec<Settings> = QT_CONFIG_SLOT
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drain(..)
+                .collect();
+            for settings in pending {
+                apply_local_settings(&settings);
+            }
+            LRESULT(0)
+        }
         WM_DESTROY => {
-            // T04:QT 与主窗同线程——QT 销毁绝不能 PostQuitMessage(会把
-            // 主窗消息循环一并掐死,主窗沦为未销毁的假退出)。QT 随进程退出
+            // T04:窗口线程持 QT 的时代 QT 销毁绝不能 PostQuitMessage(会掐死
+            // 主窗消息循环)。B1 起 QT 活在专属线程——仅属主线程用它结束
+            // 自己的循环;测试线程直接 init 的 QT 保持旧语义(不投 WM_QUIT)
             let _ = unregister_hotkey();
-            QT_HWND.with(|c| c.set(0));
             forget_state();
+            if OWNS_QT_LOOP.with(std::cell::Cell::get) {
+                unsafe { PostQuitMessage(0) };
+            }
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -1127,6 +1276,55 @@ mod tests {
     // Visible test-owned QTs otherwise steal focus from each other, causing
     // production WM_ACTIVATE to hide a window while its test is feeding it.
     static QT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 测试面:与生产 spawn_dedicated 同构,但 TLS 用给定 Settings 播种
+    /// (隔离本机用户配置),anchor 取 null(默认显示器)。
+    fn spawn_dedicated_for_test(settings: Settings) {
+        if QT_THREAD_GUARD.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        let spawned = std::thread::Builder::new()
+            .name("mica-quickterm-test".into())
+            .spawn(move || qt_thread_body(settings, 0));
+        match spawned {
+            Ok(handle) => {
+                *QT_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle);
+            }
+            Err(_) => {
+                QT_THREAD_GUARD.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    /// B1:QT 专属线程持有窗口与本线程 TLS;进程级只起一次;最终
+    /// shutdown 投 WM_CLOSE → 热键注销 + 会话回收 + 线程 join 收尾。
+    #[test]
+    fn dedicated_qt_thread_owns_window_and_shuts_down_cleanly() {
+        let _lock = QT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = Settings {
+            quick_terminal_key: None,
+            ..Default::default()
+        };
+        spawn_dedicated_for_test(settings.clone());
+        // 进程级 guard:第二次调用不再起新线程(仍能落地第一个)
+        spawn_dedicated_for_test(settings);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while GLOBAL_QT_HWND.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "QT 专属线程未在期限内创建窗口"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // QT 状态在专属线程的 TLS 上;发起线程不持有
+        assert!(QT.with(|q| q.borrow().is_none()));
+        shutdown_dedicated();
+        assert_eq!(
+            GLOBAL_QT_HWND.load(std::sync::atomic::Ordering::Acquire),
+            0,
+            "shutdown 后全局路由必须清零"
+        );
+    }
 
     #[test]
     fn qt_tab_messages_reach_real_pty_once_with_backtab_modifiers() {
