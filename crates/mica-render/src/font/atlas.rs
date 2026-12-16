@@ -64,21 +64,16 @@ pub const WINDOW_GPU_ATLAS_BYTES: usize = 32 * 1024 * 1024;
 pub struct ByteBudget {
     limit: usize,
     used: AtomicUsize,
-    released: AtomicU64,
 }
 impl ByteBudget {
     pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
             used: AtomicUsize::new(0),
-            released: AtomicU64::new(0),
         })
     }
     pub fn used(&self) -> usize {
         self.used.load(Ordering::Relaxed)
-    }
-    pub fn released_epoch(&self) -> u64 {
-        self.released.load(Ordering::Relaxed)
     }
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Option<BytePermit> {
         let mut permit = BytePermit {
@@ -123,7 +118,6 @@ impl BytePermit {
         if bytes != 0 {
             self.bytes -= bytes;
             self.budget.used.fetch_sub(bytes, Ordering::AcqRel);
-            self.budget.released.fetch_add(1, Ordering::Relaxed);
         }
     }
 }
@@ -862,12 +856,13 @@ impl GlyphAtlas {
     fn alloc_color_rect(&mut self, width: u32, height: u32) -> Option<Rect> {
         let w = width.checked_add(1)?;
         let h = height.checked_add(1)?;
+        let max_color_w = self.width.clamp(512, 8192);
         let target_w = if self.color_width == 0 {
             self.width.min(512).max(w)
         } else {
             self.color_width
         };
-        if w > target_w || h > self.max_height {
+        if w > target_w || target_w > max_color_w || h > self.max_height {
             return None;
         }
         loop {

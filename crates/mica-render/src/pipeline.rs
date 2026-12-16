@@ -2,7 +2,6 @@
 //! instanced cell pass. Pure GPU plumbing; instance building lives in frame.rs.
 
 use bytemuck::cast_slice;
-use wgpu::util::DeviceExt;
 
 use mica_core::config::palette::Palette;
 
@@ -471,12 +470,12 @@ impl SharedAtlasPool {
         }
     }
 
-    fn retire_entry(queue: &wgpu::Queue, entry: SharedAtlasEntry) {
+    fn retire_entry(queue: &wgpu::Queue, entry: SharedAtlasEntry, preserve_color: bool) {
         queue.submit([]);
         queue.on_submitted_work_done(move || {
             if let Ok(textures) = std::sync::Arc::try_unwrap(entry.textures) {
                 textures.mono.destroy();
-                if let Some(ct) = textures.color {
+                if !preserve_color && let Some(ct) = textures.color {
                     ct.destroy();
                 }
             }
@@ -496,7 +495,7 @@ impl SharedAtlasPool {
             .collect();
         for id in dead {
             if let Some(entry) = self.entries.remove(&id) {
-                Self::retire_entry(queue, entry);
+                Self::retire_entry(queue, entry, false);
             }
         }
     }
@@ -509,7 +508,7 @@ impl SharedAtlasPool {
             .min_by_key(|(_, e)| e.touched)
             .map(|(&id, _)| id);
         if let Some(entry) = oldest.and_then(|id| self.entries.remove(&id)) {
-            Self::retire_entry(queue, entry);
+            Self::retire_entry(queue, entry, false);
             true
         } else {
             false
@@ -559,7 +558,7 @@ impl SharedAtlasPool {
             if permit.is_none()
                 && let Some(prev) = old.take()
             {
-                Self::retire_entry(queue, prev);
+                Self::retire_entry(queue, prev, false);
                 let _ = device.poll(wgpu::PollType::Poll);
                 permit = valid_size.then(|| self.budget.reserve(bytes)).flatten();
             }
@@ -614,18 +613,23 @@ impl SharedAtlasPool {
                 }
                 revision = atlas.revision();
             }
-            let (color, color_revision, color_pp) =
+            let (color, color_revision, color_pp, carried_color) =
                 if let Some(prev) = old.as_mut().filter(|e| e.generation == atlas.version()) {
+                    let carried = prev.textures.color.is_some();
                     (
                         prev.textures.color.clone(),
                         prev.color_revision,
                         prev._color_process_permit.take(),
+                        carried,
                     )
                 } else {
-                    (None, 0, None)
+                    (None, 0, None, false)
                 };
             let epoch = self.next_epoch;
             self.next_epoch += 1;
+            if let Some(prev) = old.take() {
+                Self::retire_entry(queue, prev, carried_color);
+            }
             SharedAtlasEntry {
                 textures: std::sync::Arc::new(SharedAtlasTextures { mono, color, epoch }),
                 revision,
@@ -638,7 +642,7 @@ impl SharedAtlasPool {
             }
         };
         if let Some(prev) = old.take() {
-            Self::retire_entry(queue, prev);
+            Self::retire_entry(queue, prev, false);
         }
 
         let mut mono_hit = true;
@@ -871,14 +875,6 @@ impl SharedGpu {
             .unwrap_or_else(|e| e.into_inner())
             .entries
             .len()
-    }
-
-    /// Cumulative statistics from the shared GPU atlas pool.
-    pub fn shared_pool_stats(&self) -> AtlasStats {
-        self.atlas_pool
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .stats
     }
 
     fn pipeline_for(&self, format: wgpu::TextureFormat) -> std::sync::Arc<SharedPipeline> {
@@ -1241,10 +1237,11 @@ impl Renderer {
             mapped_at_creation: false,
         });
         let instance_capacity = INSTANCE_CAPACITY;
-        let instance_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let instance_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("instances"),
-            contents: &vec![0u8; instance_capacity * std::mem::size_of::<CellInstance>()],
+            size: (instance_capacity * std::mem::size_of::<CellInstance>()) as u64,
             usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let atlas_window_budget = crate::font::atlas::ByteBudget::new(window_limit);
@@ -1374,6 +1371,9 @@ impl Renderer {
 
     /// Release byte leases even when the app must deliberately forget the driver
     /// shell. Submitted textures and the fallback remain charged until work_done.
+    /// Also drops the #77 background-image texture/view — after this call only
+    /// the minimal driver shell (device/queue/pipeline handles + small uniform
+    /// buffers) stays resident, which is what the exit path deliberately leaks.
     pub fn release_atlas_resources(&mut self) {
         self.flush_pending_draws();
         self.atlas_texture = None;
@@ -1384,6 +1384,12 @@ impl Renderer {
         self.bound_atlas_key = None;
         self.image_cache.clear();
         self.image_cache_bytes = 0;
+        // #77 背景图可能是数 MiB 的 GPU 纹理:与图集/图像缓存同批释放
+        // (`set_background_image` 可随时重建,Drop 路径无需保留)。
+        if let Some(texture) = self.bg_texture.take() {
+            texture.destroy();
+        }
+        self.bg_view = None;
         if let Some(pool) = self.shared_pool.as_ref() {
             let _shared_q = self
                 .queue_gate
@@ -1871,6 +1877,13 @@ impl Renderer {
             self.atlas_stats.bind_group_creations += 1;
             self.shared_bind_groups
                 .insert(id, (textures.epoch, created.clone()));
+            if self.shared_bind_groups.len() > 16
+                && let Some(pool) = &self.shared_pool
+            {
+                let pool = pool.lock().unwrap_or_else(|e| e.into_inner());
+                self.shared_bind_groups
+                    .retain(|k, _| pool.entries.contains_key(k));
+            }
             created
         };
 
@@ -2285,9 +2298,16 @@ impl Renderer {
                         (stored.width, stored.height, std::borrow::Cow::Borrowed(px))
                     }
                     mica_core::protocol::graphics::ImagePayload::Png(png_bytes) => {
-                        let Ok(decoded) =
-                            image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png)
-                        else {
+                        let mut reader = image::ImageReader::with_format(
+                            std::io::Cursor::new(png_bytes),
+                            image::ImageFormat::Png,
+                        );
+                        let mut limits = image::Limits::default();
+                        limits.max_image_width = Some(max_dim);
+                        limits.max_image_height = Some(max_dim);
+                        limits.max_alloc = Some(MAX_GPU_IMAGE_BYTES as u64);
+                        reader.limits(limits);
+                        let Ok(decoded) = reader.decode() else {
                             return;
                         };
                         let rgba = decoded.to_rgba8();
@@ -2579,11 +2599,11 @@ impl Renderer {
             self.queue.submit([encoder.finish()]);
         }
         if let Some(frame) = target.present.take() {
-            // wgpu 30:present 移到了 Queue 上
-            let _shared_q = self
-                .queue_gate
-                .as_ref()
-                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
+            // wgpu 30:present 移到了 Queue 上。present 必须在 queue_gate 的
+            // 读锁**之外**执行:VSync 阻塞可能持续整个刷新间隔,持读锁期间
+            // 兄弟窗口的 `SharedGpu::configure_surface`(写锁)会被拖住,
+            // 表现为多窗口下 resize/重建卡顿。本窗口的命令已在上方 submit
+            // 完毕,present 自身不产生需要与 configure 互斥的新提交。
             self.queue.present(frame);
         }
     }

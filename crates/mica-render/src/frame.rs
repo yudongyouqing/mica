@@ -357,18 +357,6 @@ pub fn build_instances(
     repack(&rows)
 }
 
-/// strip 基准几何(96dpi 逻辑值)——**全量可配**(2026-10-12,StripCfg
-/// 键集见 mica-core settings);此处常量是未配置时的兜底默认。运行时一律
-/// 经 [`StripMetrics::from_scale_cfg`] 按配置 + DPI 合成——物理常量在
-/// 150% 屏上不缩放,曾致条高/×/内边距与 150% 字体错位(2026-10-06 实测)。
-/// app 层 hit-test 同源取值。
-pub const TAB_PLUS_W_BASE: f32 = 36.0;
-pub const TAB_MIN_W_BASE: f32 = 88.0;
-pub const TAB_MAX_W_BASE: f32 = 220.0;
-/// 标签间缝与左右内边距(逻辑 px)
-pub const TAB_GAP_BASE: f32 = 2.0;
-pub const TAB_PAD_BASE: f32 = 10.0;
-
 /// 缩放后的 strip 运行时几何(单源:渲染与 hit-test 都从这里取)。
 /// scale = 窗口 DPI/96(M5b 的 DPI_SCALE);cfg = 用户配置。
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -394,13 +382,11 @@ pub struct StripMetrics {
     /// DPI 缩放系数(96dpi 逻辑 px → 物理 px;曾以 h/STRIP_H_BASE 反推,
     /// 双行后不再成立,显式持有)
     pub k: f32,
-    pub tab_w: f32, // 退役兼容字段(溢出滚动步进用,值为 min_w)
     pub plus_w: f32,
     pub plus_btn_size: f32,
     pub plus_btn_r: f32,
     pub plus_icon_size: f32,
     pub tab_min_w: f32,
-    pub tab_max_w: f32,
     pub tab_gap: f32,
     pub tab_pad: f32,
     pub tab_close_w: f32,
@@ -416,8 +402,6 @@ pub struct StripMetrics {
     pub chip_r: f32,
     /// exit 状态点直径
     pub dot_d: f32,
-    /// 标题左内边距(亦为 × 区的视觉基准)
-    pub pad: f32,
     /// 标签占满第二行(宽标签);false = 恒 min_w(窄标签)
     pub wide: bool,
     /// 单标签隐藏第二行(false = 恒显)
@@ -464,9 +448,7 @@ impl StripMetrics {
             tabs_left: cfg.tabs_left * s,
             h: (cfg.title_h + cfg.tab_h) * s,
             k: s,
-            tab_w: cfg.tab_min_w * s,
             tab_min_w: cfg.tab_min_w * s,
-            tab_max_w: TAB_MAX_W_BASE * s,
             tab_gap: cfg.tab_gap * s,
             tab_pad: cfg.tab_pad * s,
             tab_close_w: ((cfg.tab_h - 10.0) * s).max(1.0) * cfg.tab_close_width_ratio,
@@ -481,7 +463,6 @@ impl StripMetrics {
             arrow_w: 24.0 * s,
             chip_r: 6.0 * s,
             dot_d: 7.0 * s,
-            pad: 8.0 * s,
             wide: cfg.wide_tabs,
             hide_single: cfg.hide_single,
             bar_c: c(cfg.bar),
@@ -533,6 +514,63 @@ pub fn plus_x(total_w: f32, sm: &StripMetrics) -> f32 {
 /// 标签可视右缘("+" 左邻呼吸缝;放不下的标签由溢出滚动接管)
 pub fn tabs_right(total_w: f32, sm: &StripMetrics) -> f32 {
     plus_x(total_w, sm) - 2.0 * sm.k
+}
+
+/// Update pill(Phase A)每字符固定步进(逻辑 px,k=1):渲染与
+/// hit-test 共用此单源——字形真实宽度可能随字体变化,但胶囊框恒定,
+/// `WM_NCHITTEST`/点击命中与绘制几何永不漂移。
+pub const UPDATE_PILL_CHAR_W: f32 = 7.5;
+/// Update pill 左右内边距(逻辑 px)。
+pub const UPDATE_PILL_PAD_X: f32 = 8.0;
+/// Update pill 高度(dp)。
+pub const UPDATE_PILL_H: f32 = 18.0;
+/// Update pill 标签字符上限(版本串防御截断;合法 semver 远短于此)。
+pub const UPDATE_PILL_MAX_CHARS: usize = 32;
+
+/// Update pill 标签文案:`↑ v1.6.0`(箭头 + 单个 v 前缀,重复 v 折叠)。
+/// 字符数按 [`UPDATE_PILL_MAX_CHARS`] 防御截断(按字符,不切多字节)。
+pub fn update_pill_label(version: &str) -> String {
+    let version = version
+        .trim()
+        .strip_prefix(['v', 'V'])
+        .unwrap_or(version.trim());
+    let mut label = format!("\u{2191} v{version}");
+    if label.chars().count() > UPDATE_PILL_MAX_CHARS {
+        label = label.chars().take(UPDATE_PILL_MAX_CHARS).collect();
+    }
+    label
+}
+
+/// 纯几何:第一行更新胶囊的客户区矩形,`None` = 无更新/放不下。
+/// `win_w` = 客户区物理宽;胶囊紧贴 caption 三键左侧(胶囊链最右位)。
+/// app 层 `WM_NCHITTEST`/点击命中取此单源,不重复布局数学。
+pub fn update_pill_rect(
+    win_w: f32,
+    sm: &StripMetrics,
+    extras: &StripExtras,
+) -> Option<(f32, f32, f32, f32)> {
+    let version = extras.update_version.as_deref().filter(|v| !v.is_empty())?;
+    let caption_x = win_w - 3.0 * sm.caption_w;
+    update_pill_rect_at(caption_x - 8.0 * sm.k, sm, version)
+}
+
+/// 渲染与 [`update_pill_rect`] 共用的核心:`right` = 胶囊链起点
+/// (caption 左邻呼吸缝后)。放不下(标题区保底)时 `None`,与其它
+/// 第一行胶囊同款守卫。
+fn update_pill_rect_at(
+    right: f32,
+    sm: &StripMetrics,
+    version: &str,
+) -> Option<(f32, f32, f32, f32)> {
+    let label = update_pill_label(version);
+    let chars = label.chars().count().min(UPDATE_PILL_MAX_CHARS) as f32;
+    let w = 2.0 * UPDATE_PILL_PAD_X * sm.k + chars * UPDATE_PILL_CHAR_W * sm.k;
+    let h = (UPDATE_PILL_H * sm.k).min((sm.title_h - 8.0 * sm.k).max(12.0 * sm.k));
+    let x = right - w;
+    if x < sm.title_left + 24.0 * sm.k {
+        return None;
+    }
+    Some((x, (sm.title_h - h) * 0.5, w, h))
 }
 
 /// 标签宽(均分填充):标签占满第二行可用宽(用户 2026-10-12 裁定
@@ -700,6 +738,10 @@ pub struct StripExtras {
     pub broadcast_panes: usize,
     /// 当前附着 mux 域标识(#210):非空时第一行左侧显示紧凑 Domain 胶囊(如 `local · mux`)
     pub domain_label: Option<String>,
+    /// 可用更新版本(Phase A,如 `1.6.0`):非空时第一行右端 caption 左侧
+    /// 显示 `↑ v1.6.0` 胶囊(owned 与 `window_title` 同型——StripCache 以
+    /// `PartialEq` 整体比对,版本变化自然失效缓存)。
+    pub update_version: Option<String>,
     /// 跨标签需要关注的 pane 计数(#195/#210):>0 时第一行右侧显示 `Attention: N ⌃⇧U` 胶囊
     pub attention_count: usize,
     /// 窗口聚焦相位(2026-10-12):1.0 = 聚焦,0.0 = 失焦(颜色由配置合成)——**连续值**,app 侧动画驱动(WM_TIMER 渐进),
@@ -943,6 +985,7 @@ pub fn strip_quads_into(
         pane_zoomed,
         broadcast_panes,
         ref domain_label,
+        ref update_version,
         attention_count,
         focus,
         capsule_dx,
@@ -1046,6 +1089,56 @@ pub fn strip_quads_into(
         (1.0 * k, 0.0),
     )));
     let mut right = (caption_x.unwrap_or(strip_w) - 8.0 * k).max(left);
+    // ---- 第一行右端更新胶囊(Phase A):有新 release 时 `↑ v1.6.0` 紧贴
+    // caption 左侧(胶囊链最右位,后续 BROADCAST/ZOOMED/Attention 依次
+    // 让位),标题省略号绝不与之重叠;几何与 `update_pill_rect` 单源,
+    // NCHITTEST/点击命中共用。
+    if let Some(version) = update_version.as_deref().filter(|v| !v.is_empty())
+        && let Some((u_x, u_y, u_w, u_h)) = update_pill_rect_at(right, sm, version)
+    {
+        let label = update_pill_label(version);
+        let u_adv = UPDATE_PILL_CHAR_W * k;
+        let mut u_glyphs = Vec::with_capacity(label.len());
+        for ch in label.chars().take(UPDATE_PILL_MAX_CHARS) {
+            u_glyphs.push((hint.route(ch, GlyphStyle::PLAIN), u_adv));
+        }
+        // 低饱和强调:调色板 4 号槽(blue)向条底轻混,墨色过对比度校正
+        let accent = rgb3(palette.colors[4]);
+        let pill_bg = mix(bar, accent, 0.22 * (0.55 + 0.45 * focus));
+        let pill_ink =
+            enforce_contrast(mix(accent, white, 0.45), pill_bg, palette.minimum_contrast);
+        let r = u_h * 0.5;
+        out.push(rounded(u_x, u_y, u_w, u_h, pill_bg, bar, (r, r)));
+        let (u_top, u_bot) = u_glyphs
+            .iter()
+            .map(|(g, _)| *g)
+            .filter(|g| g.size_px[1] > 0.0)
+            .fold((f32::INFINITY, f32::NEG_INFINITY), |(t, b), g| {
+                (t.min(g.offset_px[1]), b.max(g.offset_px[1] + g.size_px[1]))
+            });
+        let u_ty = if u_top.is_finite() && u_bot.is_finite() {
+            u_y + (u_h - (u_bot - u_top)) * 0.5 - u_top
+        } else {
+            u_y + (u_h - metrics.line_height).max(0.0) * 0.5
+        };
+        let mut ux = u_x + UPDATE_PILL_PAD_X * k;
+        for (g, a) in &u_glyphs {
+            if g.size_px[0] > 0.0 {
+                out.push(CellInstance::glyph(
+                    ux + g.offset_px[0],
+                    u_ty + g.offset_px[1],
+                    g.size_px[0],
+                    g.size_px[1],
+                    g.uv,
+                    bg_of(pill_ink),
+                    bg_of(pill_bg),
+                    g.color,
+                ));
+            }
+            ux += *a;
+        }
+        right = (u_x - 8.0 * k).max(left);
+    }
     // ---- 第一行左侧 Domain 胶囊(#210):附着 mica-mux 时展示紧凑域徽章并右移标题起点
     if let Some(dom) = domain_label.as_deref().filter(|s| !s.is_empty()) {
         let mut d_glyphs = Vec::with_capacity(dom.len());
@@ -2238,14 +2331,7 @@ pub fn tooltip_quads(
     // 圆角悬浮片(2026-10):面色 = 背景向前景 18% 提亮(纯背景色会隐身),
     // 硬边圆角(discard 模式,rounded_hard)——悬浮层下是任意终端内容,
     // 底衬不可预知;旧 1px 边框随圆角化退役
-    let mix = |a: [u8; 3], b: [u8; 3], k: f32| {
-        [
-            (a[0] as f32 + (b[0] as f32 - a[0] as f32) * k + 0.5) as u8,
-            (a[1] as f32 + (b[1] as f32 - a[1] as f32) * k + 0.5) as u8,
-            (a[2] as f32 + (b[2] as f32 - a[2] as f32) * k + 0.5) as u8,
-        ]
-    };
-    let face = mix(
+    let face = crate::color::mix(
         [palette.bg.r, palette.bg.g, palette.bg.b],
         [palette.fg.r, palette.fg.g, palette.fg.b],
         0.18,
@@ -3468,6 +3554,9 @@ fn build_row_into(
             };
             let mut pos = col;
             for cluster in clusters {
+                if pos >= end {
+                    break;
+                }
                 let cell_c = &grid_row[Column(pos)];
                 let x = pos as f32 * cw;
                 let inst = match cluster.glyph {
@@ -5699,6 +5788,163 @@ mod tests {
         assert!(
             rounded_pills.len() >= 2,
             "expected both domain pill (left) and attention pill (right), got {rounded_pills:?}"
+        );
+    }
+
+    /// Phase A 更新胶囊:紧贴 caption 左侧渲染,窗口标题省略号绝不重叠;
+    /// `update_pill_rect` 与绘制几何单源(命中测试不漂移)。
+    #[test]
+    fn update_pill_renders_left_of_caption_without_overlapping_title() {
+        let mut router = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 8.0,
+            glyph_h: 16.0,
+            wide: |_| false,
+        };
+        let mut hint = FakeRouter {
+            atlas_w: 512.0,
+            atlas_h: 512.0,
+            glyph_w: 7.0,
+            glyph_h: 14.0,
+            wide: |_| false,
+        };
+        let metrics = metrics_8x16();
+        let sm = StripMetrics::from_scale(1.0);
+        let caption_x = 860.0;
+        let long_title = "Very Long Window Title That Would Normally Reach The Caption Buttons";
+        let base = strip_quads(
+            &[("pwsh", true)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                window_title: Some(long_title.into()),
+                ..Default::default()
+            },
+        );
+        let with_pill = strip_quads(
+            &[("pwsh", true)],
+            &mut router,
+            &mut hint,
+            &metrics,
+            &Palette::DEFAULT,
+            &sm,
+            StripExtras {
+                caption_x: Some(caption_x),
+                focus: 1.0,
+                window_title: Some(long_title.into()),
+                update_version: Some("1.6.0".into()),
+                ..Default::default()
+            },
+        );
+        assert!(
+            with_pill.len() > base.len() + 8,
+            "expected pill capsule + arrow/version glyphs"
+        );
+        // 定位胶囊框:第一行、rounded、非字形,且右缘 = caption_x - 8k
+        let pill = with_pill
+            .iter()
+            .find(|q| {
+                !q.is_glyph()
+                    && q.is_rounded()
+                    && q.pos[1] < sm.title_h
+                    && (q.pos[0] + q.size[0] - (caption_x - 8.0)).abs() < 0.01
+            })
+            .expect("update pill quad hugging the caption edge");
+        let (pill_x, pill_w) = (pill.pos[0], pill.size[0]);
+        // 胶囊左邻 8k 呼吸缝内没有任何第一行字形;标题字形(含省略号)
+        // 全部止于胶囊左缘——省略号截断以收缩后的 right 为界。
+        for q in &with_pill {
+            if !q.is_glyph() || q.pos[1] >= sm.title_h {
+                continue;
+            }
+            if q.pos[0] < pill_x {
+                // 标题字形(含省略号):止于胶囊左缘——截断以收缩后的 right 为界
+                assert!(
+                    q.pos[0] + q.size[0] <= pill_x + 0.01,
+                    "title glyph at {} must not overlap pill at {pill_x}",
+                    q.pos[0]
+                );
+            } else if q.pos[0] < caption_x {
+                // 胶囊自身字形(caption 图标在 caption_x 之外,不在此列):
+                // 完整落在胶囊框内
+                assert!(
+                    q.pos[0] + q.size[0] <= pill_x + pill_w + 0.01,
+                    "pill glyph at {} escapes pill bounds [{pill_x}, {}]",
+                    q.pos[0],
+                    pill_x + pill_w
+                );
+            }
+        }
+        // 命中矩形与绘制几何一致:update_pill_rect 与实际胶囊框逐点相同
+        let extras = StripExtras {
+            caption_x: Some(caption_x),
+            focus: 1.0,
+            update_version: Some("1.6.0".into()),
+            ..Default::default()
+        };
+        let rect = update_pill_rect(caption_x + 3.0 * sm.caption_w, &sm, &extras)
+            .expect("rect present when update_version set");
+        assert_eq!(
+            (rect.0, rect.1, rect.2, rect.3),
+            (pill_x, pill.pos[1], pill_w, pill.size[1])
+        );
+    }
+
+    #[test]
+    fn update_pill_rect_is_some_iff_version_present_and_fits() {
+        let sm = StripMetrics::from_scale(1.0);
+        let win_w = 968.0;
+        let empty = StripExtras::default();
+        assert_eq!(update_pill_rect(win_w, &sm, &empty), None);
+        assert_eq!(
+            update_pill_rect(
+                win_w,
+                &sm,
+                &StripExtras {
+                    update_version: Some(String::new()),
+                    ..Default::default()
+                }
+            ),
+            None,
+            "empty version string renders nothing"
+        );
+        let extras = StripExtras {
+            update_version: Some("v1.6.0".into()),
+            ..Default::default()
+        };
+        let (x, y, w, h) = update_pill_rect(win_w, &sm, &extras).expect("rect for live version");
+        // 界内 + 第一行内 + 紧贴 caption 链起点
+        assert!(x >= 0.0 && x + w <= win_w);
+        assert!(y >= 0.0 && y + h <= sm.title_h);
+        let right = win_w - 3.0 * sm.caption_w - 8.0 * sm.k;
+        assert!((x + w - right).abs() < 0.01);
+        // 标签 = "↑ v1.6.0" 8 字符 × 7.5 + 2×8 padding = 76 逻辑 px
+        assert_eq!(update_pill_label("1.6.0"), "\u{2191} v1.6.0");
+        assert_eq!(
+            update_pill_label("v2.0.0"),
+            "\u{2191} v2.0.0",
+            "重复 v 折叠"
+        );
+        assert_eq!(
+            update_pill_label("V3.1.4-rc.2"),
+            "\u{2191} v3.1.4-rc.2",
+            "大写 V 折叠"
+        );
+        assert!((w - 76.0).abs() < 0.01);
+        // 窄窗放不下:返回 None(标题区保底,同其它第一行胶囊守卫)
+        let narrow = StripExtras {
+            update_version: Some("1.6.0".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            update_pill_rect(3.0 * sm.caption_w + 90.0, &sm, &narrow),
+            None
         );
     }
 
