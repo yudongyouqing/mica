@@ -30,7 +30,8 @@
   - **多标签药丸轨道**：共享圆角轨道、活跃描边胶囊、悬停左置关闭钮、无框淡色右锚快捷键提示（`⌃⇧1..9`）、200ms CSS `ease` 入场动画与 120ms 胶囊切换滑移。
   - **顺手的窗口流**：新标签插在当前活跃标签右侧；新标签与新窗口自动继承当前焦点窗格上报的 OSC 7 工作目录；支持拖拽挤压换序、跨窗拖入/拆出独立窗口与滚轮溢出滚动。
 - **即点即开的链接与路径**：支持 **OSC 8 超链接**、**纯文本 `http://` / `https://` URL** 以及编译器输出的**本地文件路径**，悬停即时下划线、`Ctrl+左键` 打开浏览器或默认应用（在开启鼠标捕获的 TUI / CLI 中同样优先响应链接点击）。
-- **现代终端协议**：Kitty Keyboard Protocol（含 `DISAMBIGUATE` 功能键连发与 `REPORT_EVENT_TYPES`）、Bracketed Paste、OSC 7/8/133、SGR 下划线族与真彩色、分屏、回滚搜索、Quick Terminal 下拉窗。
+- **现代终端协议**：Kitty Keyboard Protocol（含 `DISAMBIGUATE` 功能键连发与 `REPORT_EVENT_TYPES`）、Bracketed Paste、OSC 7/8/133、SGR 下划线族与真彩色、Kitty Graphics / Sixel 内联图像、分屏、回滚搜索、Quick Terminal 下拉窗。
+- **可分离的多路复用守护进程（`mica-mux`）**：窗口关闭即 detach、pane 存活；SSH 双层域（无损重连的 `ssh_mux` 隧道 + 零安装 `ssh_raw` 回退）与 WSL 域经同一控制面驱动。
 - **Ghostty 语法兼容配置**：采用 `key = value` 语法，内置 630+ 社区主题与热重载，支持 `dark:...,light:...` 跟随系统深浅色。
 - **面向 Agent 的可编程控制面**：通过命名管道 IPC 提供 `new-tab` / `new-window` / `split` / `list` / `focus` / `send` / `read` / `badge` / `watch` / `title` / `close` 全套 CLI，稳定 `MICA_PANE_ID` 可跨拆合窗口追踪任意窗格。
 
@@ -144,6 +145,7 @@ mica +validate-config
 | `strip-bar-wash` / `strip-bar-wash-unfocused` | `0.15` / `0`（聚焦与失焦条底加深比例） | 热重载 |
 | `strip-title-highlight` / `-color` / `-opacity` / `-radius` | 默认 `false`；开启后为标题绘制圆角底块 | 热重载 |
 | `strip-animation-duration` / `strip-focus-animation-duration` | 切换滑移 `120ms`（新标签入场默认 `200ms`，显式配置可覆盖）/ `150ms` | 热重载 |
+| `scrollback-limit` | 回滚历史行数上限（`0..1000000`，默认 `10000`；`0` = 关回滚） | 新建 pane |
 | `command` | 留空为 Windows PowerShell；显式 `--profile` 优先 | 新标签 / 分屏 / 新窗 |
 | `quick-terminal-key` / `quick-terminal-height` | `win+oem_3` / `40%`（改 shell/外观需重启 Mica） | 热键可重绑 |
 
@@ -177,13 +179,19 @@ mica close --pane=$($pane.pane_id)
 
 ## 架构 / Architecture
 
-仓库采用严格单向的三 crate 分层，核心与渲染纯逻辑层在 macOS / Linux 上同样可编译与单测：
+仓库采用严格单向的四 crate 分层（`mica-app → mica-mux → mica-core`、`mica-app → mica-render → mica-core`），核心、多路复用与渲染纯逻辑层在 macOS / Linux 上同样可编译与单测：
 
 ```mermaid
 flowchart LR
     subgraph App["mica-app (Win32 Shell)"]
         W["Win32 WndProc / DWM / IME / DPI v2"]
         IPC["Named Pipe IPC & CLI"]
+        GUI["GUI 客户端（二进制通道）"]
+    end
+
+    subgraph Mux["mica-mux (可选守护进程, 零 GUI 依赖)"]
+        SRV["控制面 RPC / 事件环"]
+        TUN["SSH 双层隧道 & WSL 域"]
     end
 
     subgraph Render["mica-render (GPU & Layout)"]
@@ -195,7 +203,7 @@ flowchart LR
     subgraph Core["mica-core (Zero GUI Deps)"]
         S["Surface (alacritty_terminal)"]
         P["ConPTY (portable-pty)"]
-        K["Keymap / Kitty / Settings / Palette"]
+        K["Keymap / Kitty / Graphics / Settings / Palette"]
     end
 
     W --> F
@@ -203,6 +211,10 @@ flowchart LR
     W --> GPU
     W --> S
     IPC --> W
+    GUI <--> SRV
+    SRV --> S
+    SRV --> P
+    TUN --> SRV
     F --> Core
     DW --> Core
     S <--> P
@@ -210,9 +222,10 @@ flowchart LR
 
 | Crate | 职责与边界 |
 | --- | --- |
-| [`crates/mica-core`](crates/mica-core) | 终端状态机、ConPTY 封装、xterm / Kitty 键位编码、配置三层合成与调色板，**零 GUI 依赖** |
+| [`crates/mica-core`](crates/mica-core) | 终端状态机、ConPTY 封装、xterm / Kitty 键位编码、Kitty Graphics / Sixel 图像协议、配置三层合成与调色板，**零 GUI 依赖** |
+| [`crates/mica-mux`](crates/mica-mux) | 可独立部署的多路复用守护进程：NDJSON 控制面（pane/domain/事件）、GUI 二进制通道、SSH 双tier 隧道（`ssh_mux` 无损重连 + `ssh_raw` 零安装回退）与 WSL 域，**零 GUI 依赖**（Linux/macOS 可编译） |
 | [`crates/mica-render`](crates/mica-render) | 纯逻辑排版与着色（`frame` / `color` / `strip_cache`）+ 字形图集预算管理 + DirectWrite + `wgpu` D3D12 管线 |
-| [`crates/mica-app`](crates/mica-app) | 最薄 Win32 壳：消息循环、DWM Mica、标签交互与跨窗迁移、Quick Terminal、IPC 服务与崩溃转储 |
+| [`crates/mica-app`](crates/mica-app) | 最薄 Win32 壳：消息循环、DWM Mica、标签交互与跨窗迁移、Quick Terminal、IPC 服务与崩溃转储；可附加到 `mica-mux` 守护进程（窗口关闭即 detach，pane 存活） |
 
 架构预研与演进决策记录（ADR）位于 [`docs/superpowers/research/`](docs/superpowers/research/)。
 
@@ -239,7 +252,7 @@ ConPTY 在不同 Windows 版本上会过滤或接管部分转义序列，以下�
 - **OSC 8 超链接 / 纯文本 URL / 本地路径**：全版本可用，支持悬停下划线与 `Ctrl+左键` 打开。
 - **OSC 7 / OSC 133**：本机 Windows build 26300 与 CI Windows Server 2025 build 26100 均实测完整透传（驱动目录继承与命令提示符跳转）；更早版本视具体 ConPTY 行为而定。
 - **DECSET 2026（同步输出）**：核心层已实现状态机，但 ConPTY 侧自行缓冲不透传。
-- **Kitty Graphics Protocol**：ConPTY 剥离 APC 载荷，Windows 主路径不可达，暂不实现（预研报告在库中留档）。
+- **Kitty Graphics / Sixel 图像**：核心层已完整实现（#199：APC Kitty Graphics 传输/放置/删除、Sixel 解码锚定、备用屏隔离与回滚淘汰、有界 GPU 图像缓存）。ConPTY 对 APC 载荷的透传随版本与宿主配置而异——本机 build 26300 实测已透传，旧版本可能剥离载荷；直连 `mica-mux` SSH 隧道的远端会话（`ssh_mux` 域）则全程直通。
 - **OSC 52（剪贴板回写）**：管线单测通过，ConPTY 穿透性仍在真机观察中。
 
 ---
@@ -250,7 +263,7 @@ ConPTY 在不同 Windows 版本上会过滤或接管部分转义序列，以下�
 
 - **Fast**: Rust + `wgpu` (D3D12) GPU rendering + DirectWrite rasterization directly over ConPTY, with incremental row damage and CI throughput gates.
 - **Native**: Bare Win32 + DWM Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`), per-monitor DPI v2, first-class IME candidate tracking, compact single/multi-tab strip with smooth CSS-ease animations, and cross-window tab transfer.
-- **Modern & Scriptable**: Kitty keyboard protocol, clickable OSC 8 / plain `http(s)://` URLs / file paths, splits, Quick Terminal, Ghostty-compatible `key = value` config with 630+ themes, and a full named-pipe CLI control plane (`new-tab`, `split`, `send`, `read`, `badge`, `watch`, `close`) for driving terminal agents.
+- **Modern & Scriptable**: Kitty keyboard protocol, Kitty Graphics / Sixel inline images, clickable OSC 8 / plain `http(s)://` URLs / file paths, splits, Quick Terminal, Ghostty-compatible `key = value` config with 630+ themes, a full named-pipe CLI control plane (`new-tab`, `split`, `send`, `read`, `badge`, `watch`, `close`) for driving terminal agents, and an optional detachable `mica-mux` daemon with lossless SSH tunnels and WSL domains.
 
 Inspired by [Ghostty](https://github.com/ghostty-org/ghostty)'s architecture and configuration syntax; not affiliated with it.
 

@@ -1,0 +1,54 @@
+name: Release
+
+# Phase A 发版自动化:tag 推送 → windows 构建 MSI(内含 pinned ConPTY)
+# → SHA256SUMS.txt → GitHub Release(mica.msi + SHA256SUMS.txt)。
+# 自更新链(mica +update / 标题栏胶囊)按 `mica.msi` + `SHA256SUMS.txt`
+# 资产名消费产物,命名不可改。
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Fetch pinned Microsoft ConPTY runtime
+        shell: pwsh
+        run: |
+          pwsh -File scripts/fetch-conpty.ps1 -OutDir target/conpty -Arch x64
+          "MICA_CONPTY_DIR=$((Resolve-Path target/conpty).Path)" >> $env:GITHUB_ENV
+      - name: Build MSI
+        run: |
+          cargo install cargo-wix --locked
+          cargo wix -p mica-app --output target/wix/mica.msi
+      - name: Generate SHA256SUMS.txt
+        # sha256sum 标准格式:`<64-hex 小写>  mica.msi`(两个空格);
+        # ASCII 无 BOM,mica 端 parse_sha256_for_asset 按此消费。
+        shell: pwsh
+        run: |
+          $hash = (Get-FileHash target/wix/mica.msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  mica.msi`n" | Out-File -FilePath target/wix/SHA256SUMS.txt -Encoding ascii -NoNewline
+          Get-Content target/wix/SHA256SUMS.txt
+      - name: Create GitHub Release
+        # tag 含 `-`(如 v1.7.0-rc.1)即视为 prerelease——与 Mica 的
+        # update-channel = prerelease 消费路径对齐。
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $tag = $env:RELEASE_TAG
+          $ghArgs = @("release", "create", $tag, "target/wix/mica.msi", "target/wix/SHA256SUMS.txt",
+                      "--title", "Mica $tag", "--generate-notes")
+          if ($tag.Contains("-")) { $ghArgs += "--prerelease" }
+          gh @ghArgs
