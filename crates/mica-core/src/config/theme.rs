@@ -83,54 +83,61 @@ fn hex(c: alacritty_terminal::vte::ansi::Rgb) -> String {
     format!("#{:02x}{:02x}{:02x}", c.r, c.g, c.b)
 }
 
-/// 枚举内置主题库全部主题(按名不区分大小写排序),供 `+config-ui` 实时搜索与预览。
+/// 枚举内置主题库全部主题(按名不区分大小写排序),供 `+config-ui` 与命令面板使用。
+/// 内置主题为编译期常量,结果经 `OnceLock` 缓存避免每次打开命令面板重解析 630+ 文件。
 pub fn list_themes() -> Vec<ThemeSummary> {
-    let mut out = Vec::new();
-    for entry in THEME_LIB.entries() {
-        let DirEntry::File(f) = entry else {
-            continue;
-        };
-        let Some(name) = f
-            .path()
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-        else {
-            continue;
-        };
-        if is_meta(&name) {
-            continue;
-        }
-        let Some(text) = f.contents_utf8() else {
-            continue;
-        };
-        let (pairs, _) = crate::config::parse::parse(text);
-        let mut pal = crate::config::palette::Palette::DEFAULT;
-        for (k, v) in pairs {
-            if matches!(k.as_str(), "palette" | "foreground" | "background") {
-                let _ = pal.apply_pair(&k, &v);
+    static CACHE: std::sync::OnceLock<Vec<ThemeSummary>> = std::sync::OnceLock::new();
+    CACHE
+        .get_or_init(|| {
+            let mut out = Vec::new();
+            for entry in THEME_LIB.entries() {
+                let DirEntry::File(f) = entry else {
+                    continue;
+                };
+                let Some(name) = f
+                    .path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                if is_meta(&name) {
+                    continue;
+                }
+                let Some(text) = f.contents_utf8() else {
+                    continue;
+                };
+                let (pairs, _) = crate::config::parse::parse(text);
+                let mut pal = crate::config::palette::Palette::DEFAULT;
+                for (k, v) in pairs {
+                    if matches!(k.as_str(), "palette" | "foreground" | "background") {
+                        let _ = pal.apply_pair(&k, &v);
+                    }
+                }
+                let luma = 0.2126 * f32::from(pal.bg.r)
+                    + 0.7152 * f32::from(pal.bg.g)
+                    + 0.0722 * f32::from(pal.bg.b);
+                out.push(ThemeSummary {
+                    name,
+                    bg: hex(pal.bg),
+                    fg: hex(pal.fg),
+                    p1: hex(pal.colors[1]),
+                    p2: hex(pal.colors[2]),
+                    p3: hex(pal.colors[3]),
+                    p4: hex(pal.colors[4]),
+                    p8: hex(pal.colors[8]),
+                    is_light: luma > 140.0,
+                });
             }
-        }
-        let luma = 0.2126 * f32::from(pal.bg.r)
-            + 0.7152 * f32::from(pal.bg.g)
-            + 0.0722 * f32::from(pal.bg.b);
-        out.push(ThemeSummary {
-            name,
-            bg: hex(pal.bg),
-            fg: hex(pal.fg),
-            p1: hex(pal.colors[1]),
-            p2: hex(pal.colors[2]),
-            p3: hex(pal.colors[3]),
-            p4: hex(pal.colors[4]),
-            p8: hex(pal.colors[8]),
-            is_light: luma > 140.0,
-        });
-    }
-    out.sort_by(|a, b| {
-        a.name
-            .to_ascii_lowercase()
-            .cmp(&b.name.to_ascii_lowercase())
-    });
-    out
+            out.sort_by(|a, b| {
+                a.name
+                    .bytes()
+                    .map(|c| c.to_ascii_lowercase())
+                    .cmp(b.name.bytes().map(|c| c.to_ascii_lowercase()))
+            });
+            out
+        })
+        .clone()
 }
 
 #[cfg(test)]

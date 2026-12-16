@@ -167,6 +167,57 @@ fn powershell() -> Profile {
     }
 }
 
+/// PowerShell profile(T5):装了 PowerShell 7(pwsh.exe)就用它,否则回退
+/// Windows PowerShell。检测顺序:PATH 上的 `pwsh.exe` → 标准安装位
+/// `%ProgramFiles%\PowerShell\7\pwsh.exe`。找到 PATH 命中时用裸名(spawn
+/// 时经同一 PATH 解析);标准位命中用引号绝对路径(含空格)。
+fn powershell_profile() -> Profile {
+    let mut profile = powershell();
+    if let Some(pwsh) = find_pwsh() {
+        let exe = match pwsh {
+            PwshLocation::Path => "pwsh.exe".to_string(),
+            PwshLocation::Standard(path) => format!("\"{}\"", path.display()),
+        };
+        profile.command = format!("{exe} -NoLogo");
+    }
+    profile
+}
+
+/// pwsh.exe 的命中位置。
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PwshLocation {
+    /// PATH 上可见(命令名可直接解析)。
+    Path,
+    /// 标准安装位绝对路径。
+    Standard(std::path::PathBuf),
+}
+
+/// 检测 PowerShell 7:PATH → 标准安装位。均未命中 → None。
+fn find_pwsh() -> Option<PwshLocation> {
+    if pwsh_in_path(std::env::var_os("PATH").as_deref()) {
+        return Some(PwshLocation::Path);
+    }
+    #[cfg(windows)]
+    if let Some(program_files) = std::env::var_os("ProgramFiles") {
+        let candidate = std::path::Path::new(&program_files)
+            .join("PowerShell")
+            .join("7")
+            .join("pwsh.exe");
+        if candidate.is_file() {
+            return Some(PwshLocation::Standard(candidate));
+        }
+    }
+    None
+}
+
+/// PATH 上是否存在 `pwsh.exe`(逐目录判存在;注入式,测试用)。
+fn pwsh_in_path(path_var: Option<&std::ffi::OsStr>) -> bool {
+    let Some(path_var) = path_var else {
+        return false;
+    };
+    std::env::split_paths(path_var).any(|dir| dir.join("pwsh.exe").is_file())
+}
+
 fn cmd() -> Profile {
     Profile {
         name: "Command Prompt".into(),
@@ -176,7 +227,7 @@ fn cmd() -> Profile {
 
 /// 静态项(任何 Windows 都有;顺序即 jump list 顺序)。
 pub fn scan_static() -> Vec<Profile> {
-    vec![powershell(), cmd()]
+    vec![powershell_profile(), cmd()]
 }
 
 /// wsl.exe --list --all 的 stdout → 发行版名列表。
@@ -696,6 +747,65 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s[0].name, "PowerShell");
         assert!(s[1].command.starts_with("cmd.exe"));
+        // T5:装了 pwsh 的机器上 PowerShell profile 走 pwsh.exe(PS7);
+        // 未装时回退 Windows PowerShell。两种形态都必须是合法命令行。
+        let command = &s[0].command;
+        assert!(
+            command.starts_with("pwsh.exe -NoLogo")
+                || command.starts_with("\"")
+                || command == "powershell.exe -NoLogo",
+            "unexpected PowerShell command: {command}"
+        );
+    }
+
+    /// T5 pwsh 检测:PATH 注入式(确定性)——含 pwsh.exe 的目录命中
+    /// `PwshLocation::Path`,空 PATH 不命中;命中后命令行指向 pwsh。
+    #[test]
+    fn pwsh_detection_via_path_and_fallback_shape() {
+        let dir = std::env::temp_dir().join(format!(
+            "mica-pwsh-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(
+            !pwsh_in_path(Some(std::ffi::OsStr::new(""))),
+            "空 PATH 不含 pwsh"
+        );
+        assert!(!pwsh_in_path(None));
+        std::fs::write(dir.join("pwsh.exe"), b"").unwrap();
+        let path_var = std::env::join_paths([&dir]).unwrap();
+        assert!(pwsh_in_path(Some(path_var.as_os_str())));
+        std::fs::remove_dir_all(&dir).ok();
+        // 形态断言:两种检测结果的命令行都能被 command_from_str 解析。
+        for loc in [
+            PwshLocation::Path,
+            PwshLocation::Standard("X:\\pwsh\\pwsh.exe".into()),
+        ] {
+            let exe = match loc {
+                PwshLocation::Path => "pwsh.exe".to_string(),
+                PwshLocation::Standard(ref p) => format!("\"{}\"", p.display()),
+            };
+            let argv = crate::pty::command_from_str(&format!("{exe} -NoLogo"));
+            assert!(
+                argv.get_argv().first().is_some_and(|a| !a.is_empty()),
+                "解析失败: {exe}"
+            );
+        }
+        // 主检测与环境自洽:PATH 命中或标准位存在,与 find_pwsh 结果一致。
+        let standard_hit = std::env::var_os("ProgramFiles").is_some_and(|pf| {
+            std::path::Path::new(&pf)
+                .join("PowerShell")
+                .join("7")
+                .join("pwsh.exe")
+                .is_file()
+        });
+        assert_eq!(
+            find_pwsh().is_some(),
+            pwsh_in_path(std::env::var_os("PATH").as_deref()) || standard_hit
+        );
     }
 
     #[test]

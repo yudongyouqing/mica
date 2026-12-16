@@ -12,3 +12,4 @@ pub mod profile;
 pub mod protocol;
 pub mod pty;
 pub mod surface;
+pub mod update;

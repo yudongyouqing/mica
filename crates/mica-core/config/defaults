@@ -66,6 +66,17 @@ background-opacity = 1
 # Native Windows 11 DWM backdrop material: none, mica, or acrylic.
 # Keeps terminal text and cursor 100% opaque while frosting background surfaces.
 window-backdrop = none
+# Scrollback history limit in lines (0..1000000; 0 disables scrollback).
+# Memory upper bound scales with rows x columns; 100000 lines at 120 columns
+# is roughly 120 MiB. Applies to newly created panes.
+scrollback-limit = 10000
+
+# Update check (read-only HTTPS GET to api.github.com, no telemetry):
+# notify shows a titlebar pill when a newer release exists; off disables it.
+# MICA_NO_UPDATE_CHECK=1 disables every check regardless of this setting.
+check-updates = notify
+# Release channel for update checks: stable or prerelease.
+update-channel = stable
 
 # Input behavior (reloadable). right-click: none or paste.
 cursor-blink = false
@@ -181,4 +192,4 @@ keybind = ctrl+shift+e = equalize_splits
 keybind = ctrl+shift+p = command_palette
 keybind = ctrl+shift+u = jump_next_attention
 keybind = ctrl+alt+b = toggle_broadcast
-# Unbound actions available for custom bindings: scroll_line_up, scroll_line_down, swap_pane_next, break_pane_to_tab.
+# Unbound actions available for custom bindings: scroll_line_up, scroll_line_down, swap_pane_next, break_pane_to_tab, check_for_updates, install_update.

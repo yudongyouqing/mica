@@ -19,15 +19,6 @@ impl PtyReader {
         self.rx.recv_timeout(timeout).ok()
     }
 
-    /// Drain everything currently buffered without blocking.
-    pub fn drain(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        while let Ok(chunk) = self.rx.try_recv() {
-            out.extend_from_slice(&chunk);
-        }
-        out
-    }
-
     /// Block until the next chunk arrives. Unlike `recv_timeout`, a `None`
     /// here is unambiguous: it means *only* that the pty reader thread has
     /// hung up (channel disconnected — pty closed or app shut down). A
@@ -60,7 +51,9 @@ pub enum RecvEvent {
 
 /// 写端句柄(T08 二次返工):**只持写端 Arc 互斥,不持会话**——
 /// writer 线程阻塞写时只卡这把锁,kill/resize/轮询走会话自身的字段,
-/// 永不被阻塞写拖住(复核 3 的锁分离)。
+/// 永不被阻塞写拖住(复核 3 的锁分离)。Clone 仅增加 Arc 引用
+/// (`mica-mux` T1:锁外提取写端用),写仍共享同一把互斥,保序不变。
+#[derive(Clone)]
 pub struct PtyWriterHandle {
     writer: std::sync::Arc<std::sync::Mutex<Box<dyn Write + Send>>>,
 }
@@ -71,6 +64,13 @@ impl PtyWriterHandle {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .write_all(data)
+    }
+
+    /// 测试面:锁住写端(mica-mux T1 验证——阻塞写期间 `ServerState` 锁
+    /// 必须可入;句柄可 Clone,守卫不牵连会话或全局状态)。
+    #[doc(hidden)]
+    pub fn block_writer_for_test(&self) -> std::sync::MutexGuard<'_, Box<dyn Write + Send>> {
+        self.writer.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
@@ -357,10 +357,10 @@ impl PtySession {
     /// 无会话占位(**Stopped 态**,T08 r5-2:重启失败后 pane 持有它直到
     /// 下次重试成功)。master/child 均空——kill/try_wait 无害空操作、
     /// child_pid 恒 None、resize 报错、Drop 无阻塞面(无 ConPTY 可关);
-    /// 写端是黑洞(Vec):管道不存在,写入无人消费也不报错。
+    /// 写端是黑洞(`io::sink()`):管道不存在,写入立即丢弃且不占内存。
     pub fn detached() -> Self {
         Self {
-            writer: std::sync::Arc::new(std::sync::Mutex::new(Box::new(Vec::new()))),
+            writer: std::sync::Arc::new(std::sync::Mutex::new(Box::new(std::io::sink()))),
             master: None,
             child: None,
         }

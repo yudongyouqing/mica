@@ -356,6 +356,29 @@ pub struct KittyCommand {
     pub payload: Vec<u8>,
 }
 
+impl KittyCommand {
+    /// 克隆控制元数据但不复制 payload(避免多块/大图像 32MiB 无效拷贝)。
+    fn clone_meta(&self) -> Self {
+        Self {
+            action: self.action,
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            image_id: self.image_id,
+            placement_id: self.placement_id,
+            cols: self.cols,
+            rows: self.rows,
+            more: self.more,
+            quiet: self.quiet,
+            z_index: self.z_index,
+            cursor_policy: self.cursor_policy,
+            delete: self.delete,
+            medium: self.medium,
+            payload: Vec::new(),
+        }
+    }
+}
+
 /// DCS 参数段 → P2(背景选择;`P1;P2;P3` 取第二参,缺省 0,钳到 0..=2)。
 fn parse_dcs_p2(params: &[u8]) -> u8 {
     let s = std::str::from_utf8(params).ok().unwrap_or("");
@@ -910,29 +933,43 @@ impl SixelDecoder {
         if need_w == 0 || need_h == 0 || need_w > dim || need_h > dim {
             return false;
         }
-        if need_w > self.stride {
+        let target_stride = if need_w > self.stride {
             let mut new_stride = if self.stride == 0 {
                 64
             } else {
-                self.stride * 2
+                self.stride.saturating_mul(2)
             };
             new_stride = new_stride.max(need_w).min(dim);
+            new_stride
+        } else {
+            self.stride
+        };
+        let target_h = self.height.max(need_h);
+        // 分配前先做字节预算检查,防止 4096×4096 Sixel 先分配 64MiB 再拒绝
+        if target_stride
+            .checked_mul(target_h)
+            .and_then(|v| v.checked_mul(4))
+            .is_none_or(|bytes| bytes > MAX_IMAGE_BYTES)
+        {
+            return false;
+        }
+        if target_stride > self.stride {
             // 重排:逐行搬迁
-            let mut new_buf = vec![0u8; new_stride * self.height * 4];
+            let mut new_buf = vec![0u8; target_stride * self.height * 4];
             for row in 0..self.height {
                 let src = row * self.stride * 4;
-                let dst = row * new_stride * 4;
+                let dst = row * target_stride * 4;
                 new_buf[dst..dst + self.stride * 4]
                     .copy_from_slice(&self.buf[src..src + self.stride * 4]);
             }
             self.buf = new_buf;
-            self.stride = new_stride;
+            self.stride = target_stride;
         }
         if need_h > self.height {
             self.buf.resize(self.stride * need_h * 4, 0);
             self.height = need_h;
         }
-        self.stride.saturating_mul(self.height).saturating_mul(4) <= MAX_IMAGE_BYTES
+        true
     }
 
     /// 写一个像素(画布已保证容量)。
@@ -1280,10 +1317,20 @@ impl GraphicsStore {
             // 首块/续块:模板取未决前缀(首块带全套控制键;续块只带 m)
             let (template, mut b64, mut decoded) = match self.pending_kitty.take() {
                 Some(p) => (p.template, p.b64, p.decoded),
-                None => (cmd.clone(), Base64Decoder::new(), Vec::new()),
+                None => (cmd.clone_meta(), Base64Decoder::new(), Vec::new()),
             };
             match b64.push(&cmd.payload) {
-                Some(frag) => decoded.extend_from_slice(&frag),
+                Some(frag) => {
+                    if decoded.len().saturating_add(frag.len()) > MAX_IMAGE_BYTES {
+                        return self.reply_err(
+                            cmd.quiet,
+                            template.image_id,
+                            "EINVAL",
+                            "image exceeds byte budget",
+                        );
+                    }
+                    decoded.extend_from_slice(&frag);
+                }
                 None => {
                     return self.reply_err(
                         cmd.quiet,
@@ -1353,7 +1400,7 @@ impl GraphicsStore {
             };
             let mut bytes = frag;
             bytes.extend_from_slice(&tail);
-            (cmd.clone(), bytes)
+            (cmd.clone_meta(), bytes)
         };
         // 终块的显式控制键(如末块补 c/r/z)覆盖模板
         let mut merged = template;
@@ -1372,7 +1419,7 @@ impl GraphicsStore {
         if cmd.z_index != 0 {
             merged.z_index = cmd.z_index;
         }
-        let id = match self.store_image(&merged, &bytes) {
+        let id = match self.store_image(&merged, bytes) {
             Ok(id) => id,
             Err((code, msg)) => return self.reply_err(merged.quiet, merged.image_id, &code, &msg),
         };
@@ -1388,17 +1435,32 @@ impl GraphicsStore {
     }
 
     /// 按格式构建并入库(f=24/32/100)。Err = (错误码, 文案)。
-    fn store_image(&mut self, cmd: &KittyCommand, bytes: &[u8]) -> Result<u32, (String, String)> {
+    fn store_image(&mut self, cmd: &KittyCommand, bytes: Vec<u8>) -> Result<u32, (String, String)> {
+        if bytes.len() > MAX_IMAGE_BYTES {
+            return Err(("EINVAL".into(), "image exceeds byte budget".into()));
+        }
         let (w, h, payload) = match cmd.format {
             24 => {
                 let (Some(w), Some(h)) = (cmd.width, cmd.height) else {
                     return Err(("EINVAL".into(), "s,v required for f=24".into()));
                 };
-                let expect = w as usize * h as usize * 3;
+                if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+                    return Err(("EINVAL".into(), "image dimensions exceed limit".into()));
+                }
+                let Some(expect) = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|px| px.checked_mul(3))
+                else {
+                    return Err(("EINVAL".into(), "image dimensions overflow".into()));
+                };
                 if bytes.len() != expect {
                     return Err(("EINVAL".into(), "payload size != s*v*3".into()));
                 }
-                let mut rgba = Vec::with_capacity(expect / 3 * 4);
+                let decoded_budget = (w as usize) * (h as usize) * 4;
+                if decoded_budget > MAX_IMAGE_BYTES {
+                    return Err(("EINVAL".into(), "image exceeds byte budget".into()));
+                }
+                let mut rgba = Vec::with_capacity(decoded_budget);
                 let (pixels, _) = bytes.as_chunks::<3>();
                 for px in pixels {
                     rgba.extend_from_slice(&[px[0], px[1], px[2], 255]);
@@ -1409,28 +1471,36 @@ impl GraphicsStore {
                 let (Some(w), Some(h)) = (cmd.width, cmd.height) else {
                     return Err(("EINVAL".into(), "s,v required for f=32".into()));
                 };
-                let expect = w as usize * h as usize * 4;
+                if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+                    return Err(("EINVAL".into(), "image dimensions exceed limit".into()));
+                }
+                let Some(expect) = (w as usize)
+                    .checked_mul(h as usize)
+                    .and_then(|px| px.checked_mul(4))
+                else {
+                    return Err(("EINVAL".into(), "image dimensions overflow".into()));
+                };
                 if bytes.len() != expect {
                     return Err(("EINVAL".into(), "payload size != s*v*4".into()));
                 }
-                (w, h, ImagePayload::Rgba8(bytes.to_vec()))
+                (w, h, ImagePayload::Rgba8(bytes))
             }
             100 => {
-                let Some((w, h)) = png_dimensions(bytes) else {
+                let Some((w, h)) = png_dimensions(&bytes) else {
                     return Err(("EINVAL".into(), "invalid PNG".into()));
                 };
-                (w, h, ImagePayload::Png(bytes.to_vec()))
+                if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
+                    return Err(("EINVAL".into(), "image dimensions exceed limit".into()));
+                }
+                (w, h, ImagePayload::Png(bytes))
             }
             f => return Err(("EINVAL".into(), format!("unsupported format f={f}"))),
         };
-        if w > MAX_IMAGE_DIM || h > MAX_IMAGE_DIM {
-            return Err(("EINVAL".into(), "image dimensions exceed limit".into()));
-        }
         let byte_len = match &payload {
             ImagePayload::Rgba8(p) => p.len(),
             ImagePayload::Png(p) => p.len(),
         };
-        let decoded_budget = w as usize * h as usize * 4;
+        let decoded_budget = (w as usize).saturating_mul(h as usize).saturating_mul(4);
         if byte_len > MAX_IMAGE_BYTES || decoded_budget > MAX_IMAGE_BYTES {
             return Err(("EINVAL".into(), "image exceeds byte budget".into()));
         }
@@ -1640,7 +1710,7 @@ impl GraphicsStore {
             medium: b'd',
             payload: Vec::new(),
         };
-        let Ok(id) = self.store_image(&cmd, &rgba) else {
+        let Ok(id) = self.store_image(&cmd, rgba) else {
             return;
         };
         self.place(id, &cmd, ctx);
@@ -2448,7 +2518,7 @@ mod tests {
         };
         let ctx = ctx_at(0, 0);
         for id in [1u32, 2, 3] {
-            store.store_image(&cmd(id, 1), &bytes).unwrap();
+            store.store_image(&cmd(id, 1), bytes.clone()).unwrap();
             // a=t 不放置;用 a=p 放一张验证淘汰连带放置
             let put = KittyCommand {
                 action: KittyAction::Put,
@@ -2467,7 +2537,7 @@ mod tests {
         assert!(store.total_bytes <= MAX_STORE_BYTES);
         // 单图超 MAX_IMAGE_BYTES:拒绝
         let huge = vec![9u8; MAX_IMAGE_BYTES + 1];
-        let err = store.store_image(&cmd(4, 1), &huge).unwrap_err();
+        let err = store.store_image(&cmd(4, 1), huge).unwrap_err();
         assert_eq!(err.0, "EINVAL");
     }
 

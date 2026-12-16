@@ -9,6 +9,7 @@ use crate::config::palette::{Palette, parse_hex};
 use crate::config::parse::{self, ParseError};
 use crate::config::theme;
 use crate::keymap::{self, KeyRemap, Keymap};
+use crate::update::{UpdateChannel, UpdatePolicy};
 
 pub use crate::config::defaults::{DEFAULT_FAMILIES, DEFAULT_FONT_SIZE_PT};
 
@@ -171,6 +172,15 @@ pub struct Settings {
     /// 程序发的 OSC 0/2 标题被忽略;空串 = 解除锁定回落 shell 标题。
     /// 想视觉隐藏标题写单空格(Ghostty 文档同法)。
     pub title: Option<String>,
+    /// 回滚历史行数上限(`scrollback-limit`,0..=1_000_000;0 = 关回滚)。
+    /// 内存上界 ≈ 行数 × 列数 × 单元格字节数,10 万行 @120 列 ≈ 120 MiB。
+    pub scrollback_limit: usize,
+    /// 更新检查策略(`check-updates`,默认 `notify`):有新 GitHub release
+    /// 时标题栏显示胶囊;`off` 完全禁用(隐私红线:只读 HTTPS GET)。
+    pub check_updates: UpdatePolicy,
+    /// 更新检查通道(`update-channel`,默认 `stable`;`prerelease` 追
+    /// 预发布 release)。
+    pub update_channel: UpdateChannel,
     /// 标签栏外观(2026-10-12 全量可配)
     pub strip: StripCfg,
 }
@@ -215,6 +225,9 @@ fn default_state() -> &'static (Settings, [bool; 4]) {
             mouse_right_click: MouseRightClick::None,
             copy_on_select: false,
             title: None,
+            scrollback_limit: 0,
+            check_updates: UpdatePolicy::Notify,
+            update_channel: UpdateChannel::Stable,
             strip: StripCfg {
                 chrome_style: ChromeStyle::Flat,
                 font_weight: 0,
@@ -578,6 +591,24 @@ fn apply_pairs(
                 _ => err
                     .values
                     .push("mouse-right-click must be none or paste".into()),
+            },
+            "scrollback-limit" => match value.parse::<u64>() {
+                Ok(n) if (0..=1_000_000).contains(&n) => settings.scrollback_limit = n as usize,
+                _ => err
+                    .values
+                    .push("scrollback-limit must be an integer in 0..1000000".into()),
+            },
+            "check-updates" => match UpdatePolicy::parse(&value) {
+                Some(policy) => settings.check_updates = policy,
+                None => err
+                    .values
+                    .push("check-updates must be notify or off".into()),
+            },
+            "update-channel" => match UpdateChannel::parse(&value) {
+                Some(channel) => settings.update_channel = channel,
+                None => err
+                    .values
+                    .push("update-channel must be stable or prerelease".into()),
             },
             "copy-on-select" => match value.to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" => settings.copy_on_select = true,
@@ -1245,6 +1276,42 @@ mod tests {
         assert_eq!(s.title.as_deref(), Some("我的终端"));
         let s = resolve("title = ").unwrap();
         assert_eq!(s.title, None, "空值=解除锁定");
+    }
+
+    /// `scrollback-limit`(T5):默认 10,000;显式覆盖;0..=1_000_000 外报值错误。
+    #[test]
+    fn scrollback_limit_has_default_range_and_override() {
+        assert_eq!(Settings::default().scrollback_limit, 10_000);
+        let s = resolve("scrollback-limit = 250000").unwrap();
+        assert_eq!(s.scrollback_limit, 250_000);
+        let s = resolve("scrollback-limit = 0").unwrap();
+        assert_eq!(s.scrollback_limit, 0, "0 = 关回滚,合法");
+        for bad in [
+            "scrollback-limit = -1",
+            "scrollback-limit = 1000001",
+            "scrollback-limit = abc",
+        ] {
+            assert!(resolve(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// 更新检查配置(Phase A):默认 notify/stable;两键各自解析与报错。
+    #[test]
+    fn update_check_policy_and_channel_parse_and_default() {
+        assert_eq!(
+            Settings::default().check_updates,
+            crate::update::UpdatePolicy::Notify
+        );
+        assert_eq!(
+            Settings::default().update_channel,
+            crate::update::UpdateChannel::Stable
+        );
+        let s = resolve("check-updates = off\nupdate-channel = prerelease\n").unwrap();
+        assert_eq!(s.check_updates, crate::update::UpdatePolicy::Off);
+        assert_eq!(s.update_channel, crate::update::UpdateChannel::Prerelease);
+        for bad in ["check-updates = maybe", "update-channel = nightly"] {
+            assert!(resolve(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

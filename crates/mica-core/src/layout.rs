@@ -136,20 +136,16 @@ impl Layout {
     /// 摘除 `target` 叶子;其父 Split 单子提升(塌缩)。返回是否摘到。
     pub fn remove(&mut self, target: u64) -> bool {
         match self {
-            Self::Leaf(id) => {
-                if *id == target {
-                    // 根叶子由调用方处理(标签关闭),树内不该出现
-                    false
-                } else {
-                    false
-                }
-            }
+            // 根叶子由调用方处理(标签关闭),树内不摘除根
+            Self::Leaf(_) => false,
             Self::Split { first, second, .. } => {
                 if matches!(**first, Self::Leaf(t) if t == target) {
-                    *self = (**second).clone(); // second 顶上
+                    let promoted = std::mem::replace(second.as_mut(), Self::Leaf(0));
+                    *self = promoted;
                     true
                 } else if matches!(**second, Self::Leaf(t) if t == target) {
-                    *self = (**first).clone();
+                    let promoted = std::mem::replace(first.as_mut(), Self::Leaf(0));
+                    *self = promoted;
                     true
                 } else {
                     first.remove(target) || second.remove(target)
@@ -499,7 +495,7 @@ impl TabLayout {
             self.zoomed = None;
             return true;
         }
-        if self.tree.contains(target) && self.tree.panes().len() > 1 {
+        if self.tree.contains(target) && matches!(self.tree, Layout::Split { .. }) {
             self.zoomed = Some(target);
             true
         } else {
@@ -513,7 +509,7 @@ impl TabLayout {
             if self.zoomed == Some(target) {
                 return false;
             }
-            if self.tree.contains(target) && self.tree.panes().len() > 1 {
+            if self.tree.contains(target) && matches!(self.tree, Layout::Split { .. }) {
                 self.zoomed = Some(target);
                 true
             } else {
@@ -541,7 +537,7 @@ impl TabLayout {
     /// 摘除 pane 时同步维护 Zoom 不变量(移除被 zoom 的 pane 或仅剩 1 个 pane 自动清 zoom)。
     pub fn remove(&mut self, target: u64) -> bool {
         let removed = self.tree.remove(target);
-        if removed && (self.zoomed == Some(target) || self.tree.panes().len() <= 1) {
+        if removed && (self.zoomed == Some(target) || matches!(self.tree, Layout::Leaf(_))) {
             self.zoomed = None;
         }
         removed

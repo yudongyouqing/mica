@@ -289,6 +289,36 @@ pub fn builtin_action_entries(km: &Keymap) -> Vec<PaletteEntry> {
         ),
         PaletteEntry::action("Scroll to Top", "history home", Action::ScrollTop, km),
         PaletteEntry::action("Scroll to Bottom", "history end", Action::ScrollBottom, km),
+        PaletteEntry::action(
+            "Check for Updates",
+            "version upgrade release github check",
+            Action::CheckForUpdates,
+            km,
+        ),
+        PaletteEntry::action(
+            "Install Update",
+            "download msi upgrade self update installer",
+            Action::InstallUpdate,
+            km,
+        ),
+        PaletteEntry::action(
+            "Next Window",
+            "switch focus cycle window",
+            Action::NextWindow,
+            km,
+        ),
+        PaletteEntry::action(
+            "Previous Window",
+            "switch focus cycle window back",
+            Action::PrevWindow,
+            km,
+        ),
+        PaletteEntry::action(
+            "Merge All Windows",
+            "combine consolidate move tabs into one window",
+            Action::MergeAllWindows,
+            km,
+        ),
     ]
 }
 
@@ -449,5 +479,26 @@ mod tests {
         let top = st.selected_entry().expect("matched broadcast");
         assert_eq!(top.target, PaletteTarget::Action(Action::ToggleBroadcast));
         assert_eq!(top.shortcut.as_deref(), Some("Ctrl+Alt+B"));
+    }
+
+    /// Phase B 多窗导航:NextWindow/PrevWindow/MergeAllWindows 都在面板可寻址。
+    #[test]
+    fn window_management_actions_are_palette_addressable() {
+        let km = Keymap::wt_default();
+        let mut st = PaletteState::default();
+        st.open_with(builtin_action_entries(&km));
+        for c in "merge windows".chars() {
+            st.push_char(c);
+        }
+        let top = st.selected_entry().expect("matched merge");
+        assert_eq!(top.target, PaletteTarget::Action(Action::MergeAllWindows));
+        for _ in 0.."merge windows".len() {
+            st.pop_char();
+        }
+        for c in "next window".chars() {
+            st.push_char(c);
+        }
+        let top = st.selected_entry().expect("matched next window");
+        assert_eq!(top.target, PaletteTarget::Action(Action::NextWindow));
     }
 }

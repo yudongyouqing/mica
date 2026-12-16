@@ -148,6 +148,16 @@ pub enum Action {
     JumpNextAttention,
     /// 开关当前标签多窗格同步广播输入(#193,默认 Ctrl+Alt+B)。
     ToggleBroadcast,
+    /// 立即检查 GitHub release(Phase A,命令面板/自定义键位,无默认键)。
+    CheckForUpdates,
+    /// 下载并安装当前可用更新(Phase A;后台线程执行,不阻塞 UI)。
+    InstallUpdate,
+    /// 循环聚焦下一个窗口(Phase B 多窗导航,进程内所有存活窗口)。
+    NextWindow,
+    /// 循环聚焦上一个窗口(Phase B 多窗导航)。
+    PrevWindow,
+    /// 把其余窗口的全部标签并入当前窗口(Phase B 窗口整理)。
+    MergeAllWindows,
 }
 
 /// 键位表:用户条目在前(优先),默认表垫底。
@@ -326,6 +336,11 @@ pub fn parse_action(s: &str) -> Option<Action> {
         "command_palette" | "toggle_command_palette" => Some(Action::CommandPalette),
         "jump_next_attention" => Some(Action::JumpNextAttention),
         "toggle_broadcast" => Some(Action::ToggleBroadcast),
+        "check_for_updates" => Some(Action::CheckForUpdates),
+        "install_update" => Some(Action::InstallUpdate),
+        "next_window" => Some(Action::NextWindow),
+        "prev_window" => Some(Action::PrevWindow),
+        "merge_all_windows" => Some(Action::MergeAllWindows),
         _ => {
             // goto_tab_1 ..= goto_tab_9
             let n = name.strip_prefix("goto_tab_")?;
@@ -527,5 +542,16 @@ mod tests {
         assert_eq!(parse_action("goto_tab_0"), None, "越界");
         assert_eq!(parse_action("goto_tab_x"), None);
         assert_eq!(parse_action("nope"), None);
+        assert_eq!(
+            parse_action("check_for_updates"),
+            Some(Action::CheckForUpdates)
+        );
+        assert_eq!(parse_action("install_update"), Some(Action::InstallUpdate));
+        assert_eq!(parse_action("next_window"), Some(Action::NextWindow));
+        assert_eq!(parse_action("prev_window"), Some(Action::PrevWindow));
+        assert_eq!(
+            parse_action("merge_all_windows"),
+            Some(Action::MergeAllWindows)
+        );
     }
 }

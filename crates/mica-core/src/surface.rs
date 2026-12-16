@@ -130,6 +130,11 @@ impl Dimensions for ScreenSize {
 struct ProxyState {
     pty_writes: Vec<String>,
     title: Option<String>,
+    /// 自上次排空以来是否收到过 `Event::ResetTitle`(T5):与 `title` 分开
+    /// 记,消费方才能区分"无标题事件"与"标题被复位"。
+    title_reset: bool,
+    /// 收到的 BEL 计数(T5):`take_bell` 排空。只计数不存内容。
+    bell_count: u32,
     size: Option<ScreenSize>,
     /// 查询应答用的格子像素尺寸,默认与退役的 8×16 常量一致
     cell: (u16, u16),
@@ -146,6 +151,8 @@ impl Default for ProxyState {
         Self {
             pty_writes: Vec::new(),
             title: None,
+            title_reset: false,
+            bell_count: 0,
             size: None,
             cell: (8, 16),
             palette: Palette::DEFAULT,
@@ -172,6 +179,13 @@ impl EventListener for EventProxy {
         match event {
             Event::PtyWrite(s) => state.pty_writes.push(s),
             Event::Title(title) => state.title = Some(title),
+            Event::ResetTitle => {
+                // T5:RIS/复位清标题——记 `title_reset` 让消费方能观测到复位
+                // (仅置 None 会与"无标题事件"不可区分)。
+                state.title = None;
+                state.title_reset = true;
+            }
+            Event::Bell => state.bell_count += 1,
             Event::ColorRequest(index, format) => {
                 let rgb = state.palette.query(index);
                 state.pty_writes.push(format(rgb));
@@ -193,10 +207,13 @@ impl EventListener for EventProxy {
                 }
             }
             Event::ClipboardLoad(_ty, fmt) => {
-                let text = (state.clipboard_provider)();
-                state.pty_writes.push(fmt(&text));
+                // 释放锁后再调用外部剪贴板回调,避免 Win32 OpenClipboard 阻塞或重入死锁
+                let provider = Arc::clone(&state.clipboard_provider);
+                drop(state);
+                let text = provider();
+                lock(&self.0).pty_writes.push(fmt(&text));
             }
-            // M0 ignores: bell, blink, wakeup (window renders on its own
+            // M0 ignores: blink, wakeup (window renders on its own
             // cadence), child exit (Task 7 polls the pty child directly).
             _ => {}
         }
@@ -225,7 +242,7 @@ pub struct Surface {
     /// OSC 7 上报的当前目录(2026-10-07;None = 应用从未广播)。
     cwd: Option<String>,
     /// OSC 133 行属性表(D37):持久累积,超 `MAX_MARKS` 淘汰最旧。
-    marks: Vec<MarkRecord>,
+    marks: std::collections::VecDeque<MarkRecord>,
     /// Keep byte-stream order even when a command and its next prompt arrive
     /// together. This queue is independent of persistent scrollback row marks.
     pending_shell_marks: std::collections::VecDeque<crate::protocol::sidecar::ShellMark>,
@@ -239,6 +256,12 @@ pub struct Surface {
     jump_ref: Option<(i32, i64)>,
     /// 超出 SCROLLBACK_LIMIT 后从历史顶部淘汰的累计行数,用于构造单调 epoch。
     evicted_lines: u64,
+    /// 本 surface 的回滚历史上限(T5 `scrollback-limit`;`Surface::new`
+    /// 用 `SCROLLBACK_LIMIT` 常量,`new_with_scrollback` 按配置传入)。
+    scrollback_limit: usize,
+    /// 备用屏追踪(T5):上一次 parser 推进后的 ALT_SCREEN 态,用于
+    /// 检测进入备用屏的转换并对齐 `GraphicsStore::clear_screen`。
+    alt_active: bool,
     /// 活动选区的端点(begin/update 时记录;extend_edge 用其列——上游
     /// region 私有且 to_range 给的是排序 span,分不出端点在哪侧)。
     sel_end: Point,
@@ -270,9 +293,16 @@ const MAX_MARKS: usize = 4096;
 
 impl Surface {
     pub fn new(size: ScreenSize) -> Self {
+        Self::new_with_scrollback(size, SCROLLBACK_LIMIT)
+    }
+
+    /// 按配置的回滚历史上限构造(T5 `scrollback-limit`)。`limit` 由
+    /// `Settings` 校验(0..=1_000_000);0 = 关回滚。超大值会抬高内存
+    /// 上界(≈ 行 × 列 × 单元格字节),由配置层负责合理性。
+    pub fn new_with_scrollback(size: ScreenSize, scrollback_limit: usize) -> Self {
         let proxy = EventProxy::default();
         let config = Config {
-            scrolling_history: SCROLLBACK_LIMIT,
+            scrolling_history: scrollback_limit,
             // kitty keyboard(M4a/D27):激活上游状态机(mode 栈/查询应答);
             // 输入编码器在 protocol::kitty,app 按 kitty_flags() 分流
             kitty_keyboard: true,
@@ -292,7 +322,7 @@ impl Surface {
             graphics_dirty: false,
             cwd: None,
             sync_output: false,
-            marks: Vec::new(),
+            marks: std::collections::VecDeque::new(),
             pending_shell_marks: std::collections::VecDeque::new(),
             pending_notifications: std::collections::VecDeque::new(),
             shell_mark_overflow: false,
@@ -300,6 +330,8 @@ impl Surface {
             progress_dirty: false,
             jump_ref: None,
             evicted_lines: 0,
+            scrollback_limit,
+            alt_active: false,
             sel_end: Point::new(Line(0), Column(0)),
         }
     }
@@ -319,7 +351,7 @@ impl Surface {
         if (self.marks.is_empty() && self.graphics.is_empty())
             || self.term.mode().contains(TermMode::ALT_SCREEN)
         {
-            self.parser.advance(&mut self.term, slice);
+            self.advance_parser(slice);
             return;
         }
         let hist = self.term.grid().history_size();
@@ -328,16 +360,16 @@ impl Surface {
         let cols = self.size.columns.max(1);
         let newlines = slice.iter().filter(|&&b| b == b'\n').count();
         let max_new_lines = newlines + slice.len() / cols + 1;
-        if hist + max_new_lines + self.size.screen_lines < SCROLLBACK_LIMIT {
-            self.parser.advance(&mut self.term, slice);
+        if hist + max_new_lines + self.size.screen_lines < self.scrollback_limit {
+            self.advance_parser(slice);
             return;
         }
-        // 临近或已达 SCROLLBACK_LIMIT:按 16 KiB 分块放宽上限 → 喂入 → 统计超额淘汰数 → 恢复上限,
+        // 临近或已达上限:按 16 KiB 分块放宽上限 → 喂入 → 统计超额淘汰数 → 恢复上限,
         // 相比 4 KiB 块减少 4× update_history 往返;单块内直接复用已计换行数免二次遍历。
         const TRACKED_CHUNK: usize = 16 * 1024;
         for chunk in slice.chunks(TRACKED_CHUNK) {
             if self.term.mode().contains(TermMode::ALT_SCREEN) {
-                self.parser.advance(&mut self.term, chunk);
+                self.advance_parser(chunk);
                 continue;
             }
             let chunk_nl = if chunk.len() == slice.len() {
@@ -349,16 +381,56 @@ impl Surface {
                 .min(chunk.len() + self.size.screen_lines.max(1) * 4);
             self.term
                 .grid_mut()
-                .update_history(SCROLLBACK_LIMIT + headroom);
-            self.parser.advance(&mut self.term, chunk);
+                .update_history(self.scrollback_limit + headroom);
+            self.advance_parser(chunk);
             if !self.term.mode().contains(TermMode::ALT_SCREEN) {
                 let now_hist = self.term.grid().history_size();
-                if now_hist > SCROLLBACK_LIMIT {
-                    self.evicted_lines += (now_hist - SCROLLBACK_LIMIT) as u64;
+                if now_hist > self.scrollback_limit {
+                    self.evicted_lines += (now_hist - self.scrollback_limit) as u64;
                 }
-                self.term.grid_mut().update_history(SCROLLBACK_LIMIT);
+                self.term.grid_mut().update_history(self.scrollback_limit);
             }
         }
+    }
+
+    /// 推进主解析器并观测备用屏转换(T5)。无图像放置时整段零开销推进
+    /// (转换不可能要求清理);有放置时按 ESC 边界分段推进、逐段观测——
+    /// `?1049l` + `?1049h` 连发在同一段里进出备用屏,只有分段才能看见
+    /// "再次进入"的转换。同一 feed 内"进入备用屏 + 放图"时清理先于放置,
+    /// 本会话的新放置不受影响。
+    fn advance_parser(&mut self, slice: &[u8]) {
+        if self.graphics.is_empty() {
+            self.parser.advance(&mut self.term, slice);
+            self.alt_active = self.term.mode().contains(TermMode::ALT_SCREEN);
+            return;
+        }
+        let mut pos = 0;
+        while pos < slice.len() {
+            let boundary = slice[pos + 1..]
+                .iter()
+                .position(|&b| b == 0x1b)
+                .map(|rel| pos + 1 + rel)
+                .unwrap_or(slice.len());
+            self.parser.advance(&mut self.term, &slice[pos..boundary]);
+            self.observe_alt_transition();
+            pos = boundary;
+        }
+    }
+
+    /// 备用屏转换观测(T5):进入备用屏时清旧备用屏放置。
+    fn observe_alt_transition(&mut self) {
+        let now_alt = self.term.mode().contains(TermMode::ALT_SCREEN);
+        if now_alt && !self.alt_active {
+            // 进入备用屏:alacritty `swap_alt` 对 inactive_grid 做
+            // reset_region(备用屏格子清空)——图像放置与格子对齐,旧备用屏
+            // 的放置随格子一起清掉;图像数据保留(仅移除放置),主屏放置不动。
+            let gen_before = self.graphics.generation();
+            self.graphics.clear_screen(true);
+            if self.graphics.generation() != gen_before {
+                self.graphics_dirty = true;
+            }
+        }
+        self.alt_active = now_alt;
     }
 
     /// Feed raw pty output into the terminal state machine.
@@ -453,8 +525,9 @@ impl Surface {
                 self.sync_output = false;
             }
             SidecarEvent::Cwd(url) => {
+                static DEBUG_CWD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
                 let path = osc7_to_path(url);
-                if std::env::var_os("MICA_DEBUG_CWD").is_some() {
+                if *DEBUG_CWD.get_or_init(|| std::env::var_os("MICA_DEBUG_CWD").is_some()) {
                     eprintln!("[osc7] cwd <- {path}");
                 }
                 self.cwd = Some(path);
@@ -470,15 +543,14 @@ impl Surface {
                 *last = offset;
                 let line = self.term.grid().cursor.point.line.0;
                 let epoch = self.monotonic_epoch();
-                self.marks.push(MarkRecord {
+                if self.marks.len() >= MAX_MARKS {
+                    self.marks.pop_front();
+                }
+                self.marks.push_back(MarkRecord {
                     mark: *mark,
                     line,
                     epoch,
                 });
-                let overflow = self.marks.len().saturating_sub(MAX_MARKS);
-                if overflow > 0 {
-                    self.marks.drain(..overflow);
-                }
             }
             SidecarEvent::Notification(notif) => {
                 if self.pending_notifications.len() >= 64 {
@@ -533,7 +605,7 @@ impl Surface {
     pub fn prompt_state(&self) -> crate::ipc::PromptState {
         use crate::ipc::PromptState;
         use crate::protocol::sidecar::ShellMark;
-        match self.marks.last().map(|record| record.mark) {
+        match self.marks.back().map(|record| record.mark) {
             Some(ShellMark::OutputStart) => PromptState::Running,
             Some(_) => PromptState::Idle,
             None => PromptState::Unknown,
@@ -586,6 +658,14 @@ impl Surface {
         let grid = self.term.grid();
         let rows = grid.screen_lines();
         let cols = grid.columns();
+        if cols == 0 {
+            return TextSnapshot {
+                text: String::new(),
+                truncated: false,
+                cols: 0,
+                rows,
+            };
+        }
         let history = if include_scrollback && !self.term.mode().contains(TermMode::ALT_SCREEN) {
             grid.history_size()
         } else {
@@ -727,11 +807,6 @@ impl Surface {
 
     // ---- 图形协议读取面(#199 P1-5A;合成由 mica-render/app 做)----
 
-    /// 图形 store 的 generation(app/render 廉价探变更)。
-    pub fn images_generation(&self) -> u64 {
-        self.graphics.generation()
-    }
-
     /// 是否存在图像/放置/拼装态。
     pub fn has_images(&self) -> bool {
         !self.graphics.is_empty()
@@ -755,6 +830,28 @@ impl Surface {
 
     pub fn take_title(&mut self) -> Option<String> {
         std::mem::take(&mut lock(&self.proxy.0).title)
+    }
+
+    /// 标题事件排空(T5):`Some(Some(t))` = OSC 0/2 设新标题;
+    /// `Some(None)` = 复位(`Event::ResetTitle`,消费方应回退默认标题);
+    /// `None` = 自上次调用以来无标题事件。消费即复位。
+    pub fn take_title_change(&mut self) -> Option<Option<String>> {
+        let mut st = lock(&self.proxy.0);
+        if st.title_reset {
+            st.title_reset = false;
+            Some(st.title.take())
+        } else {
+            st.title.take().map(Some)
+        }
+    }
+
+    /// BEL 排空(T5):自上次调用以来是否响过铃(计数语义,重复 BEL
+    /// 折叠成一次 true)。消费方据此做视觉/听觉提示或任务栏闪烁。
+    pub fn take_bell(&mut self) -> bool {
+        let mut st = lock(&self.proxy.0);
+        let rang = st.bell_count > 0;
+        st.bell_count = 0;
+        rang
     }
 
     /// #57 搜索用尺寸打包:(历史行数, 视口行数, grid 引用)——app 层
@@ -841,19 +938,18 @@ impl Surface {
             Some((l, e)) => (i64::from(l) - (now - e)).max(min_line) as i32,
             None => -(self.term.grid().display_offset() as i32),
         };
-        let prompts: Vec<i32> = self
+        let prompts = self
             .marks
             .iter()
             .filter(|m| matches!(m.mark, crate::protocol::sidecar::ShellMark::PromptStart))
             .filter_map(|m| {
                 let line = i64::from(m.line) - (now - m.epoch);
                 (line >= min_line).then_some(line as i32)
-            })
-            .collect();
+            });
         let target = if forward {
-            prompts.into_iter().filter(|&l| l > ref_line).min()
+            prompts.filter(|&l| l > ref_line).min()
         } else {
-            prompts.into_iter().filter(|&l| l < ref_line).max()
+            prompts.filter(|&l| l < ref_line).max()
         };
         match target {
             Some(l) => {
@@ -1968,14 +2064,89 @@ mod tests {
         s.feed(&kitty_apc("a=T,f=32,s=1,v=1,i=6", &b64(&[2u8; 4])));
         assert_eq!(s.visible_images().len(), 1, "主屏自己的放置");
         assert_eq!(s.visible_images()[0].image_id, 6);
-        s.feed(b"\x1b[?1049h"); // 再进备用屏:回到 5,不见 6
+        // 再进备用屏:进入即清(alacritty `swap_alt` 对 inactive_grid 做
+        // reset_region,备用屏格子清空——放置与格子对齐,旧放置随之清掉,
+        // 不在空白格子上显示幻影);本会话新放置正常可见;不见主屏的 6。
+        s.feed(b"\x1b[?1049h");
+        assert_eq!(s.visible_images().len(), 0, "旧备用屏放置在进入时清空");
+        s.feed(&kitty_apc("a=T,f=32,s=1,v=1,i=7", &b64(&[3u8; 4])));
         let vis = s.visible_images();
         assert_eq!(vis.len(), 1);
-        assert_eq!(vis[0].image_id, 5);
+        assert_eq!(vis[0].image_id, 7);
         assert!(
             s.image_data(5).is_some() && s.image_data(6).is_some(),
             "数据共存"
         );
+        s.feed(b"\x1b[?1049l"); // 回主屏:主屏放置不受备用屏生命周期影响
+        let vis = s.visible_images();
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].image_id, 6);
+    }
+
+    /// T5:进入备用屏触发 `GraphicsStore::clear_screen(true)`(与 alacritty
+    /// swap_alt 清空 inactive_grid 对齐);离开备用屏不清(放置随下一次
+    /// 进入再清);同块"进入 + 放置"时清理先于放置。
+    #[test]
+    fn graphics_clear_screen_on_alt_entry() {
+        let mut s = Surface::new(ScreenSize::new(10, 4));
+        s.feed(&kitty_apc("a=T,f=32,s=1,v=1,i=1", &b64(&[1u8; 4])));
+        assert_eq!(s.visible_images().len(), 1, "主屏放置");
+        // 同一块内进入备用屏并放置:进入清理(此刻无旧备用屏放置)先于放置。
+        let mut chunk = b"\x1b[?1049h".to_vec();
+        chunk.extend_from_slice(&kitty_apc("a=T,f=32,s=1,v=1,i=2", &b64(&[2u8; 4])));
+        s.feed(&chunk);
+        let vis = s.visible_images();
+        assert_eq!(vis.len(), 1, "本会话放置保留");
+        assert_eq!(vis[0].image_id, 2);
+        // 离开再进入:旧放置(i=2)清空。
+        s.feed(b"\x1b[?1049l\x1b[?1049h");
+        assert_eq!(s.visible_images().len(), 0, "再进入清旧备用屏放置");
+        // 主屏放置全程不受影响。
+        s.feed(b"\x1b[?1049l");
+        assert_eq!(s.visible_images().len(), 1);
+        assert_eq!(s.visible_images()[0].image_id, 1);
+    }
+
+    /// T5 `scrollback-limit`:`new_with_scrollback` 生效——小上限下淘汰
+    /// 更早发生(history 钳在新上限),`Surface::new` 仍用 10,000 常量。
+    #[test]
+    fn new_with_scrollback_caps_history() {
+        let mut s = Surface::new_with_scrollback(ScreenSize::new(40, 4), 50);
+        let chunk = "fill line\r\n".repeat(100);
+        for _ in 0..5 {
+            s.feed(chunk.as_bytes());
+        }
+        assert!(
+            s.grid().history_size() <= 50,
+            "历史上限应钳在配置值,实测 {}",
+            s.grid().history_size()
+        );
+        let mut d = Surface::new(ScreenSize::new(40, 4));
+        d.feed(chunk.as_bytes());
+        assert!(d.grid().history_size() < SCROLLBACK_LIMIT);
+    }
+
+    /// T5:BEL 计数与 `take_bell` 排空;标题复位经 `take_title_change` 可观测。
+    #[test]
+    fn bell_and_title_reset_are_observable() {
+        let mut s = Surface::new(ScreenSize::new(20, 4));
+        assert!(!s.take_bell(), "无 BEL 时排空为 false");
+        s.feed(b"\x07ring\x07ring");
+        assert!(s.take_bell(), "多次 BEL 折叠成一次 true");
+        assert!(!s.take_bell(), "消费即复位");
+
+        s.feed(b"\x1b]0;my title\x07");
+        assert_eq!(s.take_title(), Some("my title".to_string()));
+        assert_eq!(s.take_title_change(), None, "无新标题事件");
+        s.proxy.send_event(Event::ResetTitle);
+        assert_eq!(
+            s.take_title_change(),
+            Some(None),
+            "复位事件必须可观测(与无事件区分)"
+        );
+        // 复位后标题态为空:再设新标题走正常路径。
+        s.feed(b"\x1b]2;next\x07");
+        assert_eq!(s.take_title_change(), Some(Some("next".to_string())));
     }
 
     #[test]

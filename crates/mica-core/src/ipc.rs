@@ -209,6 +209,11 @@ pub struct IpcRequest {
     /// `swap-pane` 显式交换对端 pane id(None = 先序下一个)
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_pane_id: Option<u64>,
+    /// 目标窗口 id(Phase B 多窗 IPC 寻址):None = 既有路由(pane 归属 /
+    /// 活跃窗口),Some(id) = 定向投递到该窗口(id 与 `mica list` 的
+    /// WINDOW 列同源);窗口不存在时 bad_target
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u64>,
 }
 
 impl IpcRequest {
@@ -237,6 +242,7 @@ impl IpcRequest {
             delta: None,
             equalize: None,
             target_pane_id: None,
+            window_id: None,
         }
     }
 
@@ -480,6 +486,25 @@ mod tests {
                 assert_eq!(got.status, IpcStatus::Error);
                 assert_eq!(got.detail.as_deref(), Some("bad_target"));
             }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Phase B 多窗 IPC:window_id 线上兼容——显式携带时往返保留,缺失时
+    /// 解码兜 None(老客户端请求不因新增字段被拒)。
+    #[test]
+    fn window_target_roundtrips_and_defaults_to_none() {
+        let mut req = IpcRequest::new(7, "focus");
+        req.window_id = Some(0x1A2B_3C4D);
+        match decode_frame::<IpcRequest>(&encode_frame(&req)) {
+            FrameDecode::Complete(got, _) => assert_eq!(got.window_id, Some(0x1A2B_3C4D)),
+            other => panic!("{other:?}"),
+        }
+        let legacy = br#"{"id":1,"op":"new-tab"}"#;
+        let mut framed = (legacy.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(legacy);
+        match decode_frame::<IpcRequest>(&framed) {
+            FrameDecode::Complete(got, _) => assert_eq!(got.window_id, None),
             other => panic!("{other:?}"),
         }
     }

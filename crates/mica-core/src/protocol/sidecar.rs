@@ -167,11 +167,13 @@ impl alacritty_terminal::vte::Perform for SidecarRecord {
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell: bool) {
         // OSC 7 ; file://host/path:工作目录广播(消费侧存 per-surface)
-        if params.first().is_some_and(|p| *p == b"7")
-            && let Some(url) = params.get(1).copied()
-            && let Ok(url) = std::str::from_utf8(url)
-        {
-            self.events.push(SidecarEvent::Cwd(url.to_string()));
+        if params.first().is_some_and(|p| *p == b"7") {
+            if let Some(url) = params.get(1).copied()
+                && let Ok(url) = std::str::from_utf8(url)
+            {
+                self.events.push(SidecarEvent::Cwd(url.to_string()));
+            }
+            return;
         }
         // OSC 133 ; <mark>:params[0] = b"133",params[1] = b"A"/"B"/"C"/"D"
         if params.first().is_some_and(|p| *p == b"133") {
@@ -325,6 +327,27 @@ impl SidecarParser {
         let carry_len = self.carry.len();
         let mut input = std::mem::take(&mut self.carry);
         input.extend_from_slice(bytes);
+
+        // 块尾悬置 ESC 的收尾(T5 修复):carry 只剩裸 `\x1b` 时,该 ESC
+        // 上一块已喂入 parser(vte 停在 escape 态)。若本块首字节不是候选
+        // 前缀的续接字节(仅 `[` / `]`),也不是新候选自身的 ESC,它就是
+        // 挂起转义序列的终结字节——典型形态:OSC 的 ST(`ESC \`)恰好拆在
+        // ESC 与 `\` 之间。不喂入它,parser 将永远滞留 escape 态且字节被
+        // 丢弃;喂入后(单字节不可能触发 osc/csi dispatch)再正常扫余下
+        // 字节,偏移 +1 归位。
+        if carry_len == 1
+            && input.first() == Some(&0x1b)
+            && !matches!(input.get(1), Some(b'[') | Some(b']') | Some(0x1b))
+            && input.len() > 1
+        {
+            let mut noop = SidecarRecord { events: Vec::new() };
+            self.parser.advance(&mut noop, &input[1..2]);
+            let mut events = self.scan_inner(&input[2..], 0);
+            for ev in &mut events.events {
+                ev.offset += 1;
+            }
+            return events;
+        }
         self.scan_inner(&input, carry_len)
     }
 
@@ -486,7 +509,6 @@ impl SidecarParser {
             if CSI_CARRY
                 .iter()
                 .any(|n| n.starts_with(suffix) && n.len() > k)
-                || (CSI_START.starts_with(suffix) && CSI_START.len() > k)
                 || (OSC_START.starts_with(suffix) && OSC_START.len() > k)
                 || (OSC7_START.starts_with(suffix) && OSC7_START.len() > k)
                 || (OSC9_START.starts_with(suffix) && OSC9_START.len() > k)
@@ -652,6 +674,77 @@ mod tests {
             kinds(&p.scan(b"26h")),
             vec![SidecarEvent::SyncBegin],
             "续块完成序列"
+        );
+    }
+
+    /// T5 修复:OSC 的 ST 终止符(`ESC \`)恰好拆在 ESC(块尾)与 `\`
+    /// (下块首)之间——事件恰好一次(ESC 处 vte 即结束 OSC),补字节被
+    /// 喂入 parser(否则 parser 滞留 escape 态且该字节被丢弃),后续
+    /// 候选不受影响;事件与偏移和整块喂入一致。
+    #[test]
+    fn osc_st_terminator_split_between_chunks() {
+        let stream = b"\x1b]133;A\x1b\\\x1b[?2026h\x1b]7;file:///C:/x\x07";
+        let mut whole = SidecarParser::new();
+        let whole_events = whole.scan(stream);
+        assert_eq!(
+            whole_events
+                .events
+                .iter()
+                .map(|le| le.event.clone())
+                .collect::<Vec<_>>(),
+            vec![
+                SidecarEvent::Mark(ShellMark::PromptStart),
+                SidecarEvent::SyncBegin,
+                SidecarEvent::Cwd("file:///C:/x".into()),
+            ]
+        );
+        // 整块参考偏移(序列终点):A@9(含 ST)、Sync@17、Cwd@34
+        let whole_offsets: Vec<usize> = whole_events.events.iter().map(|le| le.offset).collect();
+        assert_eq!(whole_offsets, vec![9, 17, 34]);
+
+        // 精确拆分:ESC 在块 1 结尾,`\` 是块 2 首字节。
+        let mut split = SidecarParser::new();
+        let e1 = split.scan(b"\x1b]133;A\x1b");
+        assert_eq!(
+            kinds(&e1),
+            vec![SidecarEvent::Mark(ShellMark::PromptStart)],
+            "ESC 到达即结束 OSC(vte osc_end 语义)"
+        );
+        assert_eq!(e1.events[0].offset, 8, "块内偏移指向 ESC 之后");
+        let e2 = split.scan(b"\\");
+        assert_eq!(e2, SidecarEvents::default(), "补字节不产事件");
+        let e3 = split.scan(b"\x1b[?2026h\x1b]7;file:///C:/x\x07");
+        assert_eq!(
+            kinds(&e3),
+            vec![
+                SidecarEvent::SyncBegin,
+                SidecarEvent::Cwd("file:///C:/x".into())
+            ],
+            "补字节喂入后后续候选照常解析"
+        );
+        // 块 3 内偏移:Sync@8、Cwd@25(流偏移 17+8 / 17+25 与整块一致)
+        assert_eq!(
+            e3.events.iter().map(|le| le.offset).collect::<Vec<_>>(),
+            vec![8, 25]
+        );
+
+        // 逐字节形态(每个字节一块)与整块等价。
+        let mut bytewise = SidecarParser::new();
+        let mut bytewise_events = Vec::new();
+        for b in stream.iter() {
+            bytewise_events.extend(bytewise.scan(&[*b]).events);
+        }
+        assert_eq!(
+            bytewise_events
+                .iter()
+                .map(|le| le.event.clone())
+                .collect::<Vec<_>>(),
+            whole_events
+                .events
+                .iter()
+                .map(|le| le.event.clone())
+                .collect::<Vec<_>>(),
+            "逐字节喂入事件一致"
         );
     }
 
