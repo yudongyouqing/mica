@@ -23,10 +23,11 @@ use crate::protocol::{
     DomainReconnectParams, EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams,
     MAX_BROADCAST_PANES, MicaDomainCapabilities, MicaDomainInfo, MicaDomainKind, MicaDomainState,
     MicaPaneInfo, MicaPaneOwner, MicaPathStyle, MicaProgressKind, MicaProgressState,
-    PROTOCOL_VERSION, PaneBroadcastSendParams, PaneCloseParams, PaneCloseReason, PaneFocusParams,
-    PaneListParams, PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams, PaneSpawnParams,
-    RpcEvent, RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams, SetTitleParams,
-    ShutdownParams, SpawnMode, SubscribeScreenParams, UnsubscribeScreenParams, err_code, now_ms,
+    MicaScreenFrame, PROTOCOL_VERSION, PaneBroadcastSendParams, PaneCloseParams, PaneCloseReason,
+    PaneFocusParams, PaneListParams, PaneReadParams, PaneSendParams, PaneSignal, PaneSignalParams,
+    PaneSpawnParams, RpcEvent, RpcRequest, RpcResponse, SetBadgeParams, SetMetadataParams,
+    SetTitleParams, ShutdownParams, SpawnMode, SubscribeScreenParams, UnsubscribeScreenParams,
+    err_code, now_ms,
 };
 use crate::screen::ScreenSubState;
 use crate::snapshot::{self, SessionSnapshot};
@@ -107,6 +108,16 @@ pub struct MuxConfig {
     pub ssh_transport: Option<Arc<dyn SshTransport>>,
     /// SSH tunnel keep-alive / reconnect tuning (short delays in tests).
     pub ssh: SshConfig,
+    /// F5-01: how long an exited pane may linger unclaimed before the GC
+    /// removes it from the map and frees its Surface / replay ring / PTY
+    /// handle (default 30s). Panes still owned by a connected GUI window are
+    /// left for the GUI to close explicitly.
+    pub exited_pane_gc: Duration,
+    /// F5-06: enforce the session-token handshake (a `hello` without the
+    /// daemon's token is rejected, and non-hello RPCs from unauthorized
+    /// clients are refused). Default `false` = lenient framework: a supplied
+    /// but wrong token is always rejected, a missing token still accepted.
+    pub auth_enforced: bool,
 }
 
 impl std::fmt::Debug for MuxConfig {
@@ -122,6 +133,8 @@ impl std::fmt::Debug for MuxConfig {
             .field("discover_ssh", &self.discover_ssh)
             .field("has_ssh_transport", &self.ssh_transport.is_some())
             .field("ssh", &self.ssh)
+            .field("exited_pane_gc", &self.exited_pane_gc)
+            .field("auth_enforced", &self.auth_enforced)
             .finish()
     }
 }
@@ -139,6 +152,8 @@ impl Default for MuxConfig {
             discover_ssh: true,
             ssh_transport: None,
             ssh: SshConfig::default(),
+            exited_pane_gc: Duration::from_secs(30),
+            auth_enforced: false,
         }
     }
 }
@@ -296,6 +311,12 @@ fn retire_pane(pane: ManagedPane) {
             .spawn(move || {
                 for mut pane in rx {
                     pane.backend.kill();
+                    // F5-13: the orphan registration outlives the pane — drop
+                    // the record once the child was killed so a clean pane
+                    // lifecycle never leaves registry entries behind.
+                    if let Some(child_pid) = pane.backend.child_pid() {
+                        crate::orphan::remove_child(child_pid);
+                    }
                     drop(pane);
                 }
             })
@@ -327,6 +348,11 @@ struct ManagedPane {
     prompt_state: PromptState,
     last_exit_code: Option<i32>,
     exited: Option<u32>,
+    /// F5-01: when the exit was observed; drives the delayed dead-pane GC.
+    exited_at: Option<Instant>,
+    /// F5-11: last pane the user focused in a GUI window (the daemon learns
+    /// focus from `GuiToMux::ClearAttention`, which GUI sends on focus).
+    is_focused: bool,
     badge: Option<PaneBadge>,
     progress: Option<MicaProgressState>,
     surface: Surface,
@@ -361,6 +387,9 @@ impl ManagedPane {
             owner: self.owner,
             metadata: self.metadata.clone(),
             pid: self.pid,
+            // F5-11: no process-enumeration source exists inside mica-mux
+            // (no Toolhelp feature); the GUI tracks its own foreground child.
+            // Populating this needs a GUI-side report → F11 coordination.
             foreground_process: None,
             cwd: self.cwd.clone(),
             host_mapped_cwd: self.host_mapped_cwd.clone(),
@@ -368,8 +397,13 @@ impl ManagedPane {
                 .custom_title
                 .clone()
                 .unwrap_or_else(|| self.title.clone()),
-            is_active: false,
-            is_focused: false,
+            // F5-11: real focus signal (GuiToMux::ClearAttention arrives when
+            // the user focuses a pane in the GUI); the focused pane is also
+            // reported as the active one. No GUI focus source yet → false.
+            is_active: self.is_focused,
+            is_focused: self.is_focused,
+            // F5-11: no quick-terminal provenance reaches the daemon today
+            // (GUI-side field, F11 coordination); stays honestly `false`.
             is_quick_terminal: false,
             prompt_state: self.prompt_state,
             last_exit_code: self.last_exit_code,
@@ -382,6 +416,8 @@ impl ManagedPane {
 struct ClientState {
     tx: mpsc::SyncSender<String>,
     hello_done: bool,
+    /// F5-06: hello presented the daemon's session token (or none was needed).
+    authorized: bool,
     suppress_native_toast: bool,
     subscribed_events: HashSet<String>,
     screen_subs: HashMap<u64, ScreenSubState>,
@@ -560,19 +596,35 @@ struct ServerState {
     shutting_down: bool,
     had_any_pane: bool,
     zero_since: Option<Instant>,
+    /// F5-03: server-side window-id allocator for arbitrating client-declared
+    /// GUI window ids (per-process counters collide across GUI processes).
+    next_window_id: u64,
+    /// F5-11: pane the user last focused in a GUI window (`ClearAttention`).
+    focused_pane: Option<u64>,
+    /// F5-06: session token clients must present (None = framework inert).
+    auth_token: Option<String>,
+    /// F5-06: reject tokenless hellos + unauthorized RPCs when `true`.
+    auth_enforced: bool,
     /// SSH transport + tuning shared with tunnel session threads.
     ssh_env: Arc<SshEnv>,
     /// Live per-domain tunnel state (`ssh:<alias>` → runtime).
     ssh_runtimes: HashMap<String, SshRuntime>,
 }
 
+/// Window ids at/after this base belong to synthetic SSH-tunnel windows
+/// (`0x5353_4857_0000_0000 + generation`, never a real GUI window).
+const SYNTHETIC_GUI_WINDOW_BASE: u64 = 0x5353_4857_0000_0000;
+
 impl ServerState {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         ctl_endpoint: String,
         snapshot_path: PathBuf,
         gui_launcher: Option<GuiLauncher>,
         domains: DomainRegistry,
         ssh_env: Arc<SshEnv>,
+        auth_token: Option<String>,
+        auth_enforced: bool,
     ) -> Self {
         let layout_snapshot = snapshot::load(&snapshot_path).ok().flatten();
         Self {
@@ -588,6 +640,10 @@ impl ServerState {
             shutting_down: false,
             had_any_pane: false,
             zero_since: None,
+            next_window_id: 1,
+            focused_pane: None,
+            auth_token,
+            auth_enforced,
             ssh_env,
             ssh_runtimes: HashMap::new(),
         }
@@ -652,7 +708,12 @@ impl ServerState {
                 pane.window_id = None;
             } else if pane.window_id.is_none() && detached.is_none() {
                 let (wid, claim) = attached.unwrap_or((primary.unwrap_or(0), true));
-                if claim || window_count <= 1 {
+                // F5-10(a): a `create_window=true` attach (claim=false) must
+                // not take over unowned panes — it used to via the
+                // `window_count <= 1` arm, then received an *empty* Snapshot,
+                // leaving the claimed panes routed to a window that would
+                // never display them.
+                if claim {
                     pane.window_id = Some(wid);
                 }
             }
@@ -687,8 +748,67 @@ impl ServerState {
         })
     }
 
+    /// F5-03: arbitrate a client-declared GUI window id. The request is
+    /// honored when free; collisions (two GUI processes count from 1 each),
+    /// `0`, and the synthetic SSH window range get a server-allocated unique
+    /// id — the actual id is reported to the client via `Snapshot.window_id`
+    /// (client-side adoption tracked with the GUI workstream).
+    fn allocate_gui_window_id(&mut self, requested: u64) -> u64 {
+        let in_use = |wid: u64, this: &Self| this.gui_clients.values().any(|g| g.window_id == wid);
+        if requested != 0 && requested < SYNTHETIC_GUI_WINDOW_BASE && !in_use(requested, self) {
+            // Keep the allocator ahead of legitimately requested small ids.
+            self.next_window_id = self.next_window_id.max(requested + 1);
+            return requested;
+        }
+        let mut cand = self.next_window_id.clamp(1, SYNTHETIC_GUI_WINDOW_BASE - 1);
+        while in_use(cand, self) {
+            cand = (cand + 1).clamp(1, SYNTHETIC_GUI_WINDOW_BASE - 1);
+        }
+        self.next_window_id = cand.saturating_add(1);
+        cand
+    }
+
+    /// F5-11: record the pane the user focused (single keyboard → the latest
+    /// focused pane wins) and clear the flag on every other pane.
+    fn set_focused_pane(&mut self, pane_id: u64) {
+        self.focused_pane = Some(pane_id);
+        for pane in self.panes.values_mut() {
+            pane.is_focused = pane.id == pane_id;
+        }
+    }
+
+    /// F5-11: drop a stale focus pointer when the focused pane is removed.
+    fn clear_focus_if_pane(&mut self, pane_id: u64) {
+        if self.focused_pane == Some(pane_id) {
+            self.focused_pane = None;
+            for pane in self.panes.values_mut() {
+                pane.is_focused = false;
+            }
+        }
+    }
+
+    /// F5-06: token contract for a hello (shared by ctl + GUI channels).
+    /// `None` server token → framework inert. A supplied-but-wrong token is
+    /// always rejected; a missing token only in the default lenient mode.
+    fn gui_hello_authorized(&self, token: Option<&str>) -> bool {
+        match (&self.auth_token, token) {
+            (None, _) => true,
+            (Some(_), None) => !self.auth_enforced,
+            (Some(expected), Some(provided)) => crate::auth::token_matches(expected, provided),
+        }
+    }
+
+    /// Live (not yet exited) pane count — dead panes must not keep the daemon
+    /// alive (F5-01 zero-pane auto-exit semantics).
+    fn live_pane_count(&self) -> usize {
+        self.panes.values().filter(|p| p.exited.is_none()).count()
+    }
+
     fn update_idle_tracker(&mut self) {
-        if self.panes.is_empty() {
+        // F5-01: only live panes count. Exited panes used to keep the map
+        // non-empty forever, so the 30s zero-pane graceful auto-exit could
+        // never fire after shells exited on their own.
+        if self.live_pane_count() == 0 {
             if self.had_any_pane && self.zero_since.is_none() {
                 self.zero_since = Some(Instant::now());
             }
@@ -823,6 +943,10 @@ impl Drop for RunningServer {
 
 /// Start `mica-mux` control-plane listener, binary GUI listener, and maintenance loop.
 pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
+    // F5-13: sweep PTY children orphaned by a previous daemon instance before
+    // accepting work (identity-verified kills only; records of live owners —
+    // including a concurrently running mica app — are never touched).
+    crate::orphan::sweep_dead_owners();
     let stop = Arc::new(AtomicBool::new(false));
     let gui_ep = config
         .gui_endpoint
@@ -830,6 +954,12 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
     let snapshot_path = config
         .snapshot_path
         .unwrap_or_else(snapshot::default_snapshot_path);
+    // F5-06: generate + persist this daemon session's token (best-effort; on
+    // failure the auth framework stays inert and the server runs lenient).
+    let auth_token = crate::auth::write_session_token(&config.endpoint).ok();
+    if auth_token.is_none() {
+        eprintln!("[mica-mux] session token could not be persisted; running without token auth");
+    }
     let mut listener = transport::bind(&config.endpoint, Arc::clone(&stop))?;
     let mut gui_listener = transport::bind(&gui_ep, Arc::clone(&stop))?;
     let mut domains = DomainRegistry::new_with_options(config.discover_wsl, config.discover_ssh);
@@ -848,6 +978,8 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
         config.gui_launcher,
         domains,
         ssh_env,
+        auth_token,
+        config.auth_enforced,
     )));
     let next_pane_id = Arc::new(AtomicU64::new(1));
     let next_client_id = Arc::new(AtomicU64::new(1));
@@ -918,12 +1050,13 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
     let tick_state = Arc::clone(&state);
     let tick_stop = Arc::clone(&stop);
     let idle_grace = config.idle_grace;
+    let exited_pane_gc = config.exited_pane_gc;
     let ticker_thread = std::thread::Builder::new()
         .name("mica-mux-ticker".into())
         .spawn(move || {
             while !tick_stop.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(50));
-                tick_once(&tick_state, &tick_stop, idle_grace);
+                tick_once(&tick_state, &tick_stop, idle_grace, exited_pane_gc);
             }
         })
         .expect("spawn mica-mux ticker thread");
@@ -939,8 +1072,16 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
     })
 }
 
-fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace: Duration) {
+fn tick_once(
+    state: &Arc<Mutex<ServerState>>,
+    stop: &Arc<AtomicBool>,
+    idle_grace: Duration,
+    exited_pane_gc: Duration,
+) {
     let now = Instant::now();
+    // Sections 1–3 each take the `ServerState` lock in their own scope — the
+    // serialization/delivery gaps between them (F5-08) must NOT overlap with
+    // a still-held outer guard (std Mutex is not reentrant).
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
 
     // 1) Poll child exits.
@@ -951,6 +1092,7 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
         {
             let code = st.exit_code();
             pane.exited = Some(code);
+            pane.exited_at = Some(now);
             pane.last_exit_code = Some(code as i32);
             exited_events.push((pane.id, code));
         }
@@ -1011,26 +1153,55 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
         }
     }
 
-    // 2) Flush due `pane.subscribe_screen` frames (strictly per-subscriber throttle & rev change).
-    let client_ids: Vec<u64> = guard.clients.keys().copied().collect();
-    for cid in client_ids {
-        let due_panes: Vec<u64> = {
+    // 1c) F5-01: delayed dead-pane GC. A pane whose shell exited used to stay
+    // in the map forever (Surface + 512 KiB replay ring + PTY handle), which
+    // also blocked the zero-pane auto-exit forever. Panes past the grace
+    // period with **no live GUI owner** are removed (`pane_closed(
+    // process_exit)`); GUI-owned ones stay until the GUI closes them.
+    let gc_ids: Vec<u64> = guard
+        .panes
+        .iter()
+        .filter(|(_, p)| {
+            let Some(exited_at) = p.exited_at else {
+                return false;
+            };
+            if now.saturating_duration_since(exited_at) < exited_pane_gc {
+                return false;
+            }
+            !p.window_id
+                .is_some_and(|wid| guard.gui_clients.values().any(|g| g.window_id == wid))
+        })
+        .map(|(&id, _)| id)
+        .collect();
+    for pid in gc_ids {
+        remove_pane_and_emit_closed(&mut guard, pid, PaneCloseReason::ProcessExit);
+    }
+    // Release before section 2 re-locks (std Mutex is not reentrant).
+    drop(guard);
+
+    // 2) Flush due `pane.subscribe_screen` frames (strictly per-subscriber
+    // throttle & rev change). F5-08: the lock is only held to build the frame
+    // (one `dump_text`); the 128 KiB JSON serialization + delivery happen
+    // outside it so busy panes no longer serialize every RPC behind a screen
+    // frame's serialization.
+    let frames: Vec<(u64, u64, MicaScreenFrame)> = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut frames = Vec::new();
+        let client_ids: Vec<u64> = guard.clients.keys().copied().collect();
+        for cid in client_ids {
             let Some(client) = guard.clients.get(&cid) else {
                 continue;
             };
-            client
+            let due_panes: Vec<u64> = client
                 .screen_subs
                 .iter()
                 .filter_map(|(&pid, sub)| {
                     let pane = guard.panes.get(&pid)?;
                     sub.is_due(pane.screen_rev, now).then_some(pid)
                 })
-                .collect()
-        };
-        for pid in due_panes {
-            let seq = guard.events.alloc_seq();
-            let frame_line = {
-                // Split borrow: inspect pane via raw lookup first, then update sub.
+                .collect();
+            for pid in due_panes {
+                let seq = guard.events.alloc_seq();
                 let Some(pane_rev) = guard.panes.get(&pid).map(|p| p.screen_rev) else {
                     continue;
                 };
@@ -1051,23 +1222,37 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
                 if let Some(client) = guard.clients.get_mut(&cid) {
                     client.screen_subs.insert(pid, sub);
                 }
-                let ev = RpcEvent {
-                    event: "screen_frame".into(),
-                    seq,
-                    ts: now_ms(),
-                    data: serde_json::to_value(frame).unwrap_or_default(),
-                };
-                serde_json::to_string(&ev).ok()
-            };
-            if let Some(line) = frame_line
-                && let Some(client) = guard.clients.get(&cid)
-            {
+                frames.push((cid, seq, frame));
+            }
+        }
+        frames
+    };
+    // Lock-free: single serialization pass (no intermediate `to_value` clone
+    // of the whole frame text) + enqueue.
+    let encoded: Vec<(u64, String)> = frames
+        .into_iter()
+        .filter_map(|(cid, seq, frame)| {
+            serde_json::to_string(&ScreenFrameEventWire {
+                event: "screen_frame",
+                seq,
+                ts: now_ms(),
+                data: &frame,
+            })
+            .ok()
+            .map(|line| (cid, line))
+        })
+        .collect();
+    if !encoded.is_empty() {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        for (cid, line) in encoded {
+            if let Some(client) = guard.clients.get(&cid) {
                 let _ = client.tx.try_send(line);
             }
         }
     }
 
     // 3) Check 30s zero-pane graceful auto-exit.
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     guard.update_idle_tracker();
     if let Some(since) = guard.zero_since
         && now.saturating_duration_since(since) >= idle_grace
@@ -1075,6 +1260,18 @@ fn tick_once(state: &Arc<Mutex<ServerState>>, stop: &Arc<AtomicBool>, idle_grace
         guard.shutting_down = true;
         stop.store(true, Ordering::Release);
     }
+}
+
+/// F5-08: wire shape for screen frames — the frame's ≤128 KiB text is
+/// serialized by reference in one pass (byte-identical to the previous
+/// `RpcEvent { data: to_value(frame) }` encoding) instead of being cloned
+/// into a `serde_json::Value` under the global lock first.
+#[derive(serde::Serialize)]
+struct ScreenFrameEventWire<'a> {
+    event: &'static str,
+    seq: u64,
+    ts: u64,
+    data: &'a MicaScreenFrame,
 }
 
 fn close_non_conflux_inner(state: &Arc<Mutex<ServerState>>) -> usize {
@@ -1199,6 +1396,10 @@ fn shutdown_all_panes_graceful(
     }
 }
 
+/// Per-GUI-session queue depth for pane input (F5-09): a full PTY pipe must
+/// cost at most this much buffered input — never the window's control channel.
+const GUI_INPUT_QUEUE_CAP: usize = 128;
+
 fn spawn_gui_session(
     gui_id: u64,
     reader: ConnReader,
@@ -1219,6 +1420,26 @@ fn spawn_gui_session(
             transport::shutdown_writer(&writer);
         });
 
+    // F5-09: dedicated pane-input writer thread. The GUI reader thread only
+    // enqueues; the potentially blocking `write_bytes` (a pane whose child
+    // stopped consuming stdin, big pastes) happens here, so ClosePane /
+    // Detach / SpawnPane on the same window keep working while a pipe is full.
+    let (input_tx, input_rx) = mpsc::sync_channel::<(u64, Vec<u8>)>(GUI_INPUT_QUEUE_CAP);
+    let input_state = Arc::clone(&state);
+    let _input_thread = std::thread::Builder::new()
+        .name(format!("mica-mux-gui-i-{gui_id}"))
+        .spawn(move || {
+            while let Ok((pane_id, bytes)) = input_rx.recv() {
+                let writer = {
+                    let guard = input_state.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.panes.get(&pane_id).map(|p| p.backend.write_handle())
+                };
+                if let Some(writer) = writer {
+                    let _ = writer.write_bytes(&bytes);
+                }
+            }
+        });
+
     let _reader_thread = std::thread::Builder::new()
         .name(format!("mica-mux-gui-r-{gui_id}"))
         .spawn(move || {
@@ -1226,91 +1447,141 @@ fn spawn_gui_session(
             let mut registered = false;
             let mut hello_window: Option<u64> = None;
             while let Ok(Some(msg)) = read_gui_to_mux(&mut br) {
+                // F5-02: once shutdown begins, the GUI channel performs no
+                // further state mutations (SpawnPane/SaveLayout/Close…).
+                // `PaneInput` is exempt: the pane table is already empty by
+                // then so the write path no-ops, and it is by far the hottest
+                // frame — not worth a global lock per keystroke.
+                if !matches!(msg, GuiToMux::PaneInput { .. })
+                    && state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .shutting_down
+                {
+                    break;
+                }
                 match msg {
                     GuiToMux::Hello {
                         window_id,
                         focus_pane_id,
                         create_window,
+                        token,
                     } => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        // F5-06: session-token check (framework + lenient
+                        // default; a supplied-but-wrong token always rejects).
+                        if !guard.gui_hello_authorized(token.as_deref()) {
+                            eprintln!(
+                                "[mica-mux] gui hello rejected: missing/invalid session token"
+                            );
+                            drop(guard);
+                            break;
+                        }
+                        // F5-03: never trust the client-declared window id —
+                        // collisions (two GUI processes each counting from 1)
+                        // get a server-allocated unique id, reported back via
+                        // `Snapshot.window_id`.
+                        let assigned = guard.allocate_gui_window_id(window_id);
                         guard.gui_clients.insert(
                             gui_id,
                             GuiClientState {
-                                window_id,
+                                window_id: assigned,
                                 tx: tx.clone(),
                             },
                         );
                         registered = true;
-                        hello_window = Some(window_id);
+                        hello_window = Some(assigned);
                         // create_window=false (legacy / first attach): unowned
                         // panes follow this window. create_window=true keeps
-                        // sibling windows' panes untouched.
-                        guard.emit_gui_attach_changed(Some((window_id, !create_window)), None);
+                        // sibling windows' panes untouched (F5-10: without
+                        // claiming them even as the first window).
+                        guard.emit_gui_attach_changed(Some((assigned, !create_window)), None);
 
+                        let mut pending_save: Option<(SessionSnapshot, PathBuf)> = None;
+                        let snapshot_msg;
+                        let replays;
                         if create_window {
                             // Phase C dedicated window slot: fresh empty snapshot,
                             // no pane duplication and no layout replay.
-                            let _ = tx.try_send(MuxToGui::Snapshot {
-                                window_id,
+                            snapshot_msg = MuxToGui::Snapshot {
+                                window_id: assigned,
                                 panes: Vec::new(),
                                 layout: None,
                                 focus_pane_id: None,
-                            });
-                            continue;
+                            };
+                            replays = Vec::new();
+                        } else {
+                            // Filter to unowned panes or panes already owned by this window_id
+                            // so a second attach-all client never hydrates a sibling window's panes.
+                            let live_tuples: Vec<(u64, String, Option<String>)> = guard
+                                .panes
+                                .values()
+                                .filter(|p| {
+                                    p.window_id.is_none() || p.window_id == Some(assigned)
+                                })
+                                .map(|p| {
+                                    (
+                                        p.id,
+                                        p.custom_title.clone().unwrap_or_else(|| p.title.clone()),
+                                        p.cwd.clone(),
+                                    )
+                                })
+                                .collect();
+                            let reconciled_layout = guard
+                                .layout_snapshot
+                                .as_ref()
+                                .map(|s| s.reconcile_windows(&live_tuples));
+                            // F5-12: the reconcile prunes dead windows/tabs —
+                            // write the pruned snapshot back so the persisted
+                            // file stops growing monotonically. Same lock
+                            // discipline as SaveLayout: merge under the lock,
+                            // flush to disk after releasing it.
+                            if let Some(recon) = &reconciled_layout
+                                && guard.layout_snapshot.as_ref() != Some(recon)
+                            {
+                                pending_save = Some((recon.clone(), guard.snapshot_path.clone()));
+                                guard.layout_snapshot = Some(recon.clone());
+                            }
+                            let panes: Vec<AttachedPaneState> = guard
+                                .panes
+                                .values()
+                                .filter(|p| {
+                                    p.window_id.is_none() || p.window_id == Some(assigned)
+                                })
+                                .map(ManagedPane::attached_state)
+                                .collect();
+                            replays = guard
+                                .panes
+                                .values()
+                                .filter(|p| {
+                                    p.window_id.is_none() || p.window_id == Some(assigned)
+                                })
+                                .map(|p| (p.id, p.replay.snapshot()))
+                                .filter(|(_, b)| !b.is_empty())
+                                .collect();
+                            snapshot_msg = MuxToGui::Snapshot {
+                                window_id: assigned,
+                                panes,
+                                layout: reconciled_layout,
+                                focus_pane_id,
+                            };
                         }
-
-                        // Filter to unowned panes or panes already owned by this window_id
-                        // so a second attach-all client never hydrates a sibling window's panes.
-                        let live_tuples: Vec<(u64, String, Option<String>)> = guard
-                            .panes
-                            .values()
-                            .filter(|p| p.window_id.is_none() || p.window_id == Some(window_id))
-                            .map(|p| {
-                                (
-                                    p.id,
-                                    p.custom_title.clone().unwrap_or_else(|| p.title.clone()),
-                                    p.cwd.clone(),
-                                )
-                            })
-                            .collect();
-                        let reconciled_layout = guard
-                            .layout_snapshot
-                            .as_ref()
-                            .map(|s| s.reconcile_windows(&live_tuples));
-                        let panes: Vec<AttachedPaneState> = guard
-                            .panes
-                            .values()
-                            .filter(|p| p.window_id.is_none() || p.window_id == Some(window_id))
-                            .map(ManagedPane::attached_state)
-                            .collect();
-                        let replays: Vec<(u64, Vec<u8>)> = guard
-                            .panes
-                            .values()
-                            .filter(|p| p.window_id.is_none() || p.window_id == Some(window_id))
-                            .map(|p| (p.id, p.replay.snapshot()))
-                            .filter(|(_, b)| !b.is_empty())
-                            .collect();
-
-                        let _ = tx.try_send(MuxToGui::Snapshot {
-                            window_id,
-                            panes,
-                            layout: reconciled_layout,
-                            focus_pane_id,
-                        });
+                        drop(guard);
+                        if let Some((snap, path)) = pending_save {
+                            let _ = snapshot::save_atomic(&path, &snap);
+                        }
+                        let _ = tx.try_send(snapshot_msg);
                         for (pane_id, bytes) in replays {
                             let _ = tx.try_send(MuxToGui::PaneReplay { pane_id, bytes });
                         }
                     }
                     GuiToMux::PaneInput { pane_id, bytes } => {
-                        // T1:锁内只提取写端;阻塞的管道写在锁外(一个满管道
-                        // 的 pane 不能拖住全局状态)。
-                        let writer = {
-                            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                            guard.panes.get(&pane_id).map(|p| p.backend.write_handle())
-                        };
-                        if let Some(writer) = writer {
-                            let _ = writer.write_bytes(&bytes);
-                        }
+                        // F5-09: enqueue-only (never blocks); a full queue
+                        // drops the input with the same never-block semantics
+                        // as remote `ssh_mux` pane input, instead of freezing
+                        // this window's whole control channel behind a full
+                        // PTY pipe.
+                        let _ = input_tx.try_send((pane_id, bytes));
                     }
                     GuiToMux::PaneResize {
                         pane_id,
@@ -1329,8 +1600,21 @@ fn spawn_gui_session(
                         }
                     }
                     GuiToMux::SpawnPane(req) => {
-                        let owner_window = hello_window.unwrap_or(0);
-                        handle_gui_spawn(req, &state, &next_pane_id, &tx, owner_window);
+                        // F5-10(b): spawns before Hello used to land on the
+                        // fake `window_id = 0` and stay pinned there forever
+                        // (no cleanup ever ran for the unregistered client).
+                        // Reject them instead; real clients Hello first.
+                        match hello_window {
+                            Some(owner_window) => {
+                                handle_gui_spawn(req, &state, &next_pane_id, &tx, owner_window)
+                            }
+                            None => {
+                                let _ = tx.try_send(MuxToGui::SpawnError {
+                                    request_id: req.request_id,
+                                    message: "SpawnPane requires GuiToMux::Hello first".into(),
+                                });
+                            }
+                        }
                     }
                     GuiToMux::ClosePane { pane_id } => {
                         // T1:锁内摘除+簿记;SIGINT/kill/丢弃全在锁外(SIGINT
@@ -1343,6 +1627,7 @@ fn spawn_gui_session(
                                 for client in guard.clients.values_mut() {
                                     client.screen_subs.remove(&pane_id);
                                 }
+                                guard.clear_focus_if_pane(pane_id);
                                 guard.update_idle_tracker();
                                 guard.emit(
                                     "pane_closed",
@@ -1382,6 +1667,10 @@ fn spawn_gui_session(
                     }
                     GuiToMux::ClearAttention { pane_id } => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                        // F5-11: GUI sends ClearAttention when the user
+                        // focuses a pane — the daemon's only real focus
+                        // signal, so record it for `MicaPaneInfo.is_focused`.
+                        guard.set_focused_pane(pane_id);
                         if let Some(pane) = guard.panes.get_mut(&pane_id)
                             && pane
                                 .badge
@@ -1435,6 +1724,19 @@ fn spawn_gui_session(
                 let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 if guard.gui_clients.remove(&gui_id).is_some() {
                     guard.emit_gui_attach_changed(None, hello_window);
+                    // F5-11: decay a stale focus pointer once its pane no
+                    // longer belongs to any connected window.
+                    if let Some(focused) = guard.focused_pane
+                        && guard
+                            .panes
+                            .get(&focused)
+                            .is_none_or(|p| p.window_id.is_none())
+                    {
+                        guard.focused_pane = None;
+                        for pane in guard.panes.values_mut() {
+                            pane.is_focused = false;
+                        }
+                    }
                 }
             }
         });
@@ -1456,6 +1758,14 @@ fn merge_window_snapshot(
     let sender = sender_window
         .or_else(|| incoming.windows.first().map(|w| w.window_id))
         .unwrap_or(0);
+    // F5-03 自审返工:落盘前 re-key 到服务端仲裁 id——window_id 被重映射
+    // (冲突/0/合成段)时,客户端上报的条目仍用旧 id,按旧 id upsert 会
+    // 令两个被重映射的进程在持久层互相覆盖。SaveLayout 只携带本窗条目,
+    // 单条目统一改写为权威 id;多条目(未来形态)保持原样不动。
+    let mut incoming = incoming;
+    if incoming.windows.len() == 1 {
+        incoming.windows[0].window_id = sender;
+    }
     let mut windows: Vec<snapshot::WindowSnapshot> = match prev {
         Some(base) if !base.windows.is_empty() => base.windows,
         Some(base) if !base.tabs.is_empty() => {
@@ -1657,6 +1967,8 @@ fn handle_gui_spawn(
         prompt_state: PromptState::Unknown,
         last_exit_code: None,
         exited: None,
+        exited_at: None,
+        is_focused: false,
         badge: None,
         progress: None,
         surface: Surface::new(ScreenSize::new(cols as usize, rows as usize)),
@@ -1668,20 +1980,44 @@ fn handle_gui_spawn(
     };
     let info = pane.info();
     let attached = pane.attached_state();
+    // F5-13: register the local PTY child with the orphan registry before it
+    // can outlive a daemon crash.
+    let orphan_child = pane.backend.child_pid();
 
-    {
+    let inserted = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        guard.panes.insert(pane_id, pane);
-        guard.update_idle_tracker();
-        guard.emit("pane_created", serde_json::json!({ "pane": info }));
+        // F5-02: shutdown can complete (Phase 3 clears the pane table +
+        // `gui_clients`) while this spawn is between PTY creation and
+        // insertion — the read thread's gate only saw the pre-shutdown state.
+        // Re-check at insertion time and retire the pane on the spot so it
+        // can never become an orphaned PTY child nobody will ever reap.
+        if guard.shutting_down {
+            retire_pane(pane);
+            false
+        } else {
+            guard.panes.insert(pane_id, pane);
+            guard.update_idle_tracker();
+            guard.emit("pane_created", serde_json::json!({ "pane": info }));
+            if let Some(child_pid) = orphan_child {
+                crate::orphan::track_child(child_pid);
+            }
+            true
+        }
+    };
+    if inserted {
         let _ = reply_tx.try_send(MuxToGui::PaneCreated {
             request_id: Some(req.request_id),
             pane: Box::new(attached),
             split_from: req.split_from,
             direction: req.direction,
         });
+        spawn_pty_reader_thread(pane_id, reader, Arc::clone(state));
+    } else {
+        let _ = reply_tx.try_send(MuxToGui::SpawnError {
+            request_id: req.request_id,
+            message: "mica-mux is shutting down; pane spawn refused".into(),
+        });
     }
-    spawn_pty_reader_thread(pane_id, reader, Arc::clone(state));
 }
 
 fn spawn_client_session(
@@ -1700,6 +2036,7 @@ fn spawn_client_session(
             ClientState {
                 tx: tx.clone(),
                 hello_done: false,
+                authorized: false,
                 suppress_native_toast: false,
                 subscribed_events: HashSet::new(),
                 screen_subs: HashMap::new(),
@@ -1766,6 +2103,22 @@ fn handle_request(
         );
     }
 
+    // F5-06: in enforced auth mode, only `hello` is reachable before a
+    // token-authorized handshake. The default lenient mode never blocks.
+    if req.method != "hello" {
+        let unauthorized = {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.auth_enforced && guard.clients.get(&client_id).is_none_or(|c| !c.authorized)
+        };
+        if unauthorized {
+            return RpcResponse::err(
+                req.id,
+                err_code::UNAUTHORIZED,
+                "session token missing or invalid; hello first",
+            );
+        }
+    }
+
     match req.method.as_str() {
         "hello" => handle_hello(client_id, req, state),
         "domain.list" => {
@@ -1822,14 +2175,26 @@ fn handle_hello(client_id: u64, req: RpcRequest, state: &Arc<Mutex<ServerState>>
             ),
         );
     }
-    let (current_seq, domains) = {
+    let (current_seq, domains, token_ok) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(c) = guard.clients.get_mut(&client_id) {
+        // F5-06: session-token handshake. A wrong supplied token is always
+        // rejected; a missing token only in the default lenient mode.
+        let token_ok = guard.gui_hello_authorized(params.token.as_deref());
+        if token_ok && let Some(c) = guard.clients.get_mut(&client_id) {
             c.hello_done = true;
+            c.authorized = true;
             c.suppress_native_toast = params.suppress_native_toast;
         }
-        (guard.events.current_seq(), guard.domains.list())
+        (guard.events.current_seq(), guard.domains.list(), token_ok)
     };
+    if !token_ok {
+        eprintln!("[mica-mux] ctl hello rejected: missing/invalid session token");
+        return RpcResponse::err(
+            req.id,
+            err_code::UNAUTHORIZED,
+            "session token missing or invalid",
+        );
+    }
     RpcResponse::ok(
         req.id,
         serde_json::json!({
@@ -2155,6 +2520,8 @@ fn handle_pane_spawn(
         prompt_state: PromptState::Unknown,
         last_exit_code: None,
         exited: None,
+        exited_at: None,
+        is_focused: false,
         badge: None,
         progress: None,
         surface: Surface::new(ScreenSize::new(cols as usize, rows as usize)),
@@ -2175,6 +2542,15 @@ fn handle_pane_spawn(
             params.direction,
         )
     };
+    // F5-02: insertion can refuse after a concurrent shutdown cleared the
+    // table — the pane was retired on the spot, so no reader thread either.
+    let Some(info) = info else {
+        return RpcResponse::err(
+            req.id,
+            err_code::SPAWN_FAILED,
+            "mica-mux is shutting down; pane spawn refused",
+        );
+    };
 
     spawn_pty_reader_thread(pane_id, reader, Arc::clone(state));
 
@@ -2183,13 +2559,23 @@ fn handle_pane_spawn(
 
 /// Insert a fully built pane, emit `pane_created`, and attach the GUI when the
 /// spawn mode asks for it (shared by local / WSL / ssh_raw / ssh_mux spawns).
+/// Returns `None` (and retires the pane) when the server began shutting down
+/// between the spawn's request gate and this insertion (F5-02 TOCTOU) — the
+/// pane must never land in an already-cleared map as an unkillable orphan.
 fn insert_pane_and_announce(
     guard: &mut ServerState,
     mut pane: ManagedPane,
     mode: SpawnMode,
     split_from: Option<u64>,
     direction: Option<mica_core::ipc::SplitDirection>,
-) -> MicaPaneInfo {
+) -> Option<MicaPaneInfo> {
+    // F5-13: local children are registered with the orphan registry so a
+    // daemon crash can never silently orphan them.
+    let orphan_child = pane.backend.child_pid();
+    if guard.shutting_down {
+        retire_pane(pane);
+        return None;
+    }
     let attach_to_gui = mode != SpawnMode::Headless && !guard.gui_clients.is_empty();
     let mut owner = pane.window_id;
     if attach_to_gui {
@@ -2204,6 +2590,9 @@ fn insert_pane_and_announce(
     guard.panes.insert(pane.id, pane);
     guard.update_idle_tracker();
     guard.emit("pane_created", serde_json::json!({ "pane": info }));
+    if let Some(child_pid) = orphan_child {
+        crate::orphan::track_child(child_pid);
+    }
     if attach_to_gui {
         guard.route_gui_msg(
             owner,
@@ -2215,7 +2604,7 @@ fn insert_pane_and_announce(
             },
         );
     }
-    info
+    Some(info)
 }
 
 // ---------------------------------------------------------------------------
@@ -2454,6 +2843,15 @@ fn run_ssh_mux_session(
     };
 
     // ---- Phase A: handshake (Hello + one Ping/Pong round-trip) ----
+    // F5-04: `read_tunnel_frame` is `read_exact` based and used to run inline
+    // on this thread, so the deadline was only checked *after* a read returned
+    // — a remote that had accepted the tunnel but went silent wedged the
+    // connect thread forever in `Connecting` with no recovery path. The read
+    // side now lives on a dedicated thread feeding a channel; this thread
+    // waits with `recv_timeout`, so the handshake deadline is enforced even
+    // when the peer never answers. On timeout `fail` → `abort_ssh_session`
+    // returns the domain to `Idle` (reconnectable); the helper thread stays
+    // blocked on the transport until the dropped writer closes it.
     let mut writer = writer;
     let ping_ts = now_ms();
     for frame in [
@@ -2468,24 +2866,50 @@ fn run_ssh_mux_session(
             return fail(format!("ssh tunnel write failed: {e}"));
         }
     }
+    let (frame_tx, frame_rx) = mpsc::channel::<io::Result<TunnelFrame>>();
     let mut br = BufReader::new(reader);
+    std::thread::Builder::new()
+        .name(format!("mica-ssh-hs-{alias}"))
+        .spawn(move || {
+            loop {
+                match read_tunnel_frame(&mut br) {
+                    Ok(frame) => {
+                        if frame_tx.send(Ok(frame)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = frame_tx.send(Err(e));
+                        break;
+                    }
+                }
+            }
+        })
+        .expect("spawn ssh tunnel reader thread");
     let mut peer: Option<(Option<String>, String)> = None;
     let mut rtt_ms: Option<u64> = None;
     let handshake_deadline = Instant::now() + Duration::from_millis(cfg.connect_timeout_ms);
     loop {
-        match read_tunnel_frame(&mut br) {
-            Ok(TunnelFrame::Hello { hostname, os, .. }) => peer = Some((hostname, os)),
-            Ok(TunnelFrame::Pong { ts_ms }) if ts_ms == ping_ts => {
+        let remaining = handshake_deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return fail("ssh tunnel handshake timed out".into());
+        }
+        match frame_rx.recv_timeout(remaining) {
+            Ok(Ok(TunnelFrame::Hello { hostname, os, .. })) => peer = Some((hostname, os)),
+            Ok(Ok(TunnelFrame::Pong { ts_ms })) if ts_ms == ping_ts => {
                 rtt_ms = Some(now_ms().saturating_sub(ts_ms));
             }
-            Ok(_) => {}
-            Err(e) => return fail(format!("ssh tunnel handshake failed: {e}")),
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => return fail(format!("ssh tunnel handshake failed: {e}")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                return fail("ssh tunnel handshake timed out".into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                return fail("ssh tunnel handshake reader exited".into());
+            }
         }
         if peer.is_some() && rtt_ms.is_some() {
             break;
-        }
-        if Instant::now() >= handshake_deadline {
-            return fail("ssh tunnel handshake timed out".into());
         }
     }
 
@@ -2668,6 +3092,10 @@ fn run_ssh_mux_session(
             window_id,
             focus_pane_id: None,
             create_window: false,
+            // The remote daemon's session token lives on the remote host and
+            // is not known locally; tunnel registrations rely on the remote
+            // side's lenient default (cross-host auth is future work).
+            token: None,
         }));
     }
     let mut stage = if has_mapped_panes {
@@ -2680,11 +3108,13 @@ fn run_ssh_mux_session(
         Instant::now() + Duration::from_millis(cfg.connect_timeout_ms.min(5000));
 
     // ---- Phase D: serve frames until EOF / error / supersession ----
+    // (frames still arrive from the F5-04 reader thread's channel; a read
+    // error or a vanished reader both mean the tunnel died)
     let mut end = SshSessionEnd::Superseded;
     loop {
-        let frame = match read_tunnel_frame(&mut br) {
-            Ok(f) => f,
-            Err(_) => {
+        let frame = match frame_rx.recv() {
+            Ok(Ok(f)) => f,
+            Ok(Err(_)) | Err(_) => {
                 end = SshSessionEnd::Died;
                 break;
             }
@@ -2919,6 +3349,7 @@ fn remove_pane_and_emit_closed(guard: &mut ServerState, pane_id: u64, reason: Pa
     for client in guard.clients.values_mut() {
         client.screen_subs.remove(&pane_id);
     }
+    guard.clear_focus_if_pane(pane_id);
     guard.update_idle_tracker();
     guard.emit(
         "pane_closed",
@@ -3050,7 +3481,23 @@ fn handle_ssh_tunnel_frame(
             }
         }
         TunnelFrame::CtlEvent(ev) => handle_remote_ctl_event(guard, domain_id, ev),
-        TunnelFrame::GuiMsg(_) | TunnelFrame::CtlRequest(_) => {}
+        TunnelFrame::GuiMsg(_) => {}
+        // F5-11: inbound control-plane requests used to be dropped silently,
+        // leaving the peer's `recv_timeout` to burn its entire budget with no
+        // local trace. Log it and answer with a fast-failing error frame
+        // (this daemon does not service inbound ctl requests — bidirectional
+        // dispatch needs peer authentication and is out of scope here).
+        TunnelFrame::CtlRequest(req) => {
+            eprintln!(
+                "[mica-mux] inbound CtlRequest id={} method=`{}` from `{domain_id}`: not serviced",
+                req.id, req.method
+            );
+            let _ = cmd_tx.try_send(TunnelFrame::CtlResponse(RpcResponse::err(
+                req.id,
+                err_code::NOT_IMPLEMENTED,
+                "inbound control-plane requests are not serviced by this daemon",
+            )));
+        }
         TunnelFrame::MuxMsg(msg) => handle_remote_mux_msg(guard, domain_id, msg, stage),
     }
 }
@@ -3084,6 +3531,7 @@ fn handle_remote_ctl_event(guard: &mut ServerState, domain_id: &str, ev: RpcEven
                 return;
             }
             pane.exited = Some(code);
+            pane.exited_at = Some(Instant::now());
             pane.last_exit_code = Some(code as i32);
             guard.emit(
                 "pane_exited",
@@ -3174,6 +3622,7 @@ fn handle_remote_mux_msg(
                     Some(pane) if pane.exited.is_some() => true,
                     Some(pane) => {
                         pane.exited = Some(exit_code);
+                        pane.exited_at = Some(Instant::now());
                         pane.last_exit_code = Some(exit_code as i32);
                         false
                     }
@@ -3366,6 +3815,8 @@ fn spawn_remote_mux_pane(
         prompt_state: PromptState::Unknown,
         last_exit_code: None,
         exited: None,
+        exited_at: None,
+        is_focused: false,
         badge: None,
         progress: None,
         surface: Surface::new(ScreenSize::new(cols as usize, rows as usize)),
@@ -3391,6 +3842,15 @@ fn spawn_remote_mux_pane(
             params.split_from,
             params.direction,
         )
+    };
+    // F5-02: refused on shutdown — the local mirror was retired (its backend
+    // asked the remote daemon to close the remote pane as well).
+    let Some(info) = info else {
+        return RpcResponse::err(
+            req_id,
+            err_code::SPAWN_FAILED,
+            "mica-mux is shutting down; remote pane spawn refused",
+        );
     };
     RpcResponse::ok(req_id, serde_json::to_value(info).unwrap_or_default())
 }
@@ -3791,6 +4251,7 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
             for client in guard.clients.values_mut() {
                 client.screen_subs.remove(&params.pane_id);
             }
+            guard.clear_focus_if_pane(params.pane_id);
             guard.update_idle_tracker();
             guard.emit(
                 "pane_closed",
@@ -3821,6 +4282,19 @@ fn handle_pane_close(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcRes
 /// expansion, or bracketed-paste wrapping for literal text when the pane has
 /// the mode active) and writes it to the pane backend. Returns bytes written;
 /// errors carry an `err_code`-compatible slug plus a human message.
+/// F10-01 残余(自审移交):mux 侧 send-text 的 bracketed-paste 包裹点
+/// 消毒,规则与 `mica-app/src/app/clipboard.rs::sanitize_paste_payload`
+/// 同源——载荷内嵌 `ESC[201~` 会提前终结粘贴保护,其后字节作为正常
+/// 键盘输入注入 PTY 执行。字节级实现:剔除 ASCII C0(保留 `\t`/`\n`/
+/// `\r` 语义空白)与 DEL;≥0x80 一律保留(UTF-8 continuation 不可破坏)。
+fn sanitize_bracketed_payload(payload: &[u8]) -> Vec<u8> {
+    payload
+        .iter()
+        .copied()
+        .filter(|&b| matches!(b, b'\t' | b'\n' | b'\r') || !(b.is_ascii_control() || b == 0x7f))
+        .collect()
+}
+
 fn deliver_text_to_pane(
     state: &Arc<Mutex<ServerState>>,
     pane_id: u64,
@@ -3844,7 +4318,8 @@ fn deliver_text_to_pane(
     };
     let (writer, bracketed) = writer;
     let to_write = if bracketed {
-        [b"\x1b[200~".as_slice(), &payload, b"\x1b[201~"].concat()
+        let safe = sanitize_bracketed_payload(&payload);
+        [b"\x1b[200~".as_slice(), &safe, b"\x1b[201~"].concat()
     } else {
         payload
     };
@@ -3962,20 +4437,23 @@ fn handle_pane_read(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResp
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    let guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pane) = guard.panes.get(&params.pane_id) else {
-        return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
+    // F5-08: only the `dump_text` runs under the lock; the (≤128 KiB) JSON
+    // response construction happens after it is released.
+    let snap = {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pane) = guard.panes.get(&params.pane_id) else {
+            return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
+        };
+        let max_bytes = params
+            .max_bytes
+            .unwrap_or(READ_TEXT_MAX_BYTES)
+            .clamp(1024, READ_TEXT_MAX_BYTES);
+        let max_lines = params
+            .lines
+            .unwrap_or(if params.scrollback { 50 } else { 200 });
+        pane.surface
+            .dump_text(max_lines, params.scrollback, max_bytes)
     };
-    let max_bytes = params
-        .max_bytes
-        .unwrap_or(READ_TEXT_MAX_BYTES)
-        .clamp(1024, READ_TEXT_MAX_BYTES);
-    let max_lines = params
-        .lines
-        .unwrap_or(if params.scrollback { 50 } else { 200 });
-    let snap = pane
-        .surface
-        .dump_text(max_lines, params.scrollback, max_bytes);
     RpcResponse::ok(
         req.id,
         serde_json::json!({
@@ -3998,31 +4476,36 @@ fn handle_subscribe_screen(
         Ok(p) => p,
         Err(e) => return RpcResponse::err(req.id, err_code::INVALID_PARAMS, e.to_string()),
     };
-    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(pane_rev) = guard.panes.get(&params.pane_id).map(|p| p.screen_rev) else {
-        return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
+    let (frame, first_frame_line) = {
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(pane_rev) = guard.panes.get(&params.pane_id).map(|p| p.screen_rev) else {
+            return RpcResponse::err(req.id, err_code::BAD_TARGET, "pane not found");
+        };
+        let mut sub = ScreenSubState::new(
+            params.pane_id,
+            params.throttle_ms,
+            params.scrollback_lines,
+            params.max_bytes,
+        );
+        let seq = guard.events.alloc_seq();
+        let frame = {
+            let pane = guard.panes.get(&params.pane_id).expect("checked above");
+            sub.build_frame(&pane.surface, seq, pane_rev, Instant::now())
+        };
+        if let Some(client) = guard.clients.get_mut(&client_id) {
+            client.screen_subs.insert(params.pane_id, sub);
+        }
+        // F5-08: serialize outside the lock — the frame is moved out first.
+        let line = serde_json::to_string(&ScreenFrameEventWire {
+            event: "screen_frame",
+            seq,
+            ts: now_ms(),
+            data: &frame,
+        })
+        .ok();
+        (frame, line)
     };
-    let mut sub = ScreenSubState::new(
-        params.pane_id,
-        params.throttle_ms,
-        params.scrollback_lines,
-        params.max_bytes,
-    );
-    let seq = guard.events.alloc_seq();
-    let frame = {
-        let pane = guard.panes.get(&params.pane_id).expect("checked above");
-        sub.build_frame(&pane.surface, seq, pane_rev, Instant::now())
-    };
-    if let Some(client) = guard.clients.get_mut(&client_id) {
-        client.screen_subs.insert(params.pane_id, sub);
-    }
-    let ev = RpcEvent {
-        event: "screen_frame".into(),
-        seq,
-        ts: now_ms(),
-        data: serde_json::to_value(&frame).unwrap_or_default(),
-    };
-    if let Ok(line) = serde_json::to_string(&ev) {
+    if let Some(line) = first_frame_line {
         let _ = client_tx.try_send(line);
     }
     RpcResponse::ok(
@@ -4206,6 +4689,55 @@ fn handle_set_metadata(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcR
     )
 }
 
+/// F5-07: deliver the replay honestly — `replayed` counts only events that
+/// actually entered the client's queue, drops are counted in `dropped` so the
+/// client knows its `after_seq` cursor must be resynced. `try_send` failures
+/// used to be silently swallowed while still counting as delivered, which let
+/// the client's seq cursor skip lost events permanently.
+fn replay_events_to_client(
+    client_tx: &mpsc::SyncSender<String>,
+    filter: &HashSet<String>,
+    events: &[RpcEvent],
+) -> (usize, usize) {
+    let mut replayed = 0usize;
+    let mut dropped = 0usize;
+    for ev in events {
+        if !filter.contains("*") && !filter.contains(&ev.event) {
+            continue;
+        }
+        let Ok(line) = serde_json::to_string(ev) else {
+            dropped += 1;
+            continue;
+        };
+        if client_tx.try_send(line).is_ok() {
+            replayed += 1;
+        } else {
+            dropped += 1;
+        }
+    }
+    (replayed, dropped)
+}
+
+/// F5-07: bounded-wait delivery for the `resync_required` frame. A plain
+/// `try_send` could drop exactly the frame the client is waiting for; a plain
+/// blocking `send` could hang the RPC thread forever when the client's writer
+/// already died. Retrying within a hard budget gives the queue time to drain
+/// without ever wedging the request thread.
+fn send_line_bounded(
+    client_tx: &mpsc::SyncSender<String>,
+    line: String,
+    tries: u32,
+    delay: Duration,
+) -> bool {
+    for _ in 0..tries {
+        if client_tx.try_send(line.clone()).is_ok() {
+            return true;
+        }
+        std::thread::sleep(delay);
+    }
+    client_tx.try_send(line).is_ok()
+}
+
 fn handle_events_subscribe(
     client_id: u64,
     req: RpcRequest,
@@ -4227,18 +4759,18 @@ fn handle_events_subscribe(
     }
     let current_seq = guard.events.current_seq();
     let mut replayed = 0usize;
+    let mut dropped = 0usize;
     let mut resync_sent = false;
     if let Some(after) = params.after_seq {
         match guard.events.replay_after(after) {
             Ok(events) => {
-                for ev in events {
-                    if (filter.contains("*") || filter.contains(&ev.event))
-                        && let Ok(line) = serde_json::to_string(&ev)
-                    {
-                        let _ = client_tx.try_send(line);
-                        replayed += 1;
-                    }
-                }
+                // Release the state lock before queueing: the queue may be
+                // full and the bounded wait below must never hold the
+                // global lock.
+                drop(guard);
+                let (r, d) = replay_events_to_client(client_tx, &filter, &events);
+                replayed = r;
+                dropped = d;
             }
             Err(cur) => {
                 let resync = RpcEvent {
@@ -4247,9 +4779,11 @@ fn handle_events_subscribe(
                     ts: now_ms(),
                     data: serde_json::json!({ "current_seq": cur }),
                 };
+                // Report `resync_required` honestly: only when the frame
+                // actually reached the client's queue.
                 if let Ok(line) = serde_json::to_string(&resync) {
-                    let _ = client_tx.try_send(line);
-                    resync_sent = true;
+                    drop(guard);
+                    resync_sent = send_line_bounded(client_tx, line, 25, Duration::from_millis(10));
                 }
             }
         }
@@ -4259,6 +4793,7 @@ fn handle_events_subscribe(
         serde_json::json!({
             "current_seq": current_seq,
             "replayed": replayed,
+            "dropped": dropped,
             "resync_required": resync_sent,
         }),
     )
@@ -4279,6 +4814,8 @@ mod tests {
                 transport: Arc::new(SystemSshTransport::default()),
                 cfg: Arc::new(SshConfig::default()),
             }),
+            None,
+            false,
         )))
     }
 
@@ -4308,6 +4845,8 @@ mod tests {
             prompt_state: PromptState::Unknown,
             last_exit_code: None,
             exited: None,
+            exited_at: None,
+            is_focused: false,
             badge: None,
             progress: None,
             surface: Surface::new(ScreenSize::new(40, 10)),
@@ -4518,5 +5057,406 @@ mod tests {
         assert_eq!(payload["pane_id"], serde_json::json!(7));
         assert_eq!(payload["progress"]["state"], serde_json::json!("normal"));
         assert_eq!(payload["progress"]["value"], serde_json::json!(65));
+    }
+
+    // ------------------------------------------------------------------
+    // F5 (audit 2026-12) regression tests
+    // ------------------------------------------------------------------
+
+    /// F5-02:插入落表前复查 shutting_down——并发关停(Phase 3 已清场)后
+    /// 到达的 pane 被当场退休并返回 None,绝不落入已清空的 map 成为孤儿
+    /// PTY 子进程。
+    #[test]
+    fn insert_pane_refused_and_retired_after_shutdown_begins() {
+        let state = bare_state();
+        let (session, _reader) =
+            PtySession::spawn(default_shell_command(), 40, 10).expect("spawn test pty");
+        let writer = session.writer_handle();
+        let pane = ManagedPane {
+            id: 9,
+            domain_id: "local".into(),
+            domain_kind: MicaDomainKind::Local,
+            domain_state: MicaDomainState::Connected,
+            path_style: MicaPathStyle::Windows,
+            gui_attached: false,
+            window_id: None,
+            tab_index: None,
+            workspace_group: None,
+            owner: MicaPaneOwner::User,
+            metadata: BTreeMap::new(),
+            pid: session.child_pid(),
+            cwd: None,
+            host_mapped_cwd: None,
+            title: "t".into(),
+            custom_title: None,
+            prompt_state: PromptState::Unknown,
+            last_exit_code: None,
+            exited: None,
+            exited_at: None,
+            is_focused: false,
+            badge: None,
+            progress: None,
+            surface: Surface::new(ScreenSize::new(40, 10)),
+            cols: 40,
+            rows: 10,
+            replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
+            screen_rev: 1,
+            backend: PaneBackend::Local { writer, session },
+        };
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutting_down = true;
+            let info = insert_pane_and_announce(&mut guard, pane, SpawnMode::Headless, None, None);
+            assert!(info.is_none(), "insert must refuse once shutting down");
+            assert!(
+                guard.panes.is_empty(),
+                "refused pane must never land in the (cleared) map"
+            );
+        }
+        // Give the reaper thread a moment; the refused pane's child is killed.
+        std::thread::sleep(Duration::from_millis(150));
+    }
+
+    /// F5-02:GUI 通道在关停开始后拒绝 SpawnPane——回 SpawnError 且不落表
+    /// (此前该路径完全没有 shutting_down 门禁,是确定性的孤儿路径)。
+    #[test]
+    fn gui_spawn_replies_error_after_shutdown_begins() {
+        let state = bare_state();
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.shutting_down = true;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel::<MuxToGui>(8);
+        handle_gui_spawn(
+            GuiSpawnRequest {
+                request_id: 77,
+                cwd: None,
+                command: None,
+                argv: None,
+                env: Default::default(),
+                cols: 80,
+                rows: 24,
+                domain_id: None,
+                owner: MicaPaneOwner::User,
+                split_from: None,
+                direction: None,
+            },
+            &state,
+            &Arc::new(AtomicU64::new(1)),
+            &reply_tx,
+            5,
+        );
+        match reply_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("spawn reply")
+        {
+            MuxToGui::SpawnError {
+                request_id,
+                message,
+            } => {
+                assert_eq!(request_id, 77);
+                assert!(message.contains("shutting down"), "{message}");
+            }
+            other => panic!("expected SpawnError, got {other:?}"),
+        }
+        assert!(
+            state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .panes
+                .is_empty(),
+            "no pane may be inserted during shutdown"
+        );
+    }
+
+    /// F5-03:服务端仲裁 window_id——空闲 id 照用;冲突(两个 GUI 进程各
+    /// 自从 1 起数)、0、合成 SSH 窗口段都被重映射为服务端唯一 id。
+    #[test]
+    fn gui_window_ids_are_arbitrated_server_side() {
+        let state = bare_state();
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, _rx) = mpsc::sync_channel::<MuxToGui>(4);
+        guard.gui_clients.insert(
+            1,
+            GuiClientState {
+                window_id: 1,
+                tx: tx.clone(),
+            },
+        );
+        // Free id passes through untouched.
+        assert_eq!(guard.allocate_gui_window_id(42), 42);
+        // Collision with the connected window 1 → remapped.
+        let second = guard.allocate_gui_window_id(1);
+        assert_ne!(second, 1, "conflicting id must be remapped");
+        assert_ne!(second, 0);
+        // Zero is never accepted as an id.
+        let zero = guard.allocate_gui_window_id(0);
+        assert_ne!(zero, 0);
+        // The synthetic SSH window range is never handed to a real GUI.
+        let synthetic = guard.allocate_gui_window_id(SYNTHETIC_GUI_WINDOW_BASE + 7);
+        assert!(synthetic < SYNTHETIC_GUI_WINDOW_BASE);
+        // All allocator outputs are distinct from every connected window.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let id = guard.allocate_gui_window_id(1);
+            assert!(seen.insert(id), "allocator must not repeat ids: {id}");
+        }
+    }
+
+    /// F5-10(a):`create_window=true`(claim=false)的首窗不再借
+    /// `window_count <= 1` 抢占无主 pane——否则它收到的空快照会让被抢占
+    /// 的 pane 对其永久隐形。
+    #[test]
+    fn create_window_first_attach_does_not_claim_unowned_panes() {
+        let state = bare_state();
+        let _ = spawn_local_test_pane(&state);
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            // First (and only) window attaches with create_window=true.
+            guard.gui_clients.insert(
+                1,
+                GuiClientState {
+                    window_id: 100,
+                    tx: {
+                        let (tx, _rx) = mpsc::sync_channel::<MuxToGui>(4);
+                        tx
+                    },
+                },
+            );
+            guard.emit_gui_attach_changed(Some((100, false)), None);
+            assert!(
+                guard.panes.values().all(|p| p.window_id.is_none()),
+                "create_window=true must not claim unowned panes"
+            );
+            // Claiming attach still claims (unchanged semantics).
+            guard.gui_clients.insert(
+                2,
+                GuiClientState {
+                    window_id: 200,
+                    tx: {
+                        let (tx, _rx) = mpsc::sync_channel::<MuxToGui>(4);
+                        tx
+                    },
+                },
+            );
+            guard.emit_gui_attach_changed(Some((200, true)), None);
+            assert!(
+                guard.panes.values().all(|p| p.window_id == Some(200)),
+                "attach-all window claims unowned panes"
+            );
+        }
+    }
+
+    /// F5-07:回放投递如实计数——只有真正入队的事件计 `replayed`,满队
+    /// 即计 `dropped`(此前 try_send 失败仍 `replayed += 1` 虚报)。
+    #[test]
+    fn event_replay_counts_only_actually_queued_events() {
+        let (tx, rx) = mpsc::sync_channel::<String>(2);
+        let events: Vec<RpcEvent> = (1..=5)
+            .map(|i| RpcEvent {
+                event: "pane_created".into(),
+                seq: i,
+                ts: 0,
+                data: serde_json::json!({ "pane_id": i }),
+            })
+            .collect();
+        let filter: HashSet<String> = HashSet::from(["*".to_string()]);
+        let (replayed, dropped) = replay_events_to_client(&tx, &filter, &events);
+        assert_eq!(replayed, 2, "queue cap = 2");
+        assert_eq!(dropped, 3);
+        // Filter is honored alongside the honest counting.
+        let (r2, d2) = {
+            // Drain the queue first so the counting below starts from an
+            // empty queue (still capped at 2).
+            while rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
+            let narrow: HashSet<String> = HashSet::from(["pane_created".to_string()]);
+            let other: Vec<RpcEvent> = vec![RpcEvent {
+                event: "badge_changed".into(),
+                seq: 9,
+                ts: 0,
+                data: serde_json::json!({}),
+            }];
+            let (a, b) = replay_events_to_client(&tx, &narrow, &other);
+            assert_eq!(
+                (a, b),
+                (0, 0),
+                "non-matching events are neither replayed nor dropped"
+            );
+            replay_events_to_client(&tx, &narrow, &events)
+        };
+        assert_eq!((r2, d2), (2, 3), "queue cap is 2: same honest split");
+    }
+
+    /// F5-08:屏帧事件零拷贝序列化形状与旧 `RpcEvent` 编码逐字节等价。
+    #[test]
+    fn screen_frame_wire_shape_matches_rpc_event_encoding() {
+        let frame = MicaScreenFrame {
+            pane_id: 3,
+            seq: 11,
+            screen_rev: 4,
+            mode: crate::protocol::ScreenFrameMode::Append,
+            cols: 80,
+            rows: 24,
+            cursor: crate::protocol::ScreenCursor {
+                row: 1,
+                col: 2,
+                visible: true,
+            },
+            text: "hello\nworld\n".into(),
+            total_lines: 30,
+            truncated: false,
+        };
+        let legacy = RpcEvent {
+            event: "screen_frame".into(),
+            seq: 11,
+            ts: 1234,
+            data: serde_json::to_value(&frame).unwrap(),
+        };
+        let compact = serde_json::to_string(&ScreenFrameEventWire {
+            event: "screen_frame",
+            seq: 11,
+            ts: 1234,
+            data: &frame,
+        })
+        .unwrap();
+        // Byte-level layouts differ only in JSON object key order (the old
+        // `to_value` path round-tripped through a sorted BTreeMap) — the
+        // decoded value must be identical for every consumer.
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&compact).unwrap(),
+            serde_json::to_value(&legacy).unwrap(),
+            "compact encoding must be semantically identical to the RpcEvent shape"
+        );
+    }
+
+    /// F5-11:入站 `CtlRequest` 不再被静默丢弃——回 `CtlResponse`
+    /// not_implemented 错误帧,让对端的 `recv_timeout` 立即失败。
+    #[test]
+    fn inbound_ctl_request_answers_not_implemented() {
+        let state = bare_state();
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let (cmd_tx, cmd_rx) = mpsc::sync_channel::<TunnelFrame>(8);
+        let mut stage = SshStage::Serving;
+        let pong = AtomicU64::new(0);
+        handle_ssh_tunnel_frame(
+            &mut guard,
+            "ssh:gpu-01",
+            &cmd_tx,
+            &pong,
+            &mut stage,
+            TunnelFrame::CtlRequest(RpcRequest {
+                id: 55,
+                method: "pane.list".into(),
+                params: serde_json::json!({}),
+            }),
+        );
+        drop(guard);
+        match cmd_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("ctl response")
+        {
+            TunnelFrame::CtlResponse(resp) => {
+                assert_eq!(resp.id, 55);
+                assert!(!resp.ok);
+                assert_eq!(
+                    resp.error.as_ref().map(|e| e.code.as_str()),
+                    Some(err_code::NOT_IMPLEMENTED)
+                );
+            }
+            other => panic!("expected CtlResponse, got {other:?}"),
+        }
+    }
+
+    /// F5-11:`is_focused`/`is_active` 来自 GUI 焦点信号(ClearAttention),
+    /// 非恒 false;聚焦被清除(pane 关闭)后回落 false。
+    #[test]
+    fn pane_info_reflects_focus_state() {
+        let state = bare_state();
+        let (pane_id, _writer) = spawn_local_test_pane(&state);
+        let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.set_focused_pane(pane_id);
+        let info = guard.panes.get(&pane_id).expect("pane").info();
+        assert!(info.is_focused, "focused pane reports is_focused=true");
+        assert!(info.is_active, "focused pane reports is_active=true");
+        // Another pane becomes focused → the first one flips back to false.
+        let (session, _r) = PtySession::spawn(default_shell_command(), 40, 10).expect("spawn");
+        let other = ManagedPane {
+            id: 2,
+            domain_id: "local".into(),
+            domain_kind: MicaDomainKind::Local,
+            domain_state: MicaDomainState::Connected,
+            path_style: MicaPathStyle::Windows,
+            gui_attached: false,
+            window_id: None,
+            tab_index: None,
+            workspace_group: None,
+            owner: MicaPaneOwner::User,
+            metadata: BTreeMap::new(),
+            pid: session.child_pid(),
+            cwd: None,
+            host_mapped_cwd: None,
+            title: "t".into(),
+            custom_title: None,
+            prompt_state: PromptState::Unknown,
+            last_exit_code: None,
+            exited: None,
+            exited_at: None,
+            is_focused: false,
+            badge: None,
+            progress: None,
+            surface: Surface::new(ScreenSize::new(40, 10)),
+            cols: 40,
+            rows: 10,
+            replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
+            screen_rev: 1,
+            backend: PaneBackend::Local {
+                writer: session.writer_handle(),
+                session,
+            },
+        };
+        guard.panes.insert(2, other);
+        guard.set_focused_pane(2);
+        assert!(!guard.panes[&pane_id].info().is_focused);
+        assert!(guard.panes[&2].info().is_focused);
+        guard.clear_focus_if_pane(2);
+        assert!(!guard.panes[&2].info().is_focused);
+    }
+
+    /// F5-06:token 校验框架(宽松默认)——server 有 token 时,带错 token
+    /// 的 hello 一律拒绝;缺 token 在宽松模式放行、强制模式拒绝;正确 token
+    /// 放行。无 token 配置时框架不生效。
+    #[test]
+    fn hello_token_framework_lenient_default_and_enforced() {
+        // No token configured → framework inert.
+        let state = bare_state();
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.gui_hello_authorized(None));
+        assert!(guard.gui_hello_authorized(Some("whatever")));
+        drop(guard);
+
+        // Token configured, lenient default.
+        let state = bare_state();
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.auth_token = Some("secret".into());
+            guard.auth_enforced = false;
+        }
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(guard.gui_hello_authorized(None), "lenient: no token ok");
+        assert!(!guard.gui_hello_authorized(Some("wrong")));
+        assert!(guard.gui_hello_authorized(Some("secret")));
+        drop(guard);
+
+        // Enforced mode rejects tokenless handshakes too.
+        let state = bare_state();
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.auth_token = Some("secret".into());
+            guard.auth_enforced = true;
+        }
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(!guard.gui_hello_authorized(None));
+        assert!(!guard.gui_hello_authorized(Some("wrong")));
+        assert!(guard.gui_hello_authorized(Some("secret")));
     }
 }

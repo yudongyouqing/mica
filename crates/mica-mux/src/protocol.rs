@@ -299,6 +299,11 @@ pub struct HelloParams {
     pub client_version: Option<String>,
     #[serde(default)]
     pub suppress_native_toast: bool,
+    /// F5-06: per-daemon session token (written by the daemon to a
+    /// user-private file; `MuxClient` attaches it automatically). `None` is
+    /// accepted while the server runs in the default lenient mode.
+    #[serde(default)]
+    pub token: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -474,6 +479,13 @@ pub mod err_code {
     pub const INVALID_PARAMS: &str = "invalid_params";
     pub const SHUTDOWN_IN_PROGRESS: &str = "shutdown_in_progress";
     pub const GUI_NOT_ATTACHED: &str = "gui_not_attached";
+    /// F5-06: session token missing/invalid (enforced auth mode, or a
+    /// supplied-but-wrong token in any mode).
+    pub const UNAUTHORIZED: &str = "unauthorized";
+    /// F5-11: inbound tunnel `CtlRequest`s are logged and answered with this
+    /// code instead of being dropped silently (the peer's `recv_timeout`
+    /// fails fast instead of burning its full budget).
+    pub const NOT_IMPLEMENTED: &str = "not_implemented";
 }
 
 /// Unix epoch milliseconds helper for event timestamps.

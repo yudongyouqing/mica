@@ -791,3 +791,140 @@ fn ssh_mux_set_title_and_badge_forward_to_remote_daemon() {
     local.shutdown();
     remote.shutdown();
 }
+
+/// F5-04: ssh_mux 握手阻塞读有强制 deadline——远端 accept 后吞声(传输层
+/// 健康、进程不发 Hello 也不关流)时,握手超时把域拨回 Idle,后续 spawn
+/// 会发起新的探测。此前 connect 线程在 `read_exact` 里永久阻塞,域永远卡
+/// 死在 `Connecting`,后续 spawn 全部得到 "is still connecting"。
+#[test]
+fn wedged_remote_handshake_times_out_and_domain_recovers_to_idle() {
+    /// Test transport whose "tunnel" is a child that accepts (its stdout is
+    /// the stream) but never writes a byte and never closes it: exactly the
+    /// wedged-remote-process scenario the Phase-D watchdog exists for.
+    struct WedgedTransport {
+        calls: AtomicUsize,
+        children: Mutex<Vec<Child>>,
+    }
+
+    impl WedgedTransport {
+        fn kill_all(&self) {
+            for mut child in self.children.lock().unwrap().drain(..) {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+
+    impl Drop for WedgedTransport {
+        fn drop(&mut self) {
+            self.kill_all();
+        }
+    }
+
+    impl SshTransport for WedgedTransport {
+        fn probe_connect(&self, _alias: &str) -> io::Result<SshProbeOutcome> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            #[cfg(windows)]
+            let mut child = Command::new("cmd.exe")
+                .args(["/C", "ping -n 120 127.0.0.1 > nul"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            #[cfg(not(windows))]
+            let mut child = Command::new("/bin/sh")
+                .args(["-c", "sleep 120"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()?;
+            let reader = child.stdout.take().expect("wedged stdout");
+            let writer = child.stdin.take().expect("wedged stdin");
+            self.children.lock().unwrap().push(child);
+            Ok(SshProbeOutcome::Mux {
+                reader: Box::new(reader),
+                writer: Box::new(writer),
+            })
+        }
+
+        fn build_raw_command(
+            &self,
+            _alias: &str,
+            _cwd: Option<&str>,
+            _argv: Option<&[String]>,
+        ) -> CommandBuilder {
+            let mut c = CommandBuilder::new(if cfg!(windows) { "cmd.exe" } else { "/bin/sh" });
+            if cfg!(windows) {
+                c.args(["/C", "ping -n 2 127.0.0.1 > nul"]);
+            } else {
+                c.args(["-c", "sleep 1"]);
+            }
+            c
+        }
+    }
+
+    let transport = Arc::new(WedgedTransport {
+        calls: AtomicUsize::new(0),
+        children: Mutex::new(Vec::new()),
+    });
+    let ep = unique_endpoint("wedged-local");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(300),
+        extra_domains: vec![ssh_domain_stub("wedged")],
+        ssh_transport: Some(transport.clone() as Arc<dyn SshTransport>),
+        ssh: SshConfig {
+            reconnect_delays_ms: vec![50],
+            ping_interval_ms: 60_000,
+            ping_timeout_ms: 60_000,
+            // Short handshake budget: the test must fail fast, not hang.
+            connect_timeout_ms: 700,
+            ctl_timeout_ms: 10_000,
+        },
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("conflux", false).expect("hello").ok);
+
+    // First spawn against the wedged remote: bounded failure.
+    let spawn_params = json!({
+        "mode": "headless",
+        "domain_id": "ssh:wedged",
+        "argv": interactive_shell_argv(),
+    });
+    let started = Instant::now();
+    let first = client
+        .call("pane.spawn", spawn_params.clone(), Duration::from_secs(15))
+        .expect("first spawn attempt");
+    assert!(!first.ok, "wedged handshake must fail: {:?}", first.result);
+    assert!(
+        started.elapsed() < Duration::from_secs(10),
+        "handshake failure must arrive within the connect budget, took {:?}",
+        started.elapsed()
+    );
+
+    // Give the connect thread time to observe the timeout and abort the
+    // session back to `Idle`.
+    std::thread::sleep(Duration::from_millis(700));
+
+    // Second attempt must launch a FRESH probe (calls == 2) — proof the
+    // domain left the wedged `Connecting` state. Before the fix the connect
+    // thread stayed blocked forever and every later spawn got
+    // "is still connecting" without any new probe.
+    let second = client
+        .call("pane.spawn", spawn_params, Duration::from_secs(15))
+        .expect("second spawn attempt");
+    assert!(!second.ok);
+    assert_eq!(
+        transport.calls.load(Ordering::SeqCst),
+        2,
+        "a new probe must be launched — the domain must not stay stuck Connecting"
+    );
+
+    srv.shutdown();
+    transport.kill_all();
+}

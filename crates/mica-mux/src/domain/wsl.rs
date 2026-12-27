@@ -98,6 +98,45 @@ pub fn discover_wsl_distros() -> Vec<String> {
     Vec::new()
 }
 
+/// Discover distros and probe each one for a remote `mica-mux`, running the
+/// per-distro probes concurrently on scope threads.
+///
+/// Wall-clock cost stays bounded: one `wsl -l -q` round-trip plus one probe
+/// round-trip (≤ 2 × [`WSL_INVOCATION_TIMEOUT`] worst case), independent of
+/// distro count. Probing serially used to stall daemon startup for up to
+/// 3(N+1)s before the accept threads even ran (F6-03). Empty on any failure
+/// or on non-Windows hosts (where [`discover_wsl_distros`] is empty anyway).
+pub fn discover_wsl_distros_probed() -> Vec<(String, bool)> {
+    probe_distros_parallel(discover_wsl_distros(), probe_wsl_remote_mux)
+}
+
+/// Probe every distro concurrently (one scope thread each), preserving input
+/// order in the result. A panicked probe drops its entry — probing is
+/// best-effort by contract.
+fn probe_distros_parallel(
+    distros: Vec<String>,
+    probe: impl Fn(&str) -> bool + Send + Sync,
+) -> Vec<(String, bool)> {
+    // Share the probe across scope threads through a reference (`&P` is
+    // `Send` because `P: Sync`); each spawned closure then captures a copy.
+    let probe = &probe;
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = distros
+            .into_iter()
+            .map(|distro| {
+                scope.spawn(move || {
+                    let has_remote_mux = probe(&distro);
+                    (distro, has_remote_mux)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|handle| handle.join().ok())
+            .collect()
+    })
+}
+
 /// Run `wsl.exe <args>` with a hidden window and a bounded wait.
 /// Returns `(exit_status, stdout)` on completion within the timeout.
 #[cfg(windows)]
@@ -239,6 +278,8 @@ pub fn build_wsl_command(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::{Arc, Condvar, Mutex};
+    use std::time::{Duration, Instant};
 
     fn utf16le_bytes(s: &str, bom: bool) -> Vec<u8> {
         let mut out = Vec::new();
@@ -374,5 +415,38 @@ mod tests {
         let cmd = build_wsl_command("Ubuntu", None, Some(r"C:\Users\alice"), &BTreeMap::new(), 1);
         let argv = argv_of(&cmd);
         assert!(!argv.contains(&"--cd".to_string()));
+    }
+
+    /// F6-03: per-distro probes must run concurrently, not serially. The
+    /// probe function only reports `true` when all three probes are in flight
+    /// at once (rendezvous on a shared counter); serialized execution hits
+    /// the timeout and fails the assertion.
+    #[test]
+    fn probe_distros_parallel_runs_concurrently_and_preserves_order() {
+        let rendezvous = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let probe = move |distro: &str| {
+            let _ = distro;
+            let (count, cv) = &*rendezvous;
+            let mut n = count.lock().expect("rendezvous lock");
+            *n += 1;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while *n < 3 && Instant::now() < deadline {
+                let (next, _) = cv.wait_timeout(n, Duration::from_millis(50)).expect("wait");
+                n = next;
+            }
+            let all_in_flight = *n >= 3;
+            drop(n);
+            cv.notify_all();
+            all_in_flight
+        };
+        let out = probe_distros_parallel(vec!["a".into(), "b".into(), "c".into()], probe);
+        assert_eq!(
+            out,
+            vec![
+                ("a".to_string(), true),
+                ("b".to_string(), true),
+                ("c".to_string(), true),
+            ]
+        );
     }
 }
