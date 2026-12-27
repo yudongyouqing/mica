@@ -2,13 +2,21 @@
 //! API 形态对照 windows 0.62.2 生成绑定逐一核实(2026-09-22)。
 //!
 //! 家族链语义:按序找第一个含该字符的家族;缺家族整条跳过,全缺则 new 报错。
-//! 空白字符与全链 miss 都路由到空白 GlyphInfo,不占图集。
+//! F8-01:配置链全 miss 后走系统字体集合回退(逐家族 HasCharacter 探测,
+//! 结果按码位缓存,负结果同样缓存);系统集合也无才落可见 "?"(tofu),
+//! 链外文字(阿拉伯/希伯来/泰/谚文)不再渲染为不可见空白。
+//! F8-05:光栅化瞬时 COM 失败与"确定无字"拆分——失败不入缓存、下次查询
+//! 重试(自愈窗口),并以 5s 节流日志告警一次。
+//! F8-06:配置链存在缺失家族时,受控刷新系统字体集合(checkForUpdates=true)
+//! 后重试——运行期新装字体不再对热重载不可见;全命中路径零额外开销。
+//! 空白字符路由到空白 GlyphInfo,不占图集。
 //! 光栅化约定:NATURAL_SYMMETRIC + CLEARTYPE_3x1 纹理(每像素 3 字节),
 //! 取 R 通道作 8 位灰度 coverage(合 R8 图集);基线原点取 (0,0),
 //! 字形 bounds 按基线相对解读,offset_px = ascent + bounds.top。
 //! 注意纹理类型必须匹配渲染模式——ALIASED_1x1 在 NATURAL 系下 bounds 恒空。
 
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES,
@@ -19,13 +27,14 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_MEASURING_MODE_NATURAL, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_SCRIPT_ANALYSIS,
     DWRITE_SCRIPT_SHAPES, DWRITE_SHAPING_GLYPH_PROPERTIES, DWRITE_SHAPING_TEXT_PROPERTIES,
     DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_TYPOGRAPHIC_FEATURES, DWriteCreateFactory, IDWriteFactory,
-    IDWriteFactory4, IDWriteFont, IDWriteFontCollection, IDWriteFontFace, IDWriteTextAnalyzer,
+    IDWriteFactory4, IDWriteFont, IDWriteFontCollection, IDWriteFontFace, IDWriteFontFamily,
+    IDWriteTextAnalyzer,
 };
 use windows::core::{BOOL, HSTRING, Interface};
 use windows_numerics::Vector2;
 
 use super::GlyphStyle;
-use super::atlas::{GlyphAtlas, GlyphBitmap, GlyphFormat};
+use super::atlas::GlyphAtlas;
 use super::metrics::FontMetrics;
 use super::router::{BoundedCache, ClusterLayout, GlyphInfo, GlyphRouter};
 
@@ -118,6 +127,16 @@ pub struct DwriteRouter {
     /// 光栅化复用缓冲(ClearType 3x1 + R8 coverage):消除每次冷字形光栅化的 3 次堆分配。
     raster_raw: Vec<u8>,
     raster_cov: Vec<u8>,
+    /// F8-01 系统级字形回退:构造期集合(可能已经 F8-06 受控刷新)+ 已解析
+    /// 回退家族池(Arc:池增长不移移地址)+ 码位映射(负结果同样缓存)。
+    fallback_collection: IDWriteFontCollection,
+    fallback_pool: Vec<std::sync::Arc<FamilyFaces>>,
+    fallback_map: BoundedCache<char, Option<u16>>,
+    /// F8-05:光栅化瞬时失败日志节流标记(5s 窗口)。
+    last_raster_failure_log: Option<std::time::Instant>,
+    /// F8-05 行为锁注入点(仅测试构建):置 true 时下一次 rasterize 返回 Failed。
+    #[cfg(test)]
+    test_fail_next_rasterize: bool,
 }
 
 /// 缓存键的样式位:bold=bit0,italic=bit1。
@@ -134,6 +153,18 @@ fn blank_glyph() -> GlyphInfo {
     }
 }
 
+/// `rasterize` 的三态结果(F8-01/F8-05 语义拆分;此前全部失败汇入同一
+/// `None` → blank 且恒缓存,瞬时 COM 故障即永久不可见):
+/// - `Glyph`:成功(含空白字符/空墨字形 → blank,均语义正确,可缓存)
+/// - `Missing`:配置链 + 系统集合均无此字(确定事实)→ route 以可见
+///   "?"(replacement)缓存兜底,不再静默空白
+/// - `Failed`:COM 瞬时失败 → route 不缓存、下次查询重试,本帧 "?" 可见兜底
+enum RasterOutcome {
+    Glyph(GlyphInfo),
+    Missing,
+    Failed,
+}
+
 /// 码点 → glyph index(0 = .notdef)。原始指针形签名(0.62 无 GetGlyphIndicesW)。
 fn glyph_index_for(face: &IDWriteFontFace, ch: char) -> anyhow::Result<u16> {
     let code = [ch as u32];
@@ -143,10 +174,111 @@ fn glyph_index_for(face: &IDWriteFontFace, ch: char) -> anyhow::Result<u16> {
     Ok(idx[0])
 }
 
-/// 已缓存 face → 非零字形索引;.notdef 与 COM 失败都归 None(供 plain 面回退)。
-fn cached_face_with_glyph(face: &IDWriteFontFace, ch: char) -> Option<(IDWriteFontFace, u16)> {
-    let glyph = glyph_index_for(face, ch).ok()?;
-    (glyph != 0).then(|| (face.clone(), glyph))
+/// 家族解析结果:(命中的 (name, index) 列表, 缺失名列表)。
+type FamilyResolution = (Vec<(String, u32)>, Vec<String>);
+
+/// 按名解析集合中的家族下标:命中的 (name, index) 与缺失名分开返回。
+fn resolve_family_indexes(
+    collection: &IDWriteFontCollection,
+    families: &[&str],
+) -> anyhow::Result<FamilyResolution> {
+    let mut hits = Vec::new();
+    let mut misses = Vec::new();
+    for name in families {
+        let wide: HSTRING = (*name).into();
+        let mut index = 0u32;
+        let mut exists = BOOL::default();
+        // SAFETY: index/exists 出参由本侧持有
+        unsafe { collection.FindFamilyName(&wide, &mut index, &mut exists)? };
+        if exists.as_bool() {
+            hits.push(((*name).to_string(), index));
+        } else {
+            misses.push((*name).to_string());
+        }
+    }
+    Ok((hits, misses))
+}
+
+/// F8-06 节流:进程级"上次系统集合刷新"时刻(unix 毫秒)。
+fn collection_refresh_marker() -> &'static AtomicU64 {
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    &LAST
+}
+/// 刷新最小间隔:装字体→改配置的用户操作间隔远大于此,而热重载可能
+/// 连续触发——刷新是增量检查但仍有注册表 IO,必须节流防风暴。
+const COLLECTION_REFRESH_MIN_INTERVAL_MS: u64 = 3000;
+
+/// F8-06:系统字体集合是进程级快照(SHARED factory + checkForUpdates=false),
+/// 运行期新装的字体对热重载不可见,直到进程重启。家族链存在缺失名时
+/// (最高频场景即"装完字体立刻启用"),用 checkForUpdates=true 做一次
+/// 受控增量刷新;进程级节流,启动全命中路径零额外开销。
+/// 返回 Some = 调用方应按新集合**全量重解析**(刷新后家族索引可能位移)。
+fn refresh_collection_if_missed(
+    factory: &IDWriteFactory,
+    misses: &[String],
+) -> Option<IDWriteFontCollection> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let last = collection_refresh_marker().load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < COLLECTION_REFRESH_MIN_INTERVAL_MS {
+        return None;
+    }
+    collection_refresh_marker().store(now.max(1), Ordering::Relaxed);
+    let mut collection: Option<IDWriteFontCollection> = None;
+    // SAFETY: 出参由本侧 Option 承接;checkForUpdates=true 增量检查运行期新装字体
+    if unsafe { factory.GetSystemFontCollection(&mut collection, true) }.is_err() {
+        return None;
+    }
+    let refreshed = collection?;
+    eprintln!("Mica: system font collection refreshed (missed families: {misses:?})");
+    Some(refreshed)
+}
+
+/// 从集合中的家族解析四态面(plain/bold/italic/bold_italic)与家族度量。
+/// `new_internal` 与 F8-01 系统回退池共用;返回 (faces, 家族度量)。
+fn family_faces_from(
+    family: &IDWriteFontFamily,
+    name: String,
+    normal_weight: DWRITE_FONT_WEIGHT,
+    is_ui: bool,
+) -> anyhow::Result<(FamilyFaces, DWRITE_FONT_METRICS)> {
+    let pick = |weight: DWRITE_FONT_WEIGHT, style: DWRITE_FONT_STYLE| unsafe {
+        family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style)
+    };
+    let plain = pick(normal_weight, DWRITE_FONT_STYLE_NORMAL)?;
+    let bold = pick(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL)?;
+    // SAFETY: IDWriteFont::CreateFontFace 无额外前提;构造期缓存避免热路径重复建 COM 对象
+    let plain_face = unsafe { plain.CreateFontFace()? };
+    let bold_face = unsafe { bold.CreateFontFace()? };
+    // UI 顶栏仅使用常规/粗体(活跃标签),跳过 italic/bold_italic COM 字体面创建
+    let (italic_face, bold_italic_face) = if is_ui {
+        (plain_face.clone(), bold_face.clone())
+    } else {
+        let italic = pick(normal_weight, DWRITE_FONT_STYLE_ITALIC)?;
+        let bold_italic = pick(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC)?;
+        unsafe { (italic.CreateFontFace()?, bold_italic.CreateFontFace()?) }
+    };
+    let mut dm = DWRITE_FONT_METRICS::default();
+    // SAFETY: GetMetrics 无 Result,只填充本侧结构体
+    unsafe { plain.GetMetrics(&mut dm) };
+    // 等宽判定用的 'M' advance(design units)
+    let m_idx = [glyph_index_for(&plain_face, 'M')?];
+    let mut gm = [DWRITE_GLYPH_METRICS::default()];
+    // SAFETY: 一组度量出参,计数 1
+    unsafe { plain_face.GetDesignGlyphMetrics(m_idx.as_ptr(), 1, gm.as_mut_ptr(), false)? };
+    let faces = FamilyFaces {
+        name,
+        plain,
+        plain_face,
+        bold_face,
+        italic_face,
+        bold_italic_face,
+        design_units_per_em: dm.designUnitsPerEm.max(1),
+        max_advance_du: gm[0].advanceWidth,
+    };
+    Ok((faces, dm))
 }
 
 impl DwriteRouter {
@@ -160,20 +292,24 @@ impl DwriteRouter {
         let mut collection: Option<IDWriteFontCollection> = None;
         // SAFETY: 出参由本侧 Option 承接;checkForUpdates=false 免重扫系统字体注册表
         unsafe { factory.GetSystemFontCollection(&mut collection, false)? };
-        let collection = collection.ok_or_else(|| anyhow::anyhow!("no system font collection"))?;
+        let mut collection =
+            collection.ok_or_else(|| anyhow::anyhow!("no system font collection"))?;
 
         let em_size_dip = font_size_pt * 96.0 / 72.0;
+        // F8-06:快照集合首遍解析(全命中零额外开销);有缺失家族才受控
+        // 刷新重试——运行期新装字体不再因集合快照陈旧而静默丢链。
+        let (mut hits, misses) = resolve_family_indexes(&collection, families)?;
+        if !misses.is_empty()
+            && let Some(refreshed) = refresh_collection_if_missed(&factory, &misses)
+        {
+            // 刷新后家族索引可能整体位移:全部名字按新集合重解析
+            collection = refreshed;
+            let (rehits, _) = resolve_family_indexes(&collection, families)?;
+            hits = rehits;
+        }
         let mut names = Vec::new();
         let mut metrics = None;
-        for name in families {
-            let wide: HSTRING = (*name).into();
-            let mut index = 0u32;
-            let mut exists = BOOL::default();
-            // SAFETY: index/exists 出参由本侧持有
-            unsafe { collection.FindFamilyName(&wide, &mut index, &mut exists)? };
-            if !exists.as_bool() {
-                continue;
-            }
+        for (name, index) in hits {
             if metrics.is_none() {
                 // SAFETY: index 来自 FindFamilyName 的成功探测
                 let family = unsafe { collection.GetFontFamily(index)? };
@@ -201,7 +337,7 @@ impl DwriteRouter {
                     gm[0].advanceWidth,
                 ));
             }
-            names.push((*name).to_string());
+            names.push(name);
         }
         let metrics =
             metrics.ok_or_else(|| anyhow::anyhow!("no font family resolved from {families:?}"))?;
@@ -276,58 +412,29 @@ impl DwriteRouter {
         let mut collection: Option<IDWriteFontCollection> = None;
         // SAFETY: 出参由本侧 Option 承接;checkForUpdates=false 免每次新建标签/分屏重扫系统字体注册表
         unsafe { factory.GetSystemFontCollection(&mut collection, false)? };
-        let collection = collection.ok_or_else(|| anyhow::anyhow!("no system font collection"))?;
+        let mut collection =
+            collection.ok_or_else(|| anyhow::anyhow!("no system font collection"))?;
 
         let em_size_dip = font_size_pt * 96.0 / 72.0;
+        // F8-06:快照集合首遍解析(全命中零额外开销,新建标签/分屏不重扫);
+        // 有缺失家族才受控刷新重试——热重载"装完字体立刻启用"不再失效。
+        let (mut hits, misses) = resolve_family_indexes(&collection, families)?;
+        if !misses.is_empty()
+            && let Some(refreshed) = refresh_collection_if_missed(&factory, &misses)
+        {
+            // 刷新后家族索引可能整体位移:全部名字按新集合重解析
+            collection = refreshed;
+            let (rehits, _) = resolve_family_indexes(&collection, families)?;
+            hits = rehits;
+        }
         let mut resolved = Vec::new();
         let mut head_dm = None;
-        for name in families {
-            let wide: HSTRING = (*name).into();
-            let mut index = 0u32;
-            let mut exists = BOOL::default();
-            // SAFETY: index/exists 出参由本侧持有
-            unsafe { collection.FindFamilyName(&wide, &mut index, &mut exists)? };
-            if !exists.as_bool() {
-                continue; // 回退链语义:家族缺失就跳过
-            }
+        for (name, index) in hits {
             // SAFETY: index 来自 FindFamilyName 的成功探测
             let family = unsafe { collection.GetFontFamily(index)? };
-            let pick = |weight: DWRITE_FONT_WEIGHT, style: DWRITE_FONT_STYLE| unsafe {
-                family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, style)
-            };
-            let plain = pick(normal_weight, DWRITE_FONT_STYLE_NORMAL)?;
-            let bold = pick(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL)?;
-            // SAFETY: IDWriteFont::CreateFontFace 无额外前提;构造期缓存避免热路径重复建 COM 对象
-            let plain_face = unsafe { plain.CreateFontFace()? };
-            let bold_face = unsafe { bold.CreateFontFace()? };
-            // UI 顶栏仅使用常规/粗体(活跃标签),跳过 italic/bold_italic COM 字体面创建
-            let (italic_face, bold_italic_face) = if is_ui {
-                (plain_face.clone(), bold_face.clone())
-            } else {
-                let italic = pick(normal_weight, DWRITE_FONT_STYLE_ITALIC)?;
-                let bold_italic = pick(DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_ITALIC)?;
-                unsafe { (italic.CreateFontFace()?, bold_italic.CreateFontFace()?) }
-            };
-            let mut dm = DWRITE_FONT_METRICS::default();
-            // SAFETY: GetMetrics 无 Result,只填充本侧结构体
-            unsafe { plain.GetMetrics(&mut dm) };
-            // 等宽判定用的 'M' advance(design units)
-            let m_idx = [glyph_index_for(&plain_face, 'M')?];
-            let mut gm = [DWRITE_GLYPH_METRICS::default()];
-            // SAFETY: 一组度量出参,计数 1
-            unsafe { plain_face.GetDesignGlyphMetrics(m_idx.as_ptr(), 1, gm.as_mut_ptr(), false)? };
-            let max_advance_du = gm[0].advanceWidth;
+            let (faces, dm) = family_faces_from(&family, name, normal_weight, is_ui)?;
             head_dm.get_or_insert(dm); // 首个家族的度量是格子尺寸的来源
-            resolved.push(FamilyFaces {
-                name: (*name).to_string(),
-                plain,
-                plain_face,
-                bold_face,
-                italic_face,
-                bold_italic_face,
-                design_units_per_em: dm.designUnitsPerEm.max(1),
-                max_advance_du,
-            });
+            resolved.push(faces);
         }
         if resolved.is_empty() {
             anyhow::bail!("no font family resolved from {families:?}");
@@ -383,16 +490,23 @@ impl DwriteRouter {
             shape_scratch,
             raster_raw: Vec::new(),
             raster_cov: Vec::new(),
+            fallback_collection: collection,
+            fallback_pool: Vec::new(),
+            fallback_map: BoundedCache::new(64 * 1024, 2048, super::atlas::character_budget()),
+            last_raster_failure_log: None,
+            #[cfg(test)]
+            test_fail_next_rasterize: false,
         })
     }
 
-    fn replacement(&mut self) -> GlyphInfo {
-        let rect = self.atlas.borrow_mut().insert(&GlyphBitmap {
-            width: u32::MAX,
-            height: u32::MAX,
-            pixels: Vec::new(),
-            format: GlyphFormat::Coverage,
-        });
+    /// 可见 "?" 兜底字形(F8-03 重构):引用构造期钉死在图集 (0,0) 的
+    /// 3×5 replacement(见 `GlyphAtlas::seed_fallback`),**不再向图集插
+    /// "不可能位图"**——旧实现(u32::MAX 位图必然 insert 失败)每次调用
+    /// 都把整图集置 exhausted,内容一变的帧 fingerprint 变化 → version+1
+    /// 全代重置(字符/连字缓存全清 + GPU 整面重上传)= 重建风暴。单字形
+    /// 超限只是局部失败;rect UV 代内稳定,可安全缓存。
+    fn replacement(&self) -> GlyphInfo {
+        let rect = self.atlas.borrow().fallback_rect();
         GlyphInfo {
             uv: [rect.u as f32, rect.v as f32, rect.w as f32, rect.h as f32],
             size_px: [self.metrics.cell_width, self.metrics.line_height],
@@ -467,12 +581,96 @@ impl DwriteRouter {
         self.families.iter().find(|f| f.has_character(ch))
     }
 
-    /// 真光栅化:失败(None)由 route 落空白兜底并同样进缓存。
-    fn rasterize(&mut self, ch: char, style: GlyphStyle) -> Option<GlyphInfo> {
-        if matches!(ch, ' ' | '\u{0}') {
-            return Some(blank_glyph());
+    /// F8-01 系统级字形回退解析:配置链全 miss 的码位,先查池/负结果缓存,
+    /// 未命中才在系统字体集合上按序扫第一个含字家族。返回池下标。
+    fn resolve_system_fallback(&mut self, ch: char) -> Option<u16> {
+        if let Some(hit) = self.fallback_map.get(&ch) {
+            return *hit;
         }
-        let family = self.family_for(ch)?;
+        // 池内已有含此字的家族(同脚本连发)直接复用,免整表重扫
+        let pooled = self
+            .fallback_pool
+            .iter()
+            .position(|f| f.has_character(ch))
+            .map(|i| i as u16);
+        let resolved = pooled.or_else(|| self.scan_system_collection(ch));
+        self.fallback_map.insert(ch, resolved, 8);
+        resolved
+    }
+
+    /// 系统集合全序扫描:第一个含字家族解析四态面挂池(解析失败跳过续扫)。
+    /// 冷路径每码位只整扫一次(负结果同样进 fallback_map 缓存)。
+    fn scan_system_collection(&mut self, ch: char) -> Option<u16> {
+        // SAFETY: 常规集合枚举,count 为当前集合家族数
+        let count = unsafe { self.fallback_collection.GetFontFamilyCount() };
+        for i in 0..count {
+            // SAFETY: 常规集合枚举;i < count
+            let family = unsafe { self.fallback_collection.GetFontFamily(i) };
+            let Ok(family) = family else { continue };
+            // SAFETY: 常规字体选择探测
+            let font = unsafe {
+                family.GetFirstMatchingFont(
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    DWRITE_FONT_STRETCH_NORMAL,
+                    DWRITE_FONT_STYLE_NORMAL,
+                )
+            };
+            let Ok(font) = font else { continue };
+            let has = unsafe { font.HasCharacter(ch as u32) }.is_ok_and(|b| b.as_bool());
+            if !has {
+                continue;
+            }
+            let idx = self.fallback_pool.len() as u16;
+            let Ok((faces, _)) = family_faces_from(
+                &family,
+                format!("system#{i}"),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                false,
+            ) else {
+                continue;
+            };
+            self.fallback_pool.push(std::sync::Arc::new(faces));
+            return Some(idx);
+        }
+        None
+    }
+
+    /// F8-05:瞬时 COM 失败节流日志(与图集限额日志同款 5s 窗口)。
+    fn log_raster_failure(&mut self, ch: char) {
+        if self
+            .last_raster_failure_log
+            .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+        {
+            self.last_raster_failure_log = Some(std::time::Instant::now());
+            eprintln!(
+                "Mica: glyph rasterization failed for {ch:?} (transient COM error); not cached, will retry on next query"
+            );
+        }
+    }
+
+    /// 真光栅化。三态见 [`RasterOutcome`]——"全链+系统无字"(Missing)、
+    /// "COM 瞬时失败"(Failed)与"成功(含合法空白)"拆开,route 分别走
+    /// 可见 "?" 缓存 / 不缓存重试。
+    fn rasterize(&mut self, ch: char, style: GlyphStyle) -> RasterOutcome {
+        if matches!(ch, ' ' | '\u{0}') {
+            return RasterOutcome::Glyph(blank_glyph());
+        }
+        #[cfg(test)]
+        if std::mem::take(&mut self.test_fail_next_rasterize) {
+            return RasterOutcome::Failed;
+        }
+        // 配置链(F8-01)→ 系统集合回退:链外文字(阿拉伯/希伯来/泰/谚文)
+        // 不再不可见。系统集合也无非空字形才是 Missing。
+        let chain = self.families.iter().position(|f| f.has_character(ch));
+        let family: &FamilyFaces = match chain {
+            Some(i) => &self.families[i],
+            None => {
+                let Some(idx) = self.resolve_system_fallback(ch) else {
+                    return RasterOutcome::Missing;
+                };
+                &self.fallback_pool[idx as usize]
+            }
+        };
         // 样式面候选级联(T7):bold+italic 先专面,miss 降级保样式优先级
         // italic > bold(斜体信息比粗细更难从字形回推);再 miss 回退 plain
         let candidates: &[&IDWriteFontFace] = match (style.bold, style.italic) {
@@ -486,25 +684,39 @@ impl DwriteRouter {
             _ => &[],
         };
         let mut hit = None;
+        let mut com_failed = false;
         for f in candidates {
-            if let Some(pair) = cached_face_with_glyph(f, ch) {
-                hit = Some(pair);
-                break;
+            match glyph_index_for(f, ch) {
+                Ok(0) => {} // .notdef:该样式面缺此字,试下一候选
+                Ok(glyph) => {
+                    hit = Some(((*f).clone(), glyph));
+                    break;
+                }
+                Err(_) => com_failed = true, // 瞬时失败:记住,继续试其余候选
             }
         }
-        // 全部样式面 miss(如斜体面缺 CJK)→ 回退家族 plain 面;
-        // plain 也 miss(None)即全链空白,交 route 兜底
+        // 全部样式面 miss(如斜体面缺 CJK)→ 回退家族 plain 面;plain 也无
+        // 非零字形时:有过 COM 失败按 Failed(下次重试,不永久吞字),
+        // 否则是确定的无字事实(Missing → route 可见 "?" 兜底)
         let (face, glyph) = match hit {
             Some(pair) => pair,
-            None => cached_face_with_glyph(&family.plain_face, ch)?,
+            None => match glyph_index_for(&family.plain_face, ch) {
+                Ok(g @ 1..) => (family.plain_face.clone(), g),
+                _ if com_failed => return RasterOutcome::Failed,
+                Ok(_) => return RasterOutcome::Missing,
+                Err(_) => return RasterOutcome::Failed,
+            },
         };
 
         // 彩色路径(M2b/T3):ASCII 字形不含 COLR 彩色图层,直接跳过免 COM 失败往返;
-        // 非 ASCII 走 COLR 探测(缓存兜底)。
-        if !ch.is_ascii()
-            && let Some(info) = self.rasterize_color(&face, glyph)
-        {
-            return Some(info);
+        // 非 ASCII 走 COLR 探测(TranslateColorGlyphRun 报错 = 非彩色字形的正常
+        // 信号,回灰度;枚举/光栅中途的 COM 错误才算瞬时失败 → Failed)。
+        if !ch.is_ascii() {
+            match self.rasterize_color(&face, glyph) {
+                Ok(Some(info)) => return RasterOutcome::Glyph(info),
+                Err(()) => return RasterOutcome::Failed,
+                Ok(None) => {}
+            }
         }
 
         let em = self.em_size_dip;
@@ -540,36 +752,40 @@ impl DwriteRouter {
         // SAFETY: 无论成败先取回 face 所有权——错误路径同样不漏引用计数
         // (run 之后不再使用)
         drop(unsafe { ManuallyDrop::take(&mut run.fontFace) });
-        let analysis = analysis.ok()?;
+        let Ok(analysis) = analysis else {
+            return RasterOutcome::Failed;
+        };
 
         // SAFETY: 常规查询。纹理类型必须匹配渲染模式:NATURAL_SYMMETRIC 下
         // ALIASED_1x1 的 bounds 恒空(每字符都落空白兜底 → 全屏无墨,黑屏);
         // CLEARTYPE_3x1 每像素 3 字节,取 R 通道即 8 位灰度 coverage
-        let bounds = unsafe {
-            analysis
-                .GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1)
-                .ok()?
+        let bounds = unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1) };
+        let Ok(bounds) = bounds else {
+            return RasterOutcome::Failed;
         };
         let (w, h) = (
             (bounds.right - bounds.left).max(0),
             (bounds.bottom - bounds.top).max(0),
         );
         if w == 0 || h == 0 {
-            return Some(blank_glyph()); // 空字形(如组合符单发)不占图集
+            return RasterOutcome::Glyph(blank_glyph()); // 空字形(如组合符单发)不占图集
         }
         let (w, h) = (w as u32, h as u32);
         if !Self::raster_dimensions_ok(w, h) {
-            return Some(self.replacement());
+            // F8-03:单字形超限 = 局部事实,replacement 不触碰图集,可安全缓存
+            return RasterOutcome::Glyph(self.replacement());
         }
         let raw_len = w as usize * h as usize * 3; // 3x1:RGB 亚像素
         self.raster_raw.clear();
         self.raster_raw.resize(raw_len, 0);
         // SAFETY: 缓冲恰好 bounds 大小 × 3 字节/像素
-        unsafe {
-            analysis
-                .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut self.raster_raw)
-                .ok()?
-        };
+        if unsafe {
+            analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut self.raster_raw)
+        }
+        .is_err()
+        {
+            return RasterOutcome::Failed;
+        }
         grayscale_coverage_into(&self.raster_raw, &mut self.raster_cov);
         let rect = self
             .atlas
@@ -578,7 +794,7 @@ impl DwriteRouter {
         // 字形相对格左上:水平 = bounds.left;垂直 = ascent + bounds.top(top 为负 = 基线上方)
         // UV = 纹素坐标(2026-10-08 页追加式):shader 用 globals.atlas_size
         // 归一——高度追加不再改变既有条目的采样位置
-        Some(GlyphInfo {
+        RasterOutcome::Glyph(GlyphInfo {
             uv: [rect.u as f32, rect.v as f32, rect.w as f32, rect.h as f32],
             size_px: [w as f32, h as f32],
             offset_px: [bounds.left as f32, self.metrics.ascent + bounds.top as f32],
@@ -587,7 +803,8 @@ impl DwriteRouter {
     }
 
     /// 连字合成字形光栅化:单 glyph run(advance=总宽),灰度同款路径。
-    /// 失败兜底 blank(该连字不显示,好过崩)。
+    /// 失败兜底(F8-05):COM 瞬时错误 → 可见 "?"(replacement),不再
+    /// 静默空白;空墨字形(w==0/h==0)仍 blank,语义正确不占图集。
     fn rasterize_ligature(
         &mut self,
         face: &IDWriteFontFace,
@@ -624,11 +841,11 @@ impl DwriteRouter {
             drop(ManuallyDrop::take(&mut run.fontFace));
             let analysis = match analysis {
                 Ok(a) => a,
-                Err(_) => return blank_glyph(),
+                Err(_) => return self.replacement(),
             };
             let bounds = match analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1) {
                 Ok(b) => b,
-                Err(_) => return blank_glyph(),
+                Err(_) => return self.replacement(),
             };
             let (w, h) = (
                 (bounds.right - bounds.left).max(0),
@@ -647,7 +864,7 @@ impl DwriteRouter {
                 .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut self.raster_raw)
                 .is_err()
             {
-                return blank_glyph();
+                return self.replacement();
             }
             grayscale_coverage_into(&self.raster_raw, &mut self.raster_cov);
             let rect =
@@ -667,9 +884,17 @@ impl DwriteRouter {
     /// 枚举器(每层自带 glyphRun 子集 + runColor——调色板已被上游解析),
     /// 逐层以灰度同款 analysis 光栅出 coverage mask,再 over 合成进
     /// union 画布(非预乘存储,shader 侧 fg 白直通原色)。
-    /// 非彩色字形:TranslateColorGlyphRun 报错 → None → 回灰度。
-    fn rasterize_color(&mut self, face: &IDWriteFontFace, glyph: u16) -> Option<GlyphInfo> {
-        let factory4 = self.factory4.as_ref()?;
+    /// 返回值(F8-05 拆分):`Ok(None)` = 非彩色字形(TranslateColorGlyphRun
+    /// 报错是正常信号,回灰度);`Err(())` = COM 瞬时失败(不入缓存,重试);
+    /// `Ok(Some)` = 彩色字形成功(含超限降级为可见 "?" 的兜底)。
+    fn rasterize_color(
+        &mut self,
+        face: &IDWriteFontFace,
+        glyph: u16,
+    ) -> Result<Option<GlyphInfo>, ()> {
+        let Some(factory4) = self.factory4.as_ref() else {
+            return Ok(None);
+        };
         let glyphs = [glyph];
         let advances = [self.em_size_dip];
         let offsets = [DWRITE_GLYPH_OFFSET {
@@ -698,16 +923,18 @@ impl DwriteRouter {
             )
         };
         drop(unsafe { ManuallyDrop::take(&mut run.fontFace) });
-        let enumerator = enumerator.ok()?;
+        let Ok(enumerator) = enumerator else {
+            return Ok(None); // 非彩色字形:正常控制流
+        };
 
         // 逐层:coverage mask + 层色(层指针只在 MoveNext 前有效,即取即拷)
         let mut layers: Vec<(windows::Win32::Foundation::RECT, Vec<u8>, [f32; 4])> = Vec::new();
         loop {
-            let more = unsafe { enumerator.MoveNext().ok()? };
+            let more = unsafe { enumerator.MoveNext() }.map_err(|_| ())?;
             if !more.as_bool() {
                 break;
             }
-            let run1_ptr = unsafe { enumerator.GetCurrentRun().ok()? };
+            let run1_ptr = unsafe { enumerator.GetCurrentRun() }.map_err(|_| ())?;
             // DWRITE_GLYPH_RUN 非 Copy(ManuallyDrop 字段):按引用借,不移出;
             // runColor 是 4×f32 的 Copy 结构
             let color = unsafe { (*run1_ptr).Base.runColor };
@@ -723,12 +950,9 @@ impl DwriteRouter {
                     0.0,
                 )
             }
-            .ok()?;
-            let bounds = unsafe {
-                analysis
-                    .GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1)
-                    .ok()?
-            };
+            .map_err(|_| ())?;
+            let bounds = unsafe { analysis.GetAlphaTextureBounds(DWRITE_TEXTURE_CLEARTYPE_3x1) }
+                .map_err(|_| ())?;
             let (bw, bh) = (
                 (bounds.right - bounds.left).max(0),
                 (bounds.bottom - bounds.top).max(0),
@@ -745,19 +969,17 @@ impl DwriteRouter {
                 || layers.len() >= 64
                 || !Self::raster_dimensions_ok(bw as u32, bh as u32)
             {
-                return Some(self.replacement());
+                // F8-03:单字形超限 = 局部事实,replacement 不触碰图集
+                return Ok(Some(self.replacement()));
             }
             let mut raw = vec![0u8; (bw * bh) as usize * 3];
-            unsafe {
-                analysis
-                    .CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut raw)
-                    .ok()?
-            };
+            unsafe { analysis.CreateAlphaTexture(DWRITE_TEXTURE_CLEARTYPE_3x1, &bounds, &mut raw) }
+                .map_err(|_| ())?;
             let coverage = grayscale_coverage(&raw);
             layers.push((bounds, coverage, [color.r, color.g, color.b, color.a]));
         }
         if layers.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         // union 画布
@@ -770,7 +992,7 @@ impl DwriteRouter {
         }
         let (uw, uh) = ((u.right - u.left).max(1), (u.bottom - u.top).max(1));
         if !Self::raster_dimensions_ok(uw as u32, uh as u32) {
-            return Some(self.replacement());
+            return Ok(Some(self.replacement()));
         }
         let mut canvas = vec![0f32; (uw * uh) as usize * 4]; // 预乘 RGBA f32 合成,落盘前去预乘
         for (b, coverage, rgba) in layers {
@@ -811,14 +1033,16 @@ impl DwriteRouter {
             .borrow_mut()
             .insert_color(uw as u32, uh as u32, &pixels)
         else {
-            return Some(self.replacement());
+            // insert_color 的配额失败已在图集侧置 exhausted(真实资源耗尽);
+            // 几何超限不置 exhausted。此处只管局部兜底为可见 "?"。
+            return Ok(Some(self.replacement()));
         };
-        Some(GlyphInfo {
+        Ok(Some(GlyphInfo {
             uv: [rect.u as f32, rect.v as f32, rect.w as f32, rect.h as f32],
             size_px: [uw as f32, uh as f32],
             offset_px: [u.left as f32, self.metrics.ascent + u.top as f32],
             color: true,
-        })
+        }))
     }
 
     /// 整段 shaping 内部实现:
@@ -1061,7 +1285,18 @@ impl GlyphRouter for DwriteRouter {
             }
             return info;
         }
-        let mut info = self.rasterize(ch, style).unwrap_or_else(blank_glyph);
+        let mut info = match self.rasterize(ch, style) {
+            RasterOutcome::Glyph(info) => info,
+            // F8-01:全链 + 系统集合均无此字(确定事实)→ 可见 "?" 兜底并
+            // 缓存,不再静默空白;replacement 不触碰图集(F8-03),缓存安全。
+            RasterOutcome::Missing => self.replacement(),
+            // F8-05:瞬时 COM 失败不入缓存——下次查询重试自愈;本帧以
+            // 可见 "?" 兜底,并打节流日志告警一次。
+            RasterOutcome::Failed => {
+                self.log_raster_failure(ch);
+                return self.replacement();
+            }
+        };
         // 制表符/方块元素对齐格子(2026-10-07):字体自带的 ┌(8×14)对
         // 9.6×21.12 的格竖向差 7px——拐角接不上竖线、UI 呈"一块一块拼"
         // (用户实测 Claude Code)。终端标准技巧:把这两区字形强拉对齐
@@ -1317,14 +1552,14 @@ mod tests {
         let identity = atlas.borrow().identity();
         atlas
             .borrow_mut()
-            .insert(&super::GlyphBitmap::from_coverage(
+            .insert(&crate::font::atlas::GlyphBitmap::from_coverage(
                 500,
                 500,
                 vec![255; 500 * 500],
             ));
         atlas
             .borrow_mut()
-            .insert(&super::GlyphBitmap::from_coverage(
+            .insert(&crate::font::atlas::GlyphBitmap::from_coverage(
                 500,
                 500,
                 vec![255; 500 * 500],
@@ -1516,5 +1751,107 @@ mod tests {
                 m.line_height
             );
         }
+    }
+
+    /// F8-01:配置链外文字走系统字体集合回退,不再渲染为不可见空白。
+    /// Consolas 不含阿拉伯文/泰文/天城文/谚文;系统集合必有覆盖字体
+    /// (Arial/Leelawadee UI/Nirmala UI/Malgun Gothic 均为 Windows 标配)。
+    #[test]
+    fn out_of_chain_scripts_fall_back_to_system_fonts() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        for ch in ['ا', 'ก', 'क', '한'] {
+            let g = r.route(ch, GlyphStyle::PLAIN);
+            assert!(
+                g.size_px[0] > 0.0 && g.size_px[1] > 0.0,
+                "{ch:?} 链外文字路由到零尺寸(空白兜底泄漏,F8-01 回归)"
+            );
+            assert!(
+                g.uv != [0.0, 0.0, 3.0, 5.0],
+                "{ch:?} 命中 replacement '?':系统回退未生效"
+            );
+            // 契约:同 (char, style) 重复路由必须命中缓存同值
+            let g2 = r.route(ch, GlyphStyle::PLAIN);
+            assert_eq!(g, g2, "{ch:?} 重复路由必须同值");
+        }
+    }
+
+    /// F8-01 负路径:系统集合也无的码位(未分配区)→ 可见 "?" 兜底且
+    /// 缓存,不再静默空白;replacement 不触碰图集(exhausted/revision/version
+    /// 全不动,F8-03)。
+    #[test]
+    fn unassigned_codepoint_routes_to_visible_cached_replacement() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        let (rev0, ver0) = (r.atlas_revision(), r.atlas_version());
+        let g = r.route('\u{0378}', GlyphStyle::PLAIN); // Unicode 未分配码位
+        assert_eq!(g.uv, [0.0, 0.0, 3.0, 5.0], "未分配码位应可见 '?' 兜底");
+        assert!(g.size_px[0] > 0.0 && g.size_px[1] > 0.0);
+        let g2 = r.route('\u{0378}', GlyphStyle::PLAIN);
+        assert_eq!(g, g2, "replacement 必须缓存同值");
+        assert_eq!(r.atlas_revision(), rev0, "replacement 不得递增 revision");
+        assert_eq!(r.atlas_version(), ver0);
+        assert!(!r.atlas().exhausted());
+    }
+
+    /// F8-03:replacement 引用钉死的 3×5 可见 "?",不向图集插"不可能位图"
+    /// ——旧实现(u32::MAX 位图 insert 必败 → mark_exhausted)每次调用把
+    /// 整图集置 exhausted,内容一变的帧 fingerprint 变化即触发 version+1
+    /// 全代重置重建风暴(缓存全清 + GPU 整面重上传)。
+    #[test]
+    fn replacement_is_stable_and_never_poisons_the_atlas() {
+        let r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        let (rev0, ver0) = (r.atlas_revision(), r.atlas_version());
+        let g1 = r.replacement();
+        let g2 = r.replacement();
+        assert_eq!(g1, g2, "replacement UV 必须代内稳定(可安全缓存)");
+        assert_eq!(g1.uv, [0.0, 0.0, 3.0, 5.0]);
+        assert_eq!(g1.size_px[0], r.metrics().cell_width);
+        assert_eq!(r.atlas_revision(), rev0, "replacement 不得递增 revision");
+        assert_eq!(r.atlas_version(), ver0, "replacement 不得递增 version");
+        assert!(!r.atlas().exhausted(), "replacement 不得置 exhausted");
+        assert!(
+            r.atlas().texture().iter().any(|&v| v != 0),
+            "钉死的 fallback '?' 必须有墨"
+        );
+    }
+
+    /// F8-05:光栅化瞬时 COM 失败不得永久缓存为空白——失败帧以可见 "?"
+    /// 兜底但不入缓存(含 ascii 直映快表),下次查询重试(自愈窗口)。
+    #[test]
+    fn transient_raster_failure_is_not_cached() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        r.test_fail_next_rasterize = true;
+        let g1 = r.route('X', GlyphStyle::PLAIN);
+        assert_eq!(g1.uv, [0.0, 0.0, 3.0, 5.0], "失败帧必须可见兜底");
+        assert_eq!(r.cache.len(), 0, "失败结果不得入字符缓存");
+        assert_eq!(
+            r.ascii_cache[0]['X' as usize], None,
+            "失败结果不得入 ascii 直映快表"
+        );
+        // 重试成功后正常缓存,后续命中同值
+        let g2 = r.route('X', GlyphStyle::PLAIN);
+        assert!(g2.size_px[0] > 0.0 && g2.size_px[1] > 0.0, "重试必须自愈");
+        assert_eq!(r.cache.len(), 1);
+        let g3 = r.route('X', GlyphStyle::PLAIN);
+        assert_eq!(g2, g3);
+    }
+
+    /// F8-06:配置链含未安装家族时,受控刷新系统集合后重试——已装家族
+    /// 照常解析、未装家族跳过,不因快照集合陈旧而静默丢链或整体保旧。
+    #[test]
+    fn missing_family_triggers_collection_refresh_and_partial_resolution() {
+        let r = DwriteRouter::new(
+            12.0,
+            &[
+                "Consolas",
+                "Mica Audit Nonexistent Family",
+                "Microsoft YaHei",
+            ],
+        )
+        .expect("router must build with one missing family");
+        assert_eq!(
+            r.families_in_use(),
+            vec!["Consolas".to_string(), "Microsoft YaHei".to_string()],
+            "缺失家族跳过,已装家族全解析"
+        );
     }
 }
