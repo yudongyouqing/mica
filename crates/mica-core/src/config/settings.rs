@@ -139,7 +139,8 @@ pub struct Settings {
     /// 键位表(D15):默认 WT 兼容,`keybind` 键覆盖。
     pub keymap: Keymap,
     /// #79 修饰键重映射(`key-remap = ctrl=super`,可多条):encode 前
-    /// 转换发给 pty 的修饰;keymap 动作判定不受影响
+    /// 转换发给 pty 的修饰;keymap 动作判定不受影响。apply 是 swap 运算,
+    /// 同一条交换边只允许声明一次(重复/对偶声明报值错误,否则互相抵消)
     pub key_remap: Vec<KeyRemap>,
     /// 光标闪烁(D20):默认不闪,`cursor-blink = true` 开 500ms 定时器。
     pub cursor_blink: bool,
@@ -663,7 +664,23 @@ fn apply_pairs(
             },
             "key-remap" if value.is_empty() => settings.key_remap.clear(),
             "key-remap" => match KeyRemap::parse_pair(&value) {
-                Some(r) => settings.key_remap.push(r),
+                Some(r) => {
+                    // F3-01:apply 是 swap(对合)运算,重复声明同一条交换边
+                    // 会互相抵消且此前零提示——精确重复(同源位)、对偶镜像
+                    // (`ctrl=super` + `super=ctrl`)均报值错误,不再静默失效;
+                    // 别名(control/super/cmd…)归一化后同样参与判定
+                    let duplicated = settings
+                        .key_remap
+                        .iter()
+                        .any(|old| old.from == r.from || (old.from == r.to && old.to == r.from));
+                    if duplicated {
+                        err.values.push(format!(
+                            "key-remap 重复声明同一条 swap(重复/对偶会互相抵消),得 `{value}`"
+                        ));
+                    } else {
+                        settings.key_remap.push(r);
+                    }
+                }
                 None => err.values.push(format!(
                     "key-remap 应为 <修饰>=<修饰>(如 ctrl=super),得 `{value}`"
                 )),
@@ -1417,5 +1434,48 @@ strip-new-tab-animation-duration = 250
         ] {
             assert!(resolve(bad).is_err(), "{bad} should fail validation");
         }
+    }
+
+    /// F3-01:key-remap 的 apply 是 swap(对合)运算,同一源修饰位两条
+    /// 互相抵消(精确重复/对偶声明均归零)——报值错误,不再静默失效;
+    /// 别名(control/super/cmd…)归一化后同源位同样算重复
+    #[test]
+    fn key_remap_duplicate_source_mod_is_value_error() {
+        // 单条、不同源位组合照常生效
+        let s = resolve("key-remap = ctrl=super\nkey-remap = alt=ctrl\n").unwrap();
+        assert_eq!(s.key_remap.len(), 2);
+        // 精确重复
+        let err = resolve("key-remap = ctrl=super\nkey-remap = ctrl=super\n").unwrap_err();
+        assert!(
+            err.values
+                .iter()
+                .any(|v| v.contains("key-remap") && v.contains("重复")),
+            "重复条目应报冲突,得 {err:?}"
+        );
+        // 对偶声明(ctrl=super + super=ctrl)swap 对两位置对称,同样抵消
+        assert!(resolve("key-remap = ctrl=super\nkey-remap = super=ctrl\n").is_err());
+        // 别名同源(control → Ctrl)也算重复
+        assert!(resolve("key-remap = ctrl=super\nkey-remap = control=alt\n").is_err());
+        // 空值 clear 清表后重新声明不算重复
+        assert!(resolve("key-remap = ctrl=super\nkey-remap =\nkey-remap = ctrl=super\n").is_ok());
+    }
+
+    /// F3-02:palette 值内空格(`palette = 0 = #…`)不再判值错误——
+    /// 单键空格风格问题不得放大为整份用户配置启动时回退出厂默认
+    #[test]
+    fn palette_spaced_pair_is_not_a_value_error() {
+        let s = resolve("palette = 0 = #ff5555\n").unwrap();
+        assert_eq!(
+            (
+                s.palette.colors[0].r,
+                s.palette.colors[0].g,
+                s.palette.colors[0].b
+            ),
+            (0xff, 0x55, 0x55)
+        );
+        // 真非法值仍报错:索引越界、色值内部空格、非十六进制位
+        assert!(resolve("palette = 16 = #ff5555\n").is_err());
+        assert!(resolve("palette = 0 = #ff 5555\n").is_err());
+        assert!(resolve("palette = 0 = #ff55zz\n").is_err());
     }
 }

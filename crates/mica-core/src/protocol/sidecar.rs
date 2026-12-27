@@ -291,6 +291,11 @@ const OSC777_START: &[u8] = b"\x1b]777;";
 /// 终结符 h/l 在下一块),续到下块再判。
 const CSI_CARRY: [&[u8]; 2] = [b"\x1b[?2026h", b"\x1b[?2026l"];
 
+/// open_seq 深喂的饱和预算(F2-10)= vte `MAX_OSC_RAW`:待决 OSC 累计
+/// 深喂超过该值后,osc_raw 已满、后续内容无论喂否都被截断——纯文本洪流
+/// 块改为快筛跳过,终止符到达块再照常收口。
+const OPEN_SEQ_FEED_BUDGET: usize = 1024;
+
 /// 增量扫描器(前缀快筛 + 深跑 vte)。一个实例服务整个会话生命周期。
 pub struct SidecarParser {
     parser: alacritty_terminal::vte::Parser,
@@ -299,6 +304,8 @@ pub struct SidecarParser {
     /// 候选 OSC(133/7)已开未闭:参数/终止符还在路上,整块深跑直至
     /// BEL/ST(T07:OSC 7 与 133 同待遇——旧实现 7 拆块即丢事件)。
     open_seq: bool,
+    /// open_seq 期间的累计深喂字节数(饱和判定,见 `OPEN_SEQ_FEED_BUDGET`)。
+    open_seq_fed: usize,
 }
 
 impl Default for SidecarParser {
@@ -307,6 +314,7 @@ impl Default for SidecarParser {
             parser: alacritty_terminal::vte::Parser::new(),
             carry: Vec::new(),
             open_seq: false,
+            open_seq_fed: 0,
         }
     }
 }
@@ -363,12 +371,21 @@ impl SidecarParser {
             // 事件会并入下一候选的段而错位(切点矩阵实证)。先定位本块
             // 内的终止符(可能就是首字节),在它处收口第一段
             let pend = pending_terminator(input);
+            // 快筛降级(F2-10):终止符不在本块且 osc_raw 已饱和时不再
+            // 整块深喂——超过 vte MAX_OSC_RAW(1024)的 OSC 内容本就被
+            // 截断,深喂只剩双解析成本。状态机停在 OscString,终止符
+            // 到达块照常收口(事件与偏移不变)
+            if pend.is_none() && self.open_seq_fed >= OPEN_SEQ_FEED_BUDGET {
+                return events;
+            }
             let still_open = self.deep_run(input, 0, 0, true, pend, &mut events);
             if still_open {
                 self.open_seq = true;
                 self.carry.clear(); // 序列字节已被 parser 消费,不得重喂
+                self.open_seq_fed = self.open_seq_fed.saturating_add(input.len());
             } else {
                 self.open_seq = false;
+                self.open_seq_fed = 0;
                 self.update_carry(input);
             }
             for ev in &mut events.events {
@@ -495,7 +512,14 @@ impl SidecarParser {
             if truncated {
                 break; // 块尾截断形:后面不会再有完整起点
             }
-            scan = end.max(s + 1);
+            // 裸 ESC 终止 OSC(终点前一字节即 ESC):vte 已在 ESC 处收口
+            // 并转入 Escape 态,该 ESC 同时是新序列的起点——候选扫描退回
+            // ESC 重判(F2-06:跟随字节续喂,不再整段吞掉)
+            scan = if window[end - 1] == 0x1b {
+                end - 1
+            } else {
+                end.max(s + 1)
+            };
         }
         still_open
     }
@@ -547,15 +571,18 @@ fn find_esc(bytes: &[u8]) -> Option<usize> {
 }
 
 /// 待决 OSC 在本块内的终止符(排他下标;含首扫描——终止符可能就是
-/// 块首字节)。None = 本块仍未闭合。
+/// 块首字节)。None = 本块仍未闭合。ESC 只在后随 `\`(ST)时消费两字节;
+/// 裸 ESC(后随非 `\` 或块尾)不消费——该 ESC 交回候选循环重判,vte
+/// 在此收口待决 OSC(F2-06:旧实现无条件 +2,吞掉后续序列头两字节)。
 fn pending_terminator(input: &[u8]) -> Option<usize> {
-    input.iter().position(|&b| b == 0x07 || b == 0x1b).map(|k| {
-        if input[k] == 0x07 {
-            k + 1
-        } else {
-            (k + 2).min(input.len())
-        }
-    })
+    input
+        .iter()
+        .position(|&b| b == 0x07 || b == 0x1b)
+        .map(|k| match input[k] {
+            0x07 => k + 1,
+            0x1b if input.get(k + 1) == Some(&b'\\') => k + 2,
+            _ => k,
+        })
 }
 
 /// 判定以 `ESC(0x1b)` 开头的切片是否为候选前缀或其块尾截断形。
@@ -612,7 +639,10 @@ fn classify_candidate(tail: &[u8]) -> (bool, bool) {
 }
 
 /// 序列终点(排他下标)与"是否未闭合的完整候选 OSC":
-/// CSI 2026 固定 8B(h/l 紧随 needle);OSC 找 BEL(0x07,+1) 或 ST 前导 ESC(+2);
+/// CSI 2026 固定 8B(h/l 紧随 needle);OSC 找 BEL(0x07,+1) 或 ST 的
+/// ESC(+2);裸 ESC(后随非 `\` 或块尾)终点停在 ESC 之后一字节——该
+/// ESC 已喂入(vte 在此收口 OSC 并转 Escape 态),其跟随字节交回候选
+/// 循环重判(F2-06:旧实现无条件 +2,吞掉后续序列头两字节)。
 /// 未闭合返回 `(window.len(), is_full_osc)`(截断前缀交给 `carry`,不置 `open_seq`)。
 fn seq_end_info(window: &[u8], start: usize) -> (usize, bool) {
     let tail = &window[start..];
@@ -628,8 +658,12 @@ fn seq_end_info(window: &[u8], start: usize) -> (usize, bool) {
             return ((start + k + 1).min(window.len()), false);
         }
         if b == 0x1b {
-            // ESC \(ST)——含转义符本体;ESC 恰为块尾时钳到块尾
-            return ((start + k + 2).min(window.len()), false);
+            if tail.get(k + 1) == Some(&b'\\') {
+                // ESC \(ST)——含转义符本体
+                return ((start + k + 2).min(window.len()), false);
+            }
+            // 裸 ESC:喂到 ESC 为止(OSC 已收口);跟随字节留给候选循环
+            return ((start + k + 1).min(window.len()), false);
         }
     }
     (window.len(), is_full_osc)
@@ -935,6 +969,78 @@ mod tests {
         // 完整 needle 落在块尾,终结符 h 在下一块
         assert_eq!(p.scan(b"\x1b[?2026"), SidecarEvents::default());
         assert_eq!(kinds(&p.scan(b"h")), vec![SidecarEvent::SyncBegin]);
+    }
+
+    /// F2-06:OSC 以裸 ESC 终止(后随非 `\`)——ESC 处收口本 OSC,其
+    /// 跟随字节交回候选循环续判:后续候选序列不再被吞,parser 不滞留。
+    #[test]
+    fn osc_bare_esc_terminator_keeps_following_candidate() {
+        // 整块:Mark@8(ESC 排他终点),SyncBegin@15(旧实现被吞)
+        let e = scan(b"\x1b]133;A\x1b[?2026h");
+        assert_eq!(
+            kinds(&e),
+            vec![
+                SidecarEvent::Mark(ShellMark::PromptStart),
+                SidecarEvent::SyncBegin,
+            ]
+        );
+        assert_eq!(
+            e.events.iter().map(|le| le.offset).collect::<Vec<_>>(),
+            vec![8, 15]
+        );
+        // 收口后 parser 不滞留:普通 SGR 不产事件
+        assert_eq!(scan(b"\x1b[31mred\x1b[m"), SidecarEvents::default());
+
+        // 分块形态:OSC 开在块 1,裸 ESC + CSI 在块 2(pending_terminator
+        // 不消费裸 ESC,该 ESC 由候选循环重判并一并收口)
+        let mut p = SidecarParser::new();
+        assert_eq!(p.scan(b"\x1b]133;A"), SidecarEvents::default());
+        let e2 = p.scan(b"\x1b[?2026h");
+        assert_eq!(
+            kinds(&e2),
+            vec![
+                SidecarEvent::Mark(ShellMark::PromptStart),
+                SidecarEvent::SyncBegin,
+            ]
+        );
+        assert_eq!(
+            e2.events.iter().map(|le| le.offset).collect::<Vec<_>>(),
+            vec![8, 8]
+        );
+
+        // 裸 ESC 后随非候选 ESC 序列:本 OSC 照常收口,不悬挂
+        let e3 = scan(b"\x1b]133;A\x1bXtail");
+        assert_eq!(kinds(&e3), vec![SidecarEvent::Mark(ShellMark::PromptStart)]);
+        assert_eq!(e3.events[0].offset, 8);
+
+        // 逐字节切分事件序一致
+        let input = b"\x1b]133;A\x1b[?2026h";
+        let mut p = SidecarParser::new();
+        let mut got = Vec::new();
+        for b in input.iter() {
+            got.extend(kinds(&p.scan(&[*b])));
+        }
+        assert_eq!(got, kinds(&scan(input)), "逐字节与整块事件序一致");
+    }
+
+    /// F2-10:open_seq 深喂饱和(vte osc_raw 1024 上限)后纯文本块不再
+    /// 整块深喂;终止符到达块照常收口,事件与偏移不变,收口后快筛恢复。
+    #[test]
+    fn open_osc_saturated_feed_skips_but_keeps_events() {
+        let mut p = SidecarParser::new();
+        // OSC 开而未闭(头部参数已喂)
+        assert_eq!(p.scan(b"\x1b]133;A;cwd=/tmp"), SidecarEvents::default());
+        // 饱和后的纯文本洪流块(无 BEL/ESC):不深喂、不产事件
+        let blob = vec![b'x'; 4096];
+        assert_eq!(p.scan(&blob), SidecarEvents::default());
+        assert_eq!(p.scan(&blob), SidecarEvents::default());
+        // 终止符到达:Mark 照常,offset 指向 BEL 之后
+        let e = p.scan(b"\x07tail");
+        assert_eq!(kinds(&e), vec![SidecarEvent::Mark(ShellMark::PromptStart)]);
+        assert_eq!(e.events[0].offset, 1);
+        // 收口后快筛恢复
+        assert_eq!(p.scan(b"\x1b[31mred\x1b[m"), SidecarEvents::default());
+        assert_eq!(kinds(&p.scan(b"\x1b[?2026l")), vec![SidecarEvent::SyncEnd]);
     }
 
     #[test]

@@ -265,6 +265,153 @@ pub struct Surface {
     /// 活动选区的端点(begin/update 时记录;extend_edge 用其列——上游
     /// region 私有且 to_range 给的是排序 span,分不出端点在哪侧)。
     sel_end: Point,
+    /// 滚动序列扫描器(F1-02):与主 parser 同源同序逐字节推进,跨 feed
+    /// 持久——为 `advance_tracked` 提供"本段字节至多推入多少行历史"的
+    /// 保守上界(含跨块半截序列的归属)。
+    scroll_scan: ScrollScan,
+}
+
+/// vte 派生状态子集(F1-02):只镜像与"推入 scrollback 历史"相关的
+/// 状态转移。与上游 vte-0.15 状态机逐字节对齐——扫描器与解析器消费
+/// 同一字节流,故状态永不失同步。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum ScanState {
+    #[default]
+    Ground,
+    /// ESC 已到:等 final(或 `[` → Csi / 字符串引导 → Str)
+    Esc,
+    /// ESC + 中间字节(0x20-0x2F):此后 final 需空 intermediates 才可能是
+    /// IND/NEL,故不再计数
+    EscIntermediate,
+    /// CSI 序列内(`\x1b[`)
+    Csi,
+    /// OSC/DCS/SOS/PM/APC 字符串体:内容不进 dispatch,C0 不执行
+    Str,
+}
+
+/// F1-02:滚动类控制序列的"推行上界"扫描器。
+///
+/// 背景:`advance_tracked` 需要知道一段字节至多能把多少行推入 scrollback
+/// 历史的上界,用于快路径准入与慢路径 headroom。修前只数 `\n` + 折行,
+/// 漏计显式滚动序列;历史触顶时上游 `grid::increase_scroll_limit` 静默钳位
+/// (无通知/无计数),evicted_lines 少计 → `monotonic_epoch()` 停滞 →
+/// marks/图像放置的行号换算永久漂移且不可自愈。
+///
+/// 覆盖的推行机制(与 vte-0.15 ansi.rs dispatch 表 + alacritty_terminal
+/// -0.26 term 实现一一核对):
+/// - C0 LF/VT/FF → `linefeed`(execute;Esc/Csi 态内同样 execute,1 行/字节)
+/// - ESC D(IND)/ ESC E(NEL)→ `linefeed`(1 行,2 字节)
+/// - CSI S(SU):`min(首参数, 屏高)` 行(scroll_up_relative 钳到 region 高)
+/// - CSI M(DL):光标在滚动区顶时同样经 `scroll_up_relative` 推历史
+/// - CSI b(REP):重复打印首参数个字符,折行 ≤ 参数/列数 + 1 行
+///
+/// 其余机制(IL/RI/SD/CR/HT/CUP 等只挪光标不推历史)不计数。带前缀
+/// (`CSI ? 1 S`)或中间字节的序列在上游要求空 intermediates 才触发滚动,
+/// 不计数。参数饱和于 u16::MAX(与 vte `action_paramnext` 同款)。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+struct ScrollScan {
+    state: ScanState,
+    /// CSI 首参数累计(饱和于 u16::MAX)
+    csi_param: u32,
+    /// 首参数已被分隔符(`;` / `:`)终结
+    param_frozen: bool,
+    /// CSI 只含纯参数(无 `<=>?` 前缀与中间字节)
+    plain: bool,
+}
+
+impl ScrollScan {
+    /// 推进扫描器(必须与解析器喂入同段同序),返回本段字节的
+    /// "推入 scrollback 历史行数"上界。`screen_lines` 钳 SU/DL 上界,
+    /// `cols` 决定 REP 的折行密度。
+    fn push(&mut self, slice: &[u8], screen_lines: usize, cols: usize) -> u64 {
+        let mut pushed: u64 = 0;
+        for &b in slice {
+            match self.state {
+                ScanState::Ground => match b {
+                    0x0A..=0x0C => pushed += 1,
+                    0x1B => self.state = ScanState::Esc,
+                    _ => {}
+                },
+                ScanState::Esc => match b {
+                    // IND / NEL(vte esc_dispatch 空 intermediates 分支)
+                    b'D' | b'E' => {
+                        pushed += 1;
+                        self.state = ScanState::Ground;
+                    }
+                    b'[' => {
+                        self.state = ScanState::Csi;
+                        self.csi_param = 0;
+                        self.param_frozen = false;
+                        self.plain = true;
+                    }
+                    // OSC / DCS / SOS / PM / APC 字符串引导
+                    b']' | b'P' | b'X' | b'^' | b'_' => self.state = ScanState::Str,
+                    // 中间字节:此后 final 带非空 intermediates,IND/NEL 不触发
+                    0x20..=0x2F => self.state = ScanState::EscIntermediate,
+                    // C0 在 Esc 态内仍 execute(vte advance_esc)——LF/VT/FF
+                    // 推 1 行,其余不推;序列继续,原地停留
+                    0x0A..=0x0C => pushed += 1,
+                    0x00..=0x17 | 0x19 | 0x1C..=0x1F => {}
+                    0x1B | 0x7F | 0x80..=0xFF => {}
+                    _ => self.state = ScanState::Ground,
+                },
+                ScanState::EscIntermediate => match b {
+                    0x0A..=0x0C => pushed += 1,
+                    0x1B => self.state = ScanState::Esc,
+                    0x20..=0x2F => {}
+                    _ => self.state = ScanState::Ground,
+                },
+                ScanState::Csi => match b {
+                    // C0 在 CSI 态内仍 execute 且序列继续(vte csi_* 表)
+                    0x0A..=0x0C => pushed += 1,
+                    0x1B => self.state = ScanState::Esc,
+                    // CAN/SUB 就地中止序列
+                    0x18 | 0x1A => self.state = ScanState::Ground,
+                    // 其余 C0 execute 但不推历史(DEL/CR/TAB 等),原地停留
+                    0x00..=0x17 | 0x19 | 0x1C..=0x1F => {}
+                    b'0'..=b'9' if !self.param_frozen => {
+                        self.csi_param =
+                            (self.csi_param * 10 + u32::from(b - b'0')).min(u32::from(u16::MAX));
+                    }
+                    b';' | b':' => self.param_frozen = true,
+                    // 前缀(< = > ?)与中间字节:滚动类 final 都要求空
+                    // intermediates(`('S', [])` 等),带前缀不触发
+                    0x20..=0x2F | 0x3C..=0x3F => self.plain = false,
+                    // DEL/高位字节在 CSI 态内被忽略且序列继续
+                    0x7F..=0xFF => {}
+                    // final byte(0x40..=0x7E):仅纯参数形态可能触发滚动
+                    0x40..=0x7E => {
+                        if self.plain {
+                            match b {
+                                // SU / DL:推送钳到 region 高 ≤ 屏高;参数 0 → 缺省 1
+                                b'S' | b'M' => {
+                                    pushed +=
+                                        ((self.csi_param.max(1) as usize).min(screen_lines)) as u64;
+                                }
+                                // REP:重复打印 N 字符,折行 ≤ N/cols + 1
+                                b'b' => {
+                                    pushed += (self.csi_param.max(1) as usize / cols + 1) as u64;
+                                }
+                                _ => {}
+                            }
+                        }
+                        self.state = ScanState::Ground;
+                    }
+                    // 其余(冻结后的后续参数数字等)忽略且序列继续
+                    _ => {}
+                },
+                ScanState::Str => match b {
+                    // BEL 终止 OSC(DCS 内 BEL 被忽略——提前落回 Ground 只会
+                    // 多计不漏计,保守方向安全);ESC 终止一切字符串
+                    0x07 => self.state = ScanState::Ground,
+                    0x1B => self.state = ScanState::Esc,
+                    0x18 | 0x1A => self.state = ScanState::Ground,
+                    _ => {}
+                },
+            }
+        }
+        pushed
+    }
 }
 
 /// OSC 133 标记 + 记录时的光标行(视口行,0=顶,与 `Damage::Lines` 同一
@@ -333,6 +480,7 @@ impl Surface {
             scrollback_limit,
             alt_active: false,
             sel_end: Point::new(Line(0), Column(0)),
+            scroll_scan: ScrollScan::default(),
         }
     }
 
@@ -345,9 +493,23 @@ impl Surface {
         if slice.is_empty() {
             return;
         }
+        // F1-02:先单趟扫描滚动类序列(LF/VT/FF、ESC D/E、CSI S/M、CSI b),
+        // 得到本段字节"推入历史行数"的保守上界。扫描器与解析器同源同序,
+        // 状态跨 feed/跨块持久,半截序列归属到真正 dispatch 的那一段。
+        // 修前上界只数 `\n` + 折行,漏计显式滚动序列(`\x1b[10S` 4 字节
+        // 10 行、`\x1bD` 2 字节 1 行);历史触顶时上游 increase_scroll_limit
+        // 静默钳位,evicted_lines 少计 → monotonic_epoch 停滞 → marks/图像
+        // 放置行号换算永久漂移且不可自愈。
+        let cols = self.size.columns.max(1);
+        let screen_lines = self.size.screen_lines.max(1);
+        let scan_before = self.scroll_scan;
+        let mut scan = scan_before;
+        let slice_bound = scan.push(slice, screen_lines, cols);
+        self.scroll_scan = scan;
         // 无 OSC 133 mark 且无图像放置时无需追踪淘汰行 epoch,直接零开销
         // 推进;备用屏同样无 scrollback 淘汰(放置 epoch 依赖精确淘汰计数,
-        // 图像存在期间必须走追踪路径,#199 P1-5A)。
+        // 图像存在期间必须走追踪路径,#199 P1-5A)。扫描器仍推进,保持与
+        // 解析器字节流一致。
         if (self.marks.is_empty() && self.graphics.is_empty())
             || self.term.mode().contains(TermMode::ALT_SCREEN)
         {
@@ -355,33 +517,35 @@ impl Surface {
             return;
         }
         let hist = self.term.grid().history_size();
-        // 用行数上界(换行数 + 无换行折行上限)而非字节数判断快路径,
-        // 避免 ≥10KB 大块在历史未满时误退化到 4KB 慢路径。
-        let cols = self.size.columns.max(1);
-        let newlines = slice.iter().filter(|&&b| b == b'\n').count();
-        let max_new_lines = newlines + slice.len() / cols + 1;
-        if hist + max_new_lines + self.size.screen_lines < self.scrollback_limit {
+        // 用行数上界(显式滚动序列扫描 + 折行上限)而非字节数判断快路径,
+        // 避免 ≥10KB 大块在历史未满时误退化到慢路径。
+        let max_new_lines = slice_bound + (slice.len() / cols + 1) as u64;
+        if hist as u64 + max_new_lines + (self.size.screen_lines as u64)
+            < self.scrollback_limit as u64
+        {
             self.advance_parser(slice);
             return;
         }
         // 临近或已达上限:按 16 KiB 分块放宽上限 → 喂入 → 统计超额淘汰数 → 恢复上限,
-        // 相比 4 KiB 块减少 4× update_history 往返;单块内直接复用已计换行数免二次遍历。
+        // 相比 4 KiB 块减少 4× update_history 往返。headroom 用同一扫描上界
+        // (F1-02:修前与快路径同源失真,SU/IND 密集块会在 limit+headroom
+        // 处再次静默钳位,evicted 照样少计)。逐块从整段扫描前快照重扫,
+        // 保证跨块半截序列的归属与解析器一致;headroom 只放宽不收紧,
+        // 淘汰数仍按真实增长记账。
         const TRACKED_CHUNK: usize = 16 * 1024;
+        self.scroll_scan = scan_before;
         for chunk in slice.chunks(TRACKED_CHUNK) {
+            let mut chunk_scan = self.scroll_scan;
+            let chunk_bound = chunk_scan.push(chunk, screen_lines, cols);
+            self.scroll_scan = chunk_scan;
             if self.term.mode().contains(TermMode::ALT_SCREEN) {
                 self.advance_parser(chunk);
                 continue;
             }
-            let chunk_nl = if chunk.len() == slice.len() {
-                newlines
-            } else {
-                chunk.iter().filter(|&&b| b == b'\n').count()
-            };
-            let headroom = (chunk_nl + chunk.len() / cols + self.size.screen_lines.max(1) + 4)
-                .min(chunk.len() + self.size.screen_lines.max(1) * 4);
+            let headroom = chunk_bound + (chunk.len() / cols + 1) as u64 + 4;
             self.term
                 .grid_mut()
-                .update_history(self.scrollback_limit + headroom);
+                .update_history(self.scrollback_limit + headroom as usize);
             self.advance_parser(chunk);
             if !self.term.mode().contains(TermMode::ALT_SCREEN) {
                 let now_hist = self.term.grid().history_size();
@@ -2257,6 +2421,120 @@ mod tests {
             row_text(&s, -(s.display_offset() as i32)),
             "PROMPT_B",
             "jump_prompt 必须精准落位 PROMPT_B"
+        );
+    }
+
+    /// F1-02 扫描器单元测试:显式滚动序列的推行上界逐形态核对
+    /// (LF/VT/FF、IND/NEL、SU/DL 钳位、REP 折行、前缀/字符串态不计数、
+    /// 跨段续接、CAN 中止、Esc/CSI 态内 C0 仍 execute)。
+    #[test]
+    fn scroll_scan_counts_explicit_scroll_sequences() {
+        // 普通换行:LF/CR;VT(0x0B)/FF(0x0C)同走 linefeed
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"hello\nworld\r\n", 24, 80), 2);
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x0b\x0c", 24, 80), 2);
+        // IND/NEL:1 行/序列
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1bD\x1bD\x1bE", 24, 80), 3);
+        // SU:参数即行数,钳到屏高;缺参数/参数 0 → 1
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[10S", 24, 80), 10);
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[999S", 24, 80), 24);
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[S", 24, 80), 1);
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[0;2S", 24, 80), 1);
+        // DL(CSI M):光标在滚动区顶时同样推历史,上界同 SU
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[7M", 24, 80), 7);
+        // REP:重复打印 N 字符,折行上界 N/cols + 1
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[163b", 24, 80), 163 / 80 + 1);
+        // 带前缀(< = > ?)/中间字节的 final 要求空 intermediates 才滚动
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[?2026S\x1b[>1S\x1b[!p", 24, 80), 0);
+        // OSC 字符串体内 LF 不执行;BEL 终止后恢复计数
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b]0;title\n\x07\n", 24, 80), 1);
+        // ESC 后中间字节:ESC ( D 是字符集切换,不是 IND
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b(D", 24, 80), 0);
+        // Esc/CSI 态内 C0 仍 execute(vte 状态机行为)
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b\n\nD", 24, 80), 3);
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[\n\n10S", 24, 80), 12);
+        // CAN 就地中止序列
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[5\x18S", 24, 80), 0);
+        // 跨 feed 续接:参数与 final 分属两段,归属到 dispatch 的一段
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1b[2", 100, 80), 0);
+        assert_eq!(sc.push(b"5S", 100, 80), 25);
+    }
+
+    /// F1-02 回归:CSI SU 洪流的 evicted_lines 记账精确。12,000 行推送
+    /// 饱和 10,000 上限 → 淘汰 2,000;epoch = evicted + history 必须等于
+    /// 真实推送总量(修前快路径上界漏计 SU,饱和窗口的推送静默丢失,
+    /// epoch 恒偏小且不可自愈)。
+    #[test]
+    fn su_scrolls_keep_monotonic_epoch_exact() {
+        let mut s = Surface::new(ScreenSize::new(40, 10));
+        // 标记在册 → 启用淘汰追踪(SU 不挪光标,推送量与光标位置无关)
+        s.feed(b"\x1b]133;A\x07PROMPT_A\r\n");
+        let su = b"\x1b[5S".repeat(400); // 400 × 5 行 = 2,000 行/feed
+        for _ in 0..6 {
+            s.feed(&su);
+        }
+        assert_eq!(s.grid().history_size(), SCROLLBACK_LIMIT);
+        assert_eq!(s.monotonic_epoch(), 12_000);
+    }
+
+    /// F1-02 回归:ESC D(IND)形态同款。10,500 行推送 → 淘汰 500,
+    /// epoch 精确;IND 2 字节/行的密度也覆盖慢路径 headroom 的同源失真。
+    #[test]
+    fn ind_scrolls_keep_monotonic_epoch_exact() {
+        let mut s = Surface::new(ScreenSize::new(40, 10));
+        // 光标落底:此后每个 IND/LF 都推 1 行
+        s.feed(b"\x1b[10;1H");
+        s.feed(b"\x1b]133;A\x07> ");
+        let ind = b"\x1bD".repeat(1050); // 1,050 行/feed
+        for _ in 0..10 {
+            s.feed(&ind);
+        }
+        assert_eq!(s.grid().history_size(), SCROLLBACK_LIMIT);
+        assert_eq!(s.monotonic_epoch(), 10_500);
+    }
+
+    /// F1-02 回归(消费者症状):历史上限临近时 SU 洪流触顶,标记行换算
+    /// 不得漂移。修前快路径把 `\x1b[5S`×20 估成 3 行(<100 实际),放行
+    /// 后上游静默钳位丢 50 行,epoch 停滞 → PROMPT 被换算到错误行。
+    #[test]
+    fn su_scrolls_marks_stay_accurate_past_scrollback_cap() {
+        let mut s = Surface::new(ScreenSize::new(40, 10));
+        // 无标记期先灌 9,950 行历史(未触顶,无标记时不追踪也无害)
+        let su = b"\x1b[5S".repeat(199); // 995 行/feed
+        for _ in 0..10 {
+            s.feed(&su);
+        }
+        assert_eq!(s.grid().history_size(), 9_950);
+        // 标记 A 落在当前屏顶:距上限只剩 50 行裕量
+        s.feed(b"\x1b]133;A\x07MARK_A");
+        // 100 行 SU 推送:触顶 + 50 行淘汰
+        s.feed(&b"\x1b[5S".repeat(20));
+        assert_eq!(s.grid().history_size(), SCROLLBACK_LIMIT);
+        assert_eq!(s.monotonic_epoch(), 10_050, "9,950 + 100 推送必须全额入账");
+        let marks = s.shell_marks();
+        assert_eq!(marks.len(), 1);
+        let row_text = |s: &Surface, line: i32| -> String {
+            (0..6).map(|c| s.grid()[Line(line)][Column(c)].c).collect()
+        };
+        assert_eq!(
+            row_text(&s, marks[0].line),
+            "MARK_A",
+            "标记行必须精确指向 MARK_A(修前漂移到 -50)"
         );
     }
 

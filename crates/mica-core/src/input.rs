@@ -44,6 +44,20 @@ pub enum Key {
     Delete,
     PageUp,
     PageDown,
+    /// 独立 Insert 键(功能键,F1-03:修前零编码路径,按键 0 字节入 pty)。
+    Insert,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
     /// ` 键(反引号;全局热键/Quick Terminal 用,不进 xterm 编码)。
     Grave,
 }
@@ -138,6 +152,26 @@ pub fn encode(key: Key, mods: Mods, app_cursor: bool) -> Vec<u8> {
         Key::Delete => tilde(3),
         Key::PageUp => tilde(5),
         Key::PageDown => tilde(6),
+        // F1-03 功能键(xterm 基线):Insert = CSI 2~;F1-F4 无修饰走 SS3
+        // OP..OS,带修饰回落 CSI 1;<p>P..S(SS3 无修饰参数位);F5-F12
+        // 走 CSI n~(xterm 码位 15/17..21/23/24,无 22)。
+        Key::Insert => tilde(2),
+        Key::F1 if mods == Mods::NONE => b"\x1bOP".to_vec(),
+        Key::F2 if mods == Mods::NONE => b"\x1bOQ".to_vec(),
+        Key::F3 if mods == Mods::NONE => b"\x1bOR".to_vec(),
+        Key::F4 if mods == Mods::NONE => b"\x1bOS".to_vec(),
+        Key::F1 => cs('P'),
+        Key::F2 => cs('Q'),
+        Key::F3 => cs('R'),
+        Key::F4 => cs('S'),
+        Key::F5 => tilde(15),
+        Key::F6 => tilde(17),
+        Key::F7 => tilde(18),
+        Key::F8 => tilde(19),
+        Key::F9 => tilde(20),
+        Key::F10 => tilde(21),
+        Key::F11 => tilde(23),
+        Key::F12 => tilde(24),
         Key::Grave => unreachable!("Grave 已在函数头早退"),
     };
     if mods.alt {
@@ -423,5 +457,53 @@ mod tests {
             ),
             b"\x1b\x1b[Z"
         );
+    }
+
+    /// F1-03:功能键 xterm 基线。F1-F4 = SS3 OP..OS(无修饰),
+    /// F5-F12 = CSI n~(15/17/18/19/20/21/23/24),Insert = CSI 2~。
+    #[test]
+    fn function_keys_encode_xterm_baseline() {
+        assert_eq!(enc(Key::F1, Mods::NONE), b"\x1bOP");
+        assert_eq!(enc(Key::F2, Mods::NONE), b"\x1bOQ");
+        assert_eq!(enc(Key::F3, Mods::NONE), b"\x1bOR");
+        assert_eq!(enc(Key::F4, Mods::NONE), b"\x1bOS");
+        assert_eq!(enc(Key::F5, Mods::NONE), b"\x1b[15~");
+        assert_eq!(enc(Key::F6, Mods::NONE), b"\x1b[17~");
+        assert_eq!(enc(Key::F7, Mods::NONE), b"\x1b[18~");
+        assert_eq!(enc(Key::F8, Mods::NONE), b"\x1b[19~");
+        assert_eq!(enc(Key::F9, Mods::NONE), b"\x1b[20~");
+        assert_eq!(enc(Key::F10, Mods::NONE), b"\x1b[21~");
+        assert_eq!(enc(Key::F11, Mods::NONE), b"\x1b[23~");
+        assert_eq!(enc(Key::F12, Mods::NONE), b"\x1b[24~");
+        assert_eq!(enc(Key::Insert, Mods::NONE), b"\x1b[2~");
+    }
+
+    /// F1-03:功能键带修饰。F1-F4 回落 CSI 1;<p>P..S(SS3 无参数位),
+    /// tilde 族嵌参数;Alt 仍是 xterm meta 前缀;DECCKM 不影响功能键。
+    #[test]
+    fn function_keys_with_modifiers() {
+        let ctrl = Mods {
+            ctrl: true,
+            ..Mods::NONE
+        };
+        let shift = Mods {
+            shift: true,
+            ..Mods::NONE
+        };
+        assert_eq!(enc(Key::F1, ctrl), b"\x1b[1;5P");
+        assert_eq!(enc(Key::F4, shift), b"\x1b[1;2S");
+        assert_eq!(enc(Key::F5, ctrl), b"\x1b[15;5~");
+        assert_eq!(enc(Key::F12, shift), b"\x1b[24;2~");
+        assert_eq!(enc(Key::Insert, ctrl), b"\x1b[2;5~");
+        // Alt meta 前缀叠在序列上;F1-F4 带 Alt 已非"无修饰",回落 CSI
+        let alt = Mods {
+            alt: true,
+            ..Mods::NONE
+        };
+        assert_eq!(enc(Key::F1, alt), b"\x1b\x1b[1;3P");
+        assert_eq!(enc(Key::F5, alt), b"\x1b\x1b[15;3~");
+        // DECCKM 只影响导航键,功能键两模式同形
+        assert_eq!(encode(Key::F1, Mods::NONE, true), b"\x1bOP");
+        assert_eq!(encode(Key::Insert, Mods::NONE, true), b"\x1b[2~");
     }
 }
