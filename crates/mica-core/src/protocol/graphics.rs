@@ -13,8 +13,9 @@
 //! PNG(`f=100`)只验签 + IHDR 取宽高,字节原样存 `ImagePayload::Png`,
 //! 真解码在 `mica-render`(它已依赖 `image`)的 GPU 纹理上传时做一次。
 //! 光标策略 C:alacritty Term 不经原始字节移光标,放置一律锚定事件时刻
-//! 的光标格,`C=1`(不移光标)与默认行为在本层等价——渲染层合成不动
-//! 网格,两种策略可观察结果一致。
+//! 的光标格(恒为 `C=1` 不移光标语义)。kitty 默认(C=0)放置后把光标
+//! 右移 cols、下移 rows-1——本层未实现,CPR 可观测点上与 kitty 存在
+//! 已知偏差,待 Term 层支持后在 surface 侧合成推进。
 
 use std::collections::HashMap;
 
@@ -70,6 +71,15 @@ pub struct VisibleImage {
     pub z_index: i32,
 }
 
+impl VisibleImage {
+    /// 负 z 分层标记(kitty 规范:负 z 画在文本之下,文本叠加图像)。
+    /// 渲染侧消费须按本标记分两趟绘制——负 z 批次在文本批之前、非负 z
+    /// 在文本批之后(app/render.rs 侧协同,当前该处仍统一在文本后合成)。
+    pub fn under_text(&self) -> bool {
+        self.z_index < 0
+    }
+}
+
 // ---- 容量护栏 ----
 
 /// 图像单边像素上限(宽与高各自)。
@@ -78,6 +88,10 @@ pub const MAX_IMAGE_DIM: u32 = 4096;
 pub const MAX_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 /// 图像存储总量上限(LRU 淘汰最旧)。
 pub const MAX_STORE_BYTES: usize = 64 * 1024 * 1024;
+/// 图像条目数上限。payload 预算只锁字节维度:6 字节 Sixel 流每条仅
+/// ~24B,64 MiB 预算可积 ~280 万条目(结构内存 ~300MB,≈17× 放大),
+/// 且饱和后每次插入的全表 LRU 扫描 O(n)。条目数上限把两个维度一起钉死。
+pub const MAX_IMAGES: usize = 512;
 /// 放置数上限(超限丢最旧)。
 pub const MAX_PLACEMENTS: usize = 256;
 /// 单条 APC/DCS 扫描缓冲上限(超限切丢弃态,不再累积)。
@@ -276,12 +290,13 @@ fn ctrl_char_is(c: &KittyControl, key: u8, ch: u8) -> bool {
     ctrl_raw(c, key) == Some(&[ch][..])
 }
 
-/// Kitty 图形动作(`a=`;缺省 T)。
+/// Kitty 图形动作(`a=`;缺省 `t`,规范与 kitty graphics.c 同款——仅显式
+/// `T` 才传输并显示)。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KittyAction {
-    /// `t`:只传输不显示。
+    /// `t`:只传输不显示(缺省;未知动作字母亦按此处理,不放置)。
     Transmit,
-    /// `T`:传输并显示(默认)。
+    /// `T`:传输并显示。
     TransmitDisplay,
     /// `p`:放置已有图像。
     Put,
@@ -293,11 +308,13 @@ pub enum KittyAction {
 
 fn kitty_action(c: &KittyControl) -> KittyAction {
     match ctrl_raw(c, b'a').and_then(|v| v.first()) {
-        Some(b't') => KittyAction::Transmit,
+        Some(b'T') => KittyAction::TransmitDisplay,
         Some(b'p') => KittyAction::Put,
         Some(b'd') => KittyAction::Delete,
         Some(b'q') => KittyAction::Query,
-        _ => KittyAction::TransmitDisplay,
+        // 缺省(无 a)与未知字母:仅传输,不上屏(kitty 上游 default=t,
+        // 未知字母报错;本层按缺省语义处理)
+        _ => KittyAction::Transmit,
     }
 }
 
@@ -347,8 +364,6 @@ pub struct KittyCommand {
     pub quiet: u8,
     /// `z`:z-index(缺省 0)。
     pub z_index: i32,
-    /// `C`:光标策略(0 默认 / 1 不移;本层两者等价,透传记录)。
-    pub cursor_policy: u8,
     pub delete: Option<DeleteSelector>,
     /// `t`:传输介质;仅 `d`(直传 base64,缺省)支持。
     pub medium: u8,
@@ -371,7 +386,6 @@ impl KittyCommand {
             more: self.more,
             quiet: self.quiet,
             z_index: self.z_index,
-            cursor_policy: self.cursor_policy,
             delete: self.delete,
             medium: self.medium,
             payload: Vec::new(),
@@ -789,7 +803,8 @@ impl GraphicsScanner {
             more: ctrl_char_is(&c, b'm', b'1'),
             quiet: ctrl_u32(&c, b'q', 0).min(2) as u8,
             z_index: ctrl_i32(&c, b'z', 0),
-            cursor_policy: ctrl_u32(&c, b'C', 0).min(1) as u8,
+            // `C`(光标策略)不解析:本层放置恒不移光标(见模块头注释),
+            // 字段已移除
             delete: ctrl_delete(&c),
             medium: ctrl_raw(&c, b't')
                 .and_then(|v| v.first().copied())
@@ -1314,11 +1329,16 @@ impl GraphicsStore {
             );
         }
         if cmd.more {
-            // 首块/续块:模板取未决前缀(首块带全套控制键;续块只带 m)
-            let (template, mut b64, mut decoded) = match self.pending_kitty.take() {
+            // 首块/续块:模板取未决前缀(首块带全套控制键;续块按规范只
+            // 带 m/q,其余键忽略——kitty INIT_CHUNKED_LOAD 语义,身份键
+            // 一律以首块为准,防交错流错配)
+            let (mut template, mut b64, mut decoded) = match self.pending_kitty.take() {
                 Some(p) => (p.template, p.b64, p.decoded),
                 None => (cmd.clone_meta(), Base64Decoder::new(), Vec::new()),
             };
+            if cmd.quiet != 0 {
+                template.quiet = cmd.quiet; // 续块仅 q 被采纳(kitty 同款)
+            }
             match b64.push(&cmd.payload) {
                 Some(frag) => {
                     if decoded.len().saturating_add(frag.len()) > MAX_IMAGE_BYTES {
@@ -1402,22 +1422,12 @@ impl GraphicsStore {
             bytes.extend_from_slice(&tail);
             (cmd.clone_meta(), bytes)
         };
-        // 终块的显式控制键(如末块补 c/r/z)覆盖模板
+        // 终块仅 q 可覆盖模板(F2-09:规范 "Subsequent chunks must have
+        // only the m and optionally q keys";i/p/c/r/z 一律忽略,防终块
+        // 改写身份键劫持既有图像/放置)。单块直传不经此路径(cmd 即模板)。
         let mut merged = template;
-        if cmd.cols.is_some() {
-            merged.cols = cmd.cols;
-        }
-        if cmd.rows.is_some() {
-            merged.rows = cmd.rows;
-        }
-        if cmd.image_id > 0 {
-            merged.image_id = cmd.image_id;
-        }
-        if cmd.placement_id > 0 {
-            merged.placement_id = cmd.placement_id;
-        }
-        if cmd.z_index != 0 {
-            merged.z_index = cmd.z_index;
+        if cmd.quiet != 0 {
+            merged.quiet = cmd.quiet;
         }
         let id = match self.store_image(&merged, bytes) {
             Ok(id) => id,
@@ -1546,9 +1556,11 @@ impl GraphicsStore {
         }
     }
 
-    /// LRU 淘汰至装得下 new_bytes(单图 ≤ 32 MiB < 64 MiB 上限,清空必可容)。
+    /// LRU 淘汰至装得下 new_bytes 且条目数留出空位(单图 ≤ 32 MiB <
+    /// 64 MiB 上限,清空必可容;条目维度由 MAX_IMAGES 收口——小 payload
+    /// 洪流只涨条目不涨字节,字节预算对其失明)。
     fn evict_for(&mut self, new_bytes: usize) {
-        while self.total_bytes + new_bytes > MAX_STORE_BYTES {
+        while self.total_bytes + new_bytes > MAX_STORE_BYTES || self.images.len() >= MAX_IMAGES {
             let victim = self
                 .images
                 .iter()
@@ -1578,11 +1590,13 @@ impl GraphicsStore {
         let (pw, ph) = (entry.image.width, entry.image.height);
         let (cols, rows) =
             compute_placement_size(cmd.cols, cmd.rows, pw, ph, ctx.cell_width, ctx.cell_height);
+        // 放置唯一性 = (image_id, placement_id) 二元组(kitty 只在目标图
+        // 自己的 refs 内找 placement_id):跨图同号不劫持,各自共存
         if cmd.placement_id > 0
             && let Some(p) = self
                 .placements
                 .iter_mut()
-                .find(|p| p.placement_id == cmd.placement_id)
+                .find(|p| p.image_id == image_id && p.placement_id == cmd.placement_id)
         {
             p.col = ctx.cursor_col;
             p.row = ctx.cursor_row;
@@ -1639,8 +1653,10 @@ impl GraphicsStore {
         }
     }
 
-    /// a=d:删除选择器。
+    /// a=d:删除选择器。任何 delete 都先中止未决多块拼装(kitty
+    /// handle_delete_command 首行同款;规范:partial upload must be aborted)。
     fn apply_delete(&mut self, cmd: &KittyCommand, ctx: &GraphicsContext) {
+        self.pending_kitty = None;
         match cmd.delete {
             Some(DeleteSelector::VisiblePlacements) => {
                 let before = self.placements.len();
@@ -1705,7 +1721,6 @@ impl GraphicsStore {
             more: false,
             quiet: 1, // Sixel 无应答通道
             z_index: 0,
-            cursor_policy: 0,
             delete: None,
             medium: b'd',
             payload: Vec::new(),
@@ -2322,6 +2337,192 @@ mod tests {
         assert_eq!(store.visible(0, 0, 24, false).len(), 0);
     }
 
+    /// F2-02:缺省(无 `a`)与未知动作字母按规范缺省 `t` 处理——只入库
+    /// 不上屏(kitty 上游仅显式 `T` 才放置)。
+    #[test]
+    fn kitty_default_and_unknown_action_transmit_only() {
+        let mut store = GraphicsStore::new();
+        let mut scanner = GraphicsScanner::new();
+        // 无 a:规范缺省 t
+        let replies = run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("f=32,s=1,v=1,i=11", &encode_b64(&[1u8; 4])),
+        );
+        assert_eq!(replies, vec!["\x1b_Gi=11;OK\x1b\\".to_string()]);
+        assert!(store.image(11).is_some());
+        assert_eq!(
+            store.visible(0, 0, 24, false).len(),
+            0,
+            "缺省动作不得放置上屏"
+        );
+        // 未知动作字母 a=x:同按仅传输
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=x,f=32,s=1,v=1,i=12", &encode_b64(&[1u8; 4])),
+        );
+        assert!(store.image(12).is_some());
+        assert_eq!(store.visible(0, 0, 24, false).len(), 0);
+    }
+
+    /// F2-03:放置唯一性 = (image_id, placement_id) 二元组——跨图同号
+    /// 不劫持既有放置,同图同号才更新(kitty 只在目标图自己的 refs 内找)。
+    #[test]
+    fn kitty_placement_update_scoped_to_image_pair() {
+        let mut store = GraphicsStore::new();
+        let mut scanner = GraphicsScanner::new();
+        let px = encode_b64(&[1u8; 4]);
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=T,f=32,s=1,v=1,i=1,p=5", &px),
+        );
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=t,f=32,s=2,v=2,i=2", &encode_b64(&[2u8; 16])),
+        );
+        let vis = store.visible(0, 0, 24, false);
+        assert_eq!(vis.len(), 1);
+        assert_eq!(vis[0].image_id, 1);
+        // 跨图同号 a=p:图 2 新建同号放置,图 1 的放置原样共存
+        run(&mut store, &mut scanner, &kitty_seq("a=p,i=2,p=5,c=3", b""));
+        let vis = store.visible(0, 0, 24, false);
+        assert_eq!(vis.len(), 2, "(图,放置) 二元组共存");
+        let p1 = vis.iter().find(|v| v.image_id == 1).unwrap();
+        let p2 = vis.iter().find(|v| v.image_id == 2).unwrap();
+        assert_eq!(p1.placement_id, 5);
+        assert_eq!(p2.placement_id, 5);
+        assert_eq!((p2.cols, p2.rows), (3, 3), "按图 2 自身像素补纵横比");
+        // 同图同号 a=p:更新既有放置
+        run(&mut store, &mut scanner, &kitty_seq("a=p,i=2,p=5,c=1", b""));
+        let vis = store.visible(0, 0, 24, false);
+        assert_eq!(vis.len(), 2, "更新不新增条目");
+        let p2 = vis.iter().find(|v| v.image_id == 2).unwrap();
+        assert_eq!(p2.cols, 1);
+    }
+
+    /// F2-04:delete 无条件中止未决多块拼装(规范/kitty 首行同款)——
+    /// 已删除的图像不得随后续块到达而复活。
+    #[test]
+    fn kitty_delete_aborts_pending_multichunk() {
+        let mut store = GraphicsStore::new();
+        let mut scanner = GraphicsScanner::new();
+        let b64 = encode_b64(&(0..12u8).collect::<Vec<_>>());
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=T,f=24,s=2,v=2,m=1,i=9", &b64[..8]),
+        );
+        run(&mut store, &mut scanner, &kitty_seq("a=d,d=A", b""));
+        assert!(store.is_empty(), "d=A 连未决拼装一并中止");
+        run(&mut store, &mut scanner, &kitty_seq("m=0", &b64[8..]));
+        assert!(store.image(9).is_none(), "已删除图像不得随终块入库");
+        assert!(store.visible(0, 0, 24, false).is_empty());
+    }
+
+    /// F2-09:未决期间终块仅 q 可覆盖模板(kitty INIT_CHUNKED_LOAD 语义);
+    /// 交错续块的 i 忽略、payload 并入首块流。终块换 i 不再劫持既有图像
+    /// 或清除其放置。
+    #[test]
+    fn kitty_multichunk_pending_ignores_identity_keys() {
+        let mut store = GraphicsStore::new();
+        let mut scanner = GraphicsScanner::new();
+        let px = encode_b64(&[1u8; 4]);
+        // 既有图 7 带显式放置(劫持回归的哨兵)
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=T,f=32,s=1,v=1,i=7,p=2", &px),
+        );
+        let b64 = encode_b64(&(0..12u8).collect::<Vec<_>>());
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=T,f=24,s=2,v=2,m=1,i=5", &b64[..5]),
+        );
+        // 交错流:i=9 被忽略,payload 并入图 5 的流
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=T,i=9,m=1", &b64[5..10]),
+        );
+        // 终块换 i/p/z/c:一律忽略,仍以首块模板入库
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("i=7,p=3,z=9,c=8,m=0", &b64[10..]),
+        );
+        let img = store.image(5).expect("图 5 按首块模板入库");
+        assert_eq!(
+            img.payload,
+            ImagePayload::Rgba8(vec![
+                0, 1, 2, 255, //
+                3, 4, 5, 255, //
+                6, 7, 8, 255, //
+                9, 10, 11, 255,
+            ])
+        );
+        assert!(store.image(9).is_none(), "交错 id 不入库");
+        assert!(store.image(7).is_some(), "既有图 7 不被终块 i=7 劫持覆盖");
+        let vis = store.visible(0, 0, 24, false);
+        let p7 = vis.iter().find(|v| v.image_id == 7).expect("图 7 放置仍在");
+        assert_eq!(p7.placement_id, 2, "终块 p=3 不得清除既有放置");
+        let p5 = vis
+            .iter()
+            .find(|v| v.image_id == 5)
+            .expect("模板 a=T 放置图 5");
+        assert_eq!(
+            (p5.cols, p5.rows),
+            (1, 1),
+            "终块 c=8 不覆盖模板尺寸(2×2px → 1×1 格)"
+        );
+        assert_eq!(p5.z_index, 0, "终块 z=9 不覆盖模板");
+    }
+
+    /// F2-01:小 payload 洪流(6 字节 Sixel 流每条 ~24B)受条目数上限
+    /// 收口——字节预算对条目维度失明,全表 LRU 扫描规模随之钉死。
+    #[test]
+    fn safety_image_count_capped_on_small_payload_flood() {
+        let mut store = GraphicsStore::new();
+        let mut scanner = GraphicsScanner::new();
+        for _ in 0..(MAX_IMAGES + 100) {
+            run(&mut store, &mut scanner, &sixel_seq("", "~"));
+        }
+        assert!(
+            store.images.len() <= MAX_IMAGES,
+            "条目数不得超过 MAX_IMAGES"
+        );
+        assert!(store.total_bytes <= MAX_STORE_BYTES);
+        assert!(!store.images.is_empty(), "淘汰逐出最旧,新图仍可入库");
+        assert!(store.visible(0, 0, 24, false).len() <= MAX_PLACEMENTS);
+    }
+
+    /// F2-07:负 z 分层契约数据(core 侧)——`under_text()` 标记随
+    /// visible() 正确透传,渲染侧(app/render.rs,F11 协同)据此分两趟。
+    #[test]
+    fn visible_under_text_flag_follows_z_index() {
+        let mut store = GraphicsStore::new();
+        let mut scanner = GraphicsScanner::new();
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=T,f=32,s=1,v=1,i=1,z=-1", &encode_b64(&[1u8; 4])),
+        );
+        run(
+            &mut store,
+            &mut scanner,
+            &kitty_seq("a=T,f=32,s=1,v=1,i=2,z=2", &encode_b64(&[1u8; 4])),
+        );
+        let vis = store.visible(0, 0, 24, false);
+        assert_eq!(vis.len(), 2);
+        let neg = vis.iter().find(|v| v.image_id == 1).unwrap();
+        let pos = vis.iter().find(|v| v.image_id == 2).unwrap();
+        assert!(neg.under_text(), "z=-1 → 文本之下");
+        assert!(!pos.under_text(), "z=2 → 单元格之上");
+    }
+
     // ---- Sixel 解码 ----
 
     fn sixel_seq(p2_header: &str, data: &str) -> Vec<u8> {
@@ -2511,7 +2712,6 @@ mod tests {
             more: false,
             quiet: 1,
             z_index: 0,
-            cursor_policy: 0,
             delete: None,
             medium: b'd',
             payload: Vec::new(),
@@ -2567,7 +2767,6 @@ mod tests {
                     more: false,
                     quiet: 2,
                     z_index: 0,
-                    cursor_policy: 0,
                     delete: None,
                     medium: b'd',
                     payload: Vec::new(),

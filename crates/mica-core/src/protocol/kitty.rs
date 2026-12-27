@@ -39,7 +39,8 @@ impl KittyFlags {
     }
 
     /// disambiguate 开启时,Esc/Enter/Tab/Backspace 等产生歧义的键走编码
-    /// (普通可打印字符仍 None)。
+    /// (普通可打印字符仍 None;Enter/Tab/Backspace 无修饰按规范 legacy
+    /// 例外发原字节,见 `kitty_encode`)。
     pub fn disambiguate(self) -> bool {
         self.contains(Self::DISAMBIGUATE) || self.contains(Self::ALL_KEYS_AS_ESC)
     }
@@ -70,6 +71,29 @@ pub fn kitty_encode(key: Key, mods: Mods, kind: EventKind, flags: KittyFlags) ->
         return None;
     }
     let m = kitty_mods(mods);
+    // 规范 legacy 例外(F2-05):无修饰的 Enter/Tab/Backspace 在
+    // disambiguate 下仍发 legacy 字节(\r / \t / 0x7f)——保证旗标泄漏后
+    // 用户能在 shell 里键入 reset 自救。本编码器直接产出 legacy 字节
+    // (而非回 None 走 WM_CHAR 文本路径:调用方在 disambiguate 下吞伴生
+    // C0,本函数是这三键的唯一出口)。release 事件仍仅 all-keys 放行
+    // (规范:三键无 release,除非 Report all keys as escape codes)。
+    if matches!(key, Key::Enter | Key::Tab | Key::Backspace)
+        && !flags.contains(KittyFlags::ALL_KEYS_AS_ESC)
+    {
+        if matches!(kind, EventKind::Release) {
+            return None;
+        }
+        if m == 1 {
+            return Some(
+                match key {
+                    Key::Enter => b"\r",
+                    Key::Tab => b"\t",
+                    _ => b"\x7f",
+                }
+                .to_vec(),
+            );
+        }
+    }
     // kitty 规范的 legacy 功能键形态:箭头/Home/End 用字母终结符
     // (CSI 1;m A/B/C/D/H/F),PgUp/Ins/Del 族用 CSI n;m~,Enter/Tab/
     // Backspace/Escape(unicode 码位键)用 CSI n;m u。修饰位分号连接、
@@ -86,6 +110,23 @@ pub fn kitty_encode(key: Key, mods: Mods, kind: EventKind, flags: KittyFlags) ->
         Key::PageUp => (5, "~"),
         Key::PageDown => (6, "~"),
         Key::Delete => (3, "~"),
+        // F1-03 功能键:沿用 kitty 规范的 legacy 功能键形态(与上方
+        // PgUp/Del 同一策略)——Insert = CSI 2~;F1-F4 = CSI 1;m P..S;
+        // F5-F12 = CSI n~(xterm 码位 15/17..21/23/24)。57346+ PUA 码
+        // 仅应答身份用,此处不产。
+        Key::Insert => (2, "~"),
+        Key::F1 => (1, "P"),
+        Key::F2 => (1, "Q"),
+        Key::F3 => (1, "R"),
+        Key::F4 => (1, "S"),
+        Key::F5 => (15, "~"),
+        Key::F6 => (17, "~"),
+        Key::F7 => (18, "~"),
+        Key::F8 => (19, "~"),
+        Key::F9 => (20, "~"),
+        Key::F10 => (21, "~"),
+        Key::F11 => (23, "~"),
+        Key::F12 => (24, "~"),
         Key::Escape => (27, "u"),
         Key::Enter => (13, "u"),
         Key::Tab => (9, "u"),
@@ -216,8 +257,18 @@ mod tests {
                 EventKind::Repeat,
                 KittyFlags::DISAMBIGUATE
             ),
-            Some(b"\x1b[127;1u".to_vec()),
-            "repeat without REPORT_EVENT_TYPES encodes as a normal press"
+            Some(b"\x7f".to_vec()),
+            "无修饰三键 repeat 走 legacy 例外(同 press,发原字节)"
+        );
+        assert_eq!(
+            kitty_encode(
+                Key::Backspace,
+                ctrl(),
+                EventKind::Repeat,
+                KittyFlags::DISAMBIGUATE
+            ),
+            Some(b"\x1b[127;5u".to_vec()),
+            "带修饰键不受 legacy 例外约束,repeat 无事件类型时按 press 编码"
         );
         assert_eq!(
             kitty_encode(
@@ -244,6 +295,54 @@ mod tests {
         );
     }
 
+    /// 规范 legacy 例外(F2-05):disambiguate 下无修饰 Enter/Tab/Backspace
+    /// 仍发 legacy 字节(\r/\t/0x7f),保证旗标泄漏后 shell 可键入 reset;
+    /// 仅 all-keys 下三键才进 CSI-u。三键的 release 事件仅 all-keys 放行。
+    #[test]
+    fn enter_tab_backspace_legacy_exception() {
+        for key in [Key::Enter, Key::Tab, Key::Backspace] {
+            let legacy: &[u8] = match key {
+                Key::Enter => b"\r",
+                Key::Tab => b"\t",
+                _ => b"\x7f",
+            };
+            assert_eq!(
+                kitty_encode(key, plain(), EventKind::Press, KittyFlags::DISAMBIGUATE),
+                Some(legacy.to_vec()),
+                "{key:?} 无修饰 press 发 legacy 字节"
+            );
+            assert_eq!(
+                kitty_encode(key, plain(), EventKind::Repeat, KittyFlags::DISAMBIGUATE),
+                Some(legacy.to_vec()),
+                "{key:?} 无修饰 repeat 同 press"
+            );
+            assert_eq!(
+                kitty_encode(
+                    key,
+                    plain(),
+                    EventKind::Release,
+                    KittyFlags(1 << 18 | 1 << 19)
+                ),
+                None,
+                "{key:?} 无 all-keys 不上报 release"
+            );
+            assert!(
+                kitty_encode(key, ctrl(), EventKind::Press, KittyFlags::DISAMBIGUATE).is_some(),
+                "{key:?} 带修饰仍是歧义键,走 CSI-u"
+            );
+            assert!(
+                kitty_encode(
+                    key,
+                    plain(),
+                    EventKind::Release,
+                    KittyFlags(KittyFlags::ALL_KEYS_AS_ESC.0 | KittyFlags::REPORT_EVENT_TYPES.0)
+                )
+                .is_some(),
+                "{key:?} all-keys 下 release 放行(release 前置门要求事件类型位)"
+            );
+        }
+    }
+
     #[test]
     fn every_key_variant_encodes() {
         for key in [
@@ -260,6 +359,19 @@ mod tests {
             Key::Delete,
             Key::PageUp,
             Key::PageDown,
+            Key::Insert,
+            Key::F1,
+            Key::F2,
+            Key::F3,
+            Key::F4,
+            Key::F5,
+            Key::F6,
+            Key::F7,
+            Key::F8,
+            Key::F9,
+            Key::F10,
+            Key::F11,
+            Key::F12,
         ] {
             assert!(
                 kitty_encode(key, plain(), EventKind::Press, KittyFlags::DISAMBIGUATE).is_some(),

@@ -231,6 +231,19 @@ pub fn format_trigger(trigger: Trigger) -> String {
         TriggerKey::Key(Key::Delete) => "Del".into(),
         TriggerKey::Key(Key::PageUp) => "PgUp".into(),
         TriggerKey::Key(Key::PageDown) => "PgDn".into(),
+        TriggerKey::Key(Key::Insert) => "Ins".into(),
+        TriggerKey::Key(Key::F1) => "F1".into(),
+        TriggerKey::Key(Key::F2) => "F2".into(),
+        TriggerKey::Key(Key::F3) => "F3".into(),
+        TriggerKey::Key(Key::F4) => "F4".into(),
+        TriggerKey::Key(Key::F5) => "F5".into(),
+        TriggerKey::Key(Key::F6) => "F6".into(),
+        TriggerKey::Key(Key::F7) => "F7".into(),
+        TriggerKey::Key(Key::F8) => "F8".into(),
+        TriggerKey::Key(Key::F9) => "F9".into(),
+        TriggerKey::Key(Key::F10) => "F10".into(),
+        TriggerKey::Key(Key::F11) => "F11".into(),
+        TriggerKey::Key(Key::F12) => "F12".into(),
         TriggerKey::Key(Key::Grave) => "`".into(),
         TriggerKey::Letter(c) => c.to_ascii_uppercase().to_string(),
         TriggerKey::Digit(d) => d.to_string(),
@@ -269,6 +282,19 @@ pub fn parse_trigger(s: &str) -> Option<Trigger> {
         "delete" => TriggerKey::Key(Key::Delete),
         "pageup" => TriggerKey::Key(Key::PageUp),
         "pagedown" => TriggerKey::Key(Key::PageDown),
+        // 功能键(F1-03):文档此前声称支持 `f5` 语法但解析缺失,补齐
+        "f1" => TriggerKey::Key(Key::F1),
+        "f2" => TriggerKey::Key(Key::F2),
+        "f3" => TriggerKey::Key(Key::F3),
+        "f4" => TriggerKey::Key(Key::F4),
+        "f5" => TriggerKey::Key(Key::F5),
+        "f6" => TriggerKey::Key(Key::F6),
+        "f7" => TriggerKey::Key(Key::F7),
+        "f8" => TriggerKey::Key(Key::F8),
+        "f9" => TriggerKey::Key(Key::F9),
+        "f10" => TriggerKey::Key(Key::F10),
+        "f11" => TriggerKey::Key(Key::F11),
+        "f12" => TriggerKey::Key(Key::F12),
         "insert" => TriggerKey::Insert,
         // ` 键(美式键盘反引号;Quick Terminal 默认热键)
         "oem_3" | "grave" | "backquote" => TriggerKey::Key(Key::Grave),
@@ -533,6 +559,39 @@ mod tests {
         assert!(parse_trigger("alt+d").is_some());
         assert_eq!(parse_trigger("hyper+t"), None, "未知修饰符");
         assert_eq!(parse_trigger("ctrl+xyzzy"), None, "未知键名");
+    }
+
+    /// F1-03:功能键触发器解析 + 显示(修前文档声称 `f5` 语法但
+    /// parse_trigger 无该分支,返回 None)。
+    #[test]
+    fn parse_trigger_f_keys_and_display() {
+        assert_eq!(
+            parse_trigger("f5"),
+            Some(Trigger::new(Mods::NONE, TriggerKey::Key(Key::F5)))
+        );
+        assert_eq!(
+            parse_trigger("ctrl+shift+F12"),
+            Some(Trigger::new(
+                Mods {
+                    ctrl: true,
+                    shift: true,
+                    ..Mods::NONE
+                },
+                TriggerKey::Key(Key::F12)
+            ))
+        );
+        // 未定义的 F13 不落入单字母判定
+        assert_eq!(parse_trigger("f13"), None);
+        // 查表闭环:绑定后能命中
+        let mut km = Keymap::wt_default();
+        let t = parse_trigger("f5").unwrap();
+        km.bind(t, Action::CheckForUpdates);
+        assert_eq!(km.lookup(t.mods, t.key), Some(Action::CheckForUpdates));
+        assert_eq!(format_trigger(t), "F5");
+        assert_eq!(
+            format_trigger(parse_trigger("ctrl+shift+f12").unwrap()),
+            "Ctrl+Shift+F12"
+        );
     }
 
     #[test]

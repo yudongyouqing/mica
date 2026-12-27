@@ -296,13 +296,22 @@ fn strip_v(tag: &str) -> &str {
 /// Find `filename`'s digest in `sha256sum`-format text (`<64-hex>  name`
 /// per line). Returns the lowercase digest only for a valid 64-char hex line.
 pub fn parse_sha256_for_asset(sums_text: &str, filename: &str) -> Option<String> {
+    // U+FEFF(BOM)不属 `char::is_whitespace`,trim 不剥;UTF-8 BOM 只会出现在
+    // 文件头,剥一次即可(F4-06:否则首个摘要混入 BOM 过不了 hex 校验)。
+    let sums_text = sums_text.strip_prefix('\u{feff}').unwrap_or(sums_text);
     for line in sums_text.lines() {
         let line = line.trim();
         if line.is_empty() {
             continue;
         }
         // Accept both the two-space sha256sum format and single-space variants.
-        let (digest, name) = line.split_once(char::is_whitespace)?;
+        // F4-06:任一无空白的杂行(头注释、格式演变产物)只跳过该行——
+        // 此前 `?` 会把整个函数打成 None,一份合法 SHA256SUMS 因一个头行
+        // 被整体拒收,更新通道全量失效。匹配到目标文件名后仍保持既有语义:
+        // 摘要无效 = 硬失败(不跨行模糊匹配,测试锁定)。
+        let Some((digest, name)) = line.split_once(char::is_whitespace) else {
+            continue;
+        };
         let name = name.trim_start();
         if !name.eq_ignore_ascii_case(filename) {
             continue;
@@ -550,6 +559,36 @@ mod tests {
         // Invalid hex for the requested file is a hard None, not a fuzzy match.
         let invalid = "zzzz  mica.msi\n1111  mica.msi";
         assert_eq!(parse_sha256_for_asset(invalid, "mica.msi"), None);
+    }
+
+    /// F4-06 回归:扫描中止不得挂在“行级解析失败”上。此前任一无空白行
+    /// (`?` 早退)或文件头 BOM 都会把整份合法 SHA256SUMS 判成 None,
+    /// 强制校验闸门随之拒绝一切安装(更新通道全量失效)。
+    #[test]
+    fn sha256sums_scan_survives_foreign_lines_and_bom() {
+        const DIGEST: &str = "3d77f535df848e44225c2a8912ac844fecb23f3057732b639f3034b587496f09";
+        // 头部无空白杂行(注释被 CI 改掉空格等格式演变)只跳过该行。
+        let headerless = format!("#sha256\n{DIGEST}  mica.msi\n");
+        assert_eq!(
+            parse_sha256_for_asset(&headerless, "mica.msi").as_deref(),
+            Some(DIGEST)
+        );
+        // UTF-8 BOM 文件头:trim 不剥 U+FEFF,必须显式剥离。
+        let bom = format!("\u{feff}{DIGEST}  mica.msi\n");
+        assert_eq!(
+            parse_sha256_for_asset(&bom, "mica.msi").as_deref(),
+            Some(DIGEST)
+        );
+        // 任意数量的畸形杂行散布在目标条目前后,均不影响命中。
+        let noisy =
+            format!("sha256sums\n\n\u{feff}generated\n{DIGEST}  mica.msi\n###do-not-edit\n");
+        assert_eq!(
+            parse_sha256_for_asset(&noisy, "mica.msi").as_deref(),
+            Some(DIGEST)
+        );
+        // 目标行自身摘要无效仍硬失败(既有刻意语义,与杂行跳过区分)。
+        let poisoned = format!("#sha256\nzzzz  mica.msi\n{DIGEST}  mica.msi\n");
+        assert_eq!(parse_sha256_for_asset(&poisoned, "mica.msi"), None);
     }
 
     #[test]
