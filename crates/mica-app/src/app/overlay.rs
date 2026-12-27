@@ -267,13 +267,21 @@ pub(super) fn rename_char(ch: char) -> bool {
         '\r' => {
             let name = RENAME_QUERY.with(|q| q.borrow().clone());
             let idx = RENAME_IDX.with(std::cell::Cell::get);
-            TABS.with(|tabs| {
-                if let Some(tab) = tabs.borrow_mut().get_mut(idx)
-                    && !name.trim().is_empty()
-                {
-                    tab.title = name;
-                }
-            });
+            if !name.trim().is_empty() {
+                TABS.with(|tabs| {
+                    let mut guard = tabs.borrow_mut();
+                    if let Some(tab) = guard.get_mut(idx) {
+                        tab.title = name.clone();
+                        // F10-07:确认即锁定标题(pane id 键,下标漂移免疫)
+                        // ——下次 OSC 0/2 到达时,覆写点(app.rs:1922 /
+                        // mux_bridge.rs:686 / window_ipc.rs:786,归其他
+                        // 代理)按 `tabs::is_tab_title_pinned(idx)` 跳过
+                        // 覆写;用户命名存活到再次改名或标签关闭(#87 闭环)
+                        let ids: Vec<u64> = tab.panes.iter().map(|p| p.id).collect();
+                        pin_tab_title(&ids, name.trim());
+                    }
+                });
+            }
             RENAME_OPEN.with(|o| o.set(false));
             draw_frame();
         }
@@ -646,16 +654,44 @@ pub(super) fn link_at(px: i32, py: i32) -> Option<String> {
         if cell.flags.contains(mica_core::surface::CellFlags::HIDDEN) {
             return None;
         }
-        if let Some(l) = cell.hyperlink() {
-            return Some(l.uri().to_string());
+        if let Some(l) = cell.hyperlink()
+            // F10-05:OSC 8 URI 走与纯文本 URL 同一 scheme 白名单
+            && let Some(uri) = osc8_open_target(l.uri())
+        {
+            return Some(uri);
         }
-        // 纯文本 http(s):// URL 与编译器裸路径(#58)检测
+        // 纯文本 http(s):// URL 与编译器裸路径(#58)检测(白名单外
+        // 的 OSC 8 URI 不吃链接分支,降级到这条同源路径)
         let (text, cell_of) = mica_render::frame::row_string(t.term.grid(), line);
         if let Some(url) = detect_url_token(&text, &cell_of, col) {
             return Some(url);
         }
         path_at_in_row(t, &text, &cell_of, col)
     })
+}
+
+/// F10-05:OSC 8 超链接打开白名单。OSC 8 的显示文本与真实 URI 相互
+/// 独立(可伪装成 `https://example.com`),不设限则任意程序可经转义
+/// 序列让用户"点击即打开"任意协议处理器(`ms-msdt:`/`search-ms:` 等
+/// Follina 类利用链)或本地可执行路径。与纯文本 URL 检测
+/// ([`all_url_spans`])的既有意图对齐:仅 `http`/`https`/`file` 放行;
+/// 无 scheme 的 URI 按本地/相对路径处理(与纯文本路径点击同语义);
+/// 单字母 scheme 视作 Windows 盘符路径。其余一律 None(拒绝打开)。
+fn osc8_open_target(uri: &str) -> Option<String> {
+    let allowed = match uri.split_once(':') {
+        None => true,
+        Some((scheme, _)) => {
+            (scheme.len() == 1
+                && scheme
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic()))
+                || scheme.eq_ignore_ascii_case("http")
+                || scheme.eq_ignore_ascii_case("https")
+                || scheme.eq_ignore_ascii_case("file")
+        }
+    };
+    allowed.then(|| uri.to_string())
 }
 
 /// 纯文本 http:// / https:// / file:// URL 扫描:返回 (起始列, 占格宽, 规范 URL)。
@@ -894,4 +930,32 @@ pub(super) fn normalize_path_token(token: &str) -> Option<String> {
         return None; // 无任何分隔符的裸词
     }
     Some(path.replace('/', "\\"))
+}
+
+#[cfg(test)]
+mod osc8_scheme_tests {
+    use super::*;
+
+    /// F10-05 回归:OSC 8 超链接打开白名单——仅 http/https/file(及无
+    /// scheme 的本地路径、单字母盘符路径)放行。OSC 8 的显示文本与真实
+    /// URI 相互独立(可伪装成 `https://example.com`),不设限则任意程序
+    /// 可经转义序列让用户"点击即打开"任意协议处理器(Follina 类利用链)。
+    /// link_at 的 hyperlink 分支经此把关,拒绝时降级到纯文本同源检测。
+    #[test]
+    fn osc8_hyperlink_allows_only_http_https_file_and_paths() {
+        assert!(osc8_open_target("https://example.com/docs?a=1#L10").is_some());
+        assert!(osc8_open_target("HTTP://EXAMPLE.COM/path").is_some());
+        assert!(osc8_open_target("file:///C:/docs/report.html#L10").is_some());
+        assert!(osc8_open_target(r"C:\Project folder\项目\mica\README.md").is_some());
+        assert!(osc8_open_target("README.md").is_some());
+        assert!(osc8_open_target(r"\\server\share\note.txt").is_some());
+
+        // 攻击面:协议处理器调度 / 脚本 URI / 自定义 scheme
+        assert!(osc8_open_target("ms-msdt:OfficeRepair").is_none());
+        assert!(osc8_open_target("search-ms:query=payload").is_none());
+        assert!(osc8_open_target("ms-officecmd:launch").is_none());
+        assert!(osc8_open_target("shell:Downloads").is_none());
+        assert!(osc8_open_target("vbscript:msgbox(1)").is_none());
+        assert!(osc8_open_target("mica-app:custom-handler").is_none());
+    }
 }

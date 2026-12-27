@@ -12,6 +12,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{SyncSender, TryRecvError, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -87,7 +88,25 @@ thread_local! {
     static MUX_CLIENT: RefCell<Option<Rc<GuiClient>>> = const { RefCell::new(None) };
     static MUX_PENDING: RefCell<VecDeque<MuxToGui>> = const { RefCell::new(VecDeque::new()) };
     static MUX_NEXT_REQ_ID: Cell<u64> = const { Cell::new(1) };
+    /// F11-07:控制面后台写通道(UI 只 try_send,socket 写在 mux-ctrl 线程)。
+    static MUX_CTRL_TX: RefCell<Option<SyncSender<GuiToMux>>> = const { RefCell::new(None) };
+    /// F11-01/F11-09:积压丢弃波及的 pane,待 drain 末尾统一请求 ring 重放重同步。
+    static MUX_DESYNC_PANES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
 }
+
+/// F11-09:MUX_PENDING 帧数上限(UI 阻塞窗口期的积压不再无界;
+/// 4096 × 8KB 帧worst case ≈ 32MiB 有界)。
+const MUX_PENDING_CAP: usize = 4096;
+/// F11-09:UI 泵单次最多消化的帧数——WM_APP_MUX 一次取这么多,余量留给
+/// 下一泵(帧间让出消息循环),消灭"一次性 drain 全量 feed"的二次长卡。
+const MUX_PUMP_FRAMES: usize = 1024;
+/// F11-07:控制面通道上限(超限丢弃 + 计数,绝不阻塞 UI)。
+const MUX_CTRL_CHANNEL_CAP: usize = 64;
+
+/// F11-09:积压丢弃累计(诊断面,不静默)。
+static PENDING_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// F11-07:控制帧丢弃累计(通道饱和/断连)。
+static CTRL_SEND_DROPPED: AtomicU64 = AtomicU64::new(0);
 
 struct MuxByteSink {
     pane_id: u64,
@@ -106,6 +125,138 @@ impl pty_bridge::BytesSink for MuxByteSink {
 /// True when this window thread is attached to `mica-mux` in Mode 2.
 pub(super) fn is_attached() -> bool {
     MUX_CLIENT.with(|c| c.borrow().is_some())
+}
+
+/// F11-07:启动本窗口的控制面写线程。控制帧(resize/close/clear/
+/// layout/detach/spawn/resync)统一经此线程写 socket——UI 线程只做
+/// `try_send`(有界 [`MUX_CTRL_CHANNEL_CAP`]),daemon 卡顿、大粘贴
+/// 占住 `ConnWriter` 写锁或 socket 拥塞时不再冻结 UI(修前 `GuiSender::send`
+/// 无写超时,UI 线程同步写最长卡到 daemon 恢复)。
+fn spawn_ctrl_thread(client: &Rc<GuiClient>) {
+    let (tx, rx) = sync_channel::<GuiToMux>(MUX_CTRL_CHANNEL_CAP);
+    let sender = client.sender();
+    let window_id = client.window_id();
+    let ok = std::thread::Builder::new()
+        .name(format!("mux-ctrl-{window_id}"))
+        .spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                if let Err(e) = sender.send(&msg) {
+                    eprintln!("[mux-ctrl-{window_id}] 控制帧写出失败,控制线程退场:{e}");
+                    break;
+                }
+            }
+        })
+        .is_ok();
+    if ok {
+        MUX_CTRL_TX.with(|slot| *slot.borrow_mut() = Some(tx));
+    } else {
+        eprintln!("[mux] mux-ctrl 线程启动失败,控制帧将走丢弃计数路径");
+    }
+}
+
+/// F11-07:非阻塞投递控制帧。返回 false = 通道饱和/断开(帧被丢并计数
+/// ——控制帧幂等性:resize/close 丢帧由下一次同类调用或重同步兜底)。
+fn send_ctrl(msg: GuiToMux) -> bool {
+    let ok = MUX_CTRL_TX.with(|slot| {
+        slot.borrow()
+            .as_ref()
+            .is_some_and(|tx| tx.try_send(msg).is_ok())
+    });
+    if !ok {
+        let n = CTRL_SEND_DROPPED.fetch_add(1, Ordering::Relaxed);
+        if n == 0 || n.is_multiple_of(256) {
+            eprintln!(
+                "[mux] 控制通道饱和或已断开,累计丢弃控制帧 {}(含本次)",
+                n + 1
+            );
+        }
+    }
+    ok
+}
+
+/// F11-09:有界入队。超限策略:输出/重放帧直接丢新(记账 + 标记该 pane
+/// 待重同步);生命周期/元数据帧靠逐出最老一帧输出腾位(元数据保真)。
+fn enqueue_pending(msg: MuxToGui) {
+    fn pane_of(m: &MuxToGui) -> Option<u64> {
+        match m {
+            MuxToGui::PaneOutput { pane_id, .. }
+            | MuxToGui::PaneReplay { pane_id, .. }
+            | MuxToGui::PaneExited { pane_id, .. }
+            | MuxToGui::PaneClosed { pane_id, .. }
+            | MuxToGui::PaneMetaUpdated { pane_id, .. }
+            | MuxToGui::FocusPane { pane_id } => Some(*pane_id),
+            MuxToGui::Snapshot { .. }
+            | MuxToGui::PaneCreated { .. }
+            | MuxToGui::SpawnError { .. }
+            | MuxToGui::ServerShutdown => None,
+        }
+    }
+
+    fn is_output(m: &MuxToGui) -> bool {
+        matches!(m, MuxToGui::PaneOutput { .. } | MuxToGui::PaneReplay { .. })
+    }
+
+    MUX_PENDING.with(|q| {
+        let mut q = q.borrow_mut();
+        if q.len() < MUX_PENDING_CAP {
+            q.push_back(msg);
+            return;
+        }
+        if is_output(&msg) {
+            note_pending_drop(pane_of(&msg));
+            return;
+        }
+        match q.iter().position(is_output) {
+            Some(pos) => {
+                let evicted = q.remove(pos).expect("position 来自 iter,必命中");
+                note_pending_drop(pane_of(&evicted));
+                q.push_back(msg);
+            }
+            None => note_pending_drop(pane_of(&msg)),
+        }
+    });
+}
+
+fn note_pending_drop(pane_id: Option<u64>) {
+    let n = PENDING_DROPPED.fetch_add(1, Ordering::Relaxed);
+    if n == 0 || n.is_multiple_of(4096) {
+        eprintln!(
+            "[mux] MUX_PENDING 已满({MUX_PENDING_CAP}),累计丢弃 {} 帧输出(将触发 ring 重放重同步)",
+            n + 1
+        );
+    }
+    if let Some(pane_id) = pane_id {
+        MUX_DESYNC_PANES.with(|v| {
+            let mut v = v.borrow_mut();
+            if !v.contains(&pane_id) {
+                v.push(pane_id);
+            }
+        });
+    }
+}
+
+/// F11-01:请求 daemon 对 pane 做一次 ring 重放重同步。当前协议的枚举
+/// 形状被 server.rs 的穷举 match 冻结,无法新增 `RequestReplay` 变体——
+/// 借用 `TransferPane`-to-self:daemon(server.rs:1688-1716)收到后把
+/// pane 所有权重指回本窗并路由一次 `PaneReplay`(ring 尾流),app 侧
+/// 重放分支重建 Surface,即"清屏重拉快照"的轻量等价。daemon 侧原生
+/// 协同点( seq 逐帧缺口检测)见 audit_reports/f11_fix.md。
+fn flush_desync_requests() {
+    let panes = MUX_DESYNC_PANES.with(|v| std::mem::take(&mut *v.borrow_mut()));
+    if panes.is_empty() {
+        return;
+    }
+    let Some(client) = MUX_CLIENT.with(|c| c.borrow().clone()) else {
+        return;
+    };
+    let window_id = client.window_id();
+    for pane_id in panes {
+        eprintln!("[mux] pane {pane_id} 输出流出现丢弃,请求 daemon ring 重放重同步");
+        send_ctrl(GuiToMux::TransferPane {
+            pane_id,
+            target_window_id: window_id,
+        });
+    }
 }
 
 /// Connect this window to `mica-mux`'s binary GUI channel, hydrate any surviving panes
@@ -150,12 +301,14 @@ pub(super) unsafe fn attach(
                 focus_pane_id,
                 ..
             }) => break (panes, layout, focus_pane_id),
-            Ok(other) => MUX_PENDING.with(|q| q.borrow_mut().push_back(other)),
+            Ok(other) => enqueue_pending(other),
             Err(_) => return Err("mica-mux GUI channel closed before Snapshot".into()),
         }
     };
 
     MUX_CLIENT.with(|c| *c.borrow_mut() = Some(Rc::clone(&client)));
+    // F11-07:控制面写线程(此后本窗所有控制帧非阻塞投递)。
+    spawn_ctrl_thread(&client);
 
     if panes.is_empty() {
         return Ok(false);
@@ -212,6 +365,10 @@ unsafe fn build_mux_pane_state(
         strip_h(),
     );
     let (cols, rows) = grid_size(area, &metrics);
+    // F11-02:与 daemon(server.rs `clamp(10,500)` / `clamp(4,200)`)同界
+    // 钳制——超宽屏/小字号的未钳制网格会让 app Surface 与 daemon/PTY
+    // 永久失配,且水合判定 `(cols,rows) != attached` 恒真、永不收敛。
+    let (cols, rows) = mica_mux::gui_proto::clamp_grid(cols, rows);
 
     // T5:attach 到 mux 的 pane 重建同样跟随配置的 scrollback-limit
     // (Surface 只承载本地渲染视图;scrollback 存量在 daemon 侧)。
@@ -250,7 +407,8 @@ unsafe fn build_mux_pane_state(
     }
 
     if (cols, rows) != (attached.cols, attached.rows) {
-        let _ = client.send(&GuiToMux::PaneResize {
+        // F11-07:控制面帧走后台 mux-ctrl 线程(UI 不碰 socket 写)。
+        send_ctrl(GuiToMux::PaneResize {
             pane_id,
             cols,
             rows,
@@ -316,6 +474,9 @@ unsafe fn hydrate_snapshot(
 
     let mut new_tabs: Vec<TabState> = Vec::new();
     let mut initial_active_tab = 0usize;
+    // F11-05:mux pane 的真实 pid 在 daemon 手里(本地会话 detached,
+    // child_pid() 恒 None)——建 pane 时记录,发布 PaneCreated 时携带。
+    let mut pid_by_pane: HashMap<u64, Option<u32>> = HashMap::new();
 
     if let Some(snap) = layout {
         // C3 v2:多窗快照在 attach-all 窗口侧扁平化——全部窗口的标签依序
@@ -331,7 +492,9 @@ unsafe fn hydrate_snapshot(
             let mut tab_panes = Vec::new();
             for pid in tab_snap.layout.panes() {
                 if let Some(attached) = pane_map.remove(&pid) {
-                    tab_panes.push(build_mux_pane_state(hwnd, client, &attached, None)?);
+                    let pane = build_mux_pane_state(hwnd, client, &attached, None)?;
+                    pid_by_pane.insert(pane.id, attached.info.pid);
+                    tab_panes.push(pane);
                 }
             }
             if tab_panes.is_empty() {
@@ -364,6 +527,7 @@ unsafe fn hydrate_snapshot(
             attached.info.title.clone()
         };
         let pane = build_mux_pane_state(hwnd, client, &attached, None)?;
+        pid_by_pane.insert(pane.id, attached.info.pid);
         new_tabs.push(TabState {
             title,
             color: None,
@@ -393,7 +557,15 @@ unsafe fn hydrate_snapshot(
 
     for (ti, tab) in new_tabs.iter().enumerate() {
         for pane in &tab.panes {
-            window_ipc::pane_created(hwnd, ti, pane);
+            // F11-05:PaneCreated 携带 daemon 侧真实 pid(不走
+            // window_ipc::pane_created——其 pid 来自 detached 会话,恒 None)。
+            mux_pane_created(
+                hwnd,
+                ti,
+                pane.id,
+                pid_by_pane.get(&pane.id).copied().flatten(),
+                pane.terminal.initial_cwd.clone(),
+            );
         }
     }
 
@@ -408,6 +580,28 @@ unsafe fn hydrate_snapshot(
         resize_all_grids(rect.right.max(1) as f32, rect.bottom.max(1) as f32);
     }
     Ok(())
+}
+
+/// F11-05:mux pane 的 lifecycle 注册 + PaneCreated 事件——pid 直接取
+/// daemon 侧 `MicaPaneInfo.pid`;owner 登记沿用 `window_ipc::set_owner`
+/// (与 `window_ipc::pane_created` 的其余语义一致)。
+/// 注:`create_mux_pane` 路径的发布点在 tabs.rs(归他方代理),该路径
+/// 的 PaneCreated 仍为 pid=None——协同点记录于 audit_reports/f11_fix.md。
+fn mux_pane_created(
+    hwnd: HWND,
+    tab_index: usize,
+    pane_id: u64,
+    pid: Option<u32>,
+    cwd: Option<String>,
+) {
+    window_ipc::set_owner(pane_id, hwnd);
+    events::publish(events::WatchEvent::PaneCreated {
+        window_id: hwnd.0 as u64,
+        tab_index,
+        pane_id,
+        pid,
+        cwd,
+    });
 }
 
 /// Spawn a new mux-owned pane over the binary GUI channel (used by `tabs::create_pane_with_options`
@@ -444,6 +638,8 @@ pub(super) unsafe fn create_mux_pane(
         strip_h(),
     );
     let (cols, rows) = grid_size(area, &metrics);
+    // F11-02:与 daemon 同界钳制(同 build_mux_pane_state)。
+    let (cols, rows) = mica_mux::gui_proto::clamp_grid(cols, rows);
 
     let req_id = MUX_NEXT_REQ_ID.with(|c| {
         let v = c.get();
@@ -451,23 +647,25 @@ pub(super) unsafe fn create_mux_pane(
         v
     });
     let env = extra_env.cloned().unwrap_or_default();
-    client
-        .send(&GuiToMux::SpawnPane(GuiSpawnRequest {
-            request_id: req_id,
-            cwd: cwd.map(str::to_owned),
-            command: Some(shell_command.to_owned()),
-            argv: None,
-            env,
-            cols,
-            rows,
-            // T6: app-side GUI spawns stay on the local domain (the daemon
-            // routes wsl:/ssh: panes itself when a domain is ever chosen here).
-            domain_id: None,
-            owner: MicaPaneOwner::User,
-            split_from: None,
-            direction: None,
-        }))
-        .map_err(|e| format!("send SpawnPane to mica-mux failed: {e}"))?;
+    // F11-07:SpawnPane 帧经后台 mux-ctrl 线程写出(UI 不阻塞在
+    // ConnWriter 写锁/同步 socket 写上)。
+    if !send_ctrl(GuiToMux::SpawnPane(GuiSpawnRequest {
+        request_id: req_id,
+        cwd: cwd.map(str::to_owned),
+        command: Some(shell_command.to_owned()),
+        argv: None,
+        env,
+        cols,
+        rows,
+        // T6: app-side GUI spawns stay on the local domain (the daemon
+        // routes wsl:/ssh: panes itself when a domain is ever chosen here).
+        domain_id: None,
+        owner: MicaPaneOwner::User,
+        split_from: None,
+        direction: None,
+    })) {
+        return Err("mux 控制通道不可用,SpawnPane 未投递".into());
+    }
 
     let deadline = Instant::now() + Duration::from_secs(5);
     let attached = loop {
@@ -485,7 +683,7 @@ pub(super) unsafe fn create_mux_pane(
                 request_id: id,
                 message,
             }) if id == req_id => return Err(message),
-            Ok(other) => MUX_PENDING.with(|q| q.borrow_mut().push_back(other)),
+            Ok(other) => enqueue_pending(other),
             Err(_) => return Err("mica-mux disconnected during SpawnPane".into()),
         }
     };
@@ -493,33 +691,27 @@ pub(super) unsafe fn create_mux_pane(
     build_mux_pane_state(hwnd, &client, &attached, font_size)
 }
 
+/// F11-02 + F11-07:mux pane 的 resize 发送路径——与 daemon 同界钳制后经
+/// 后台 mux-ctrl 线程非阻塞发送。**不得触碰 TABS**:`tabs.rs::
+/// resize_terminal` 的全部热路径调用方(draw_frame/resize_all_grids)已持
+/// `borrow_mut`,此处再借即双借 panic → 进程 abort;本地网格修回钳制值
+/// 由 `resize_terminal` 在调用前完成(那里持有 `&mut Terminal`)。
 pub(super) fn resize_pane(pane_id: u64, cols: u16, rows: u16) {
-    MUX_CLIENT.with(|c| {
-        if let Some(client) = c.borrow().as_ref() {
-            let _ = client.send(&GuiToMux::PaneResize {
-                pane_id,
-                cols,
-                rows,
-            });
-        }
+    let (cols, rows) = mica_mux::gui_proto::clamp_grid(cols, rows);
+    send_ctrl(GuiToMux::PaneResize {
+        pane_id,
+        cols,
+        rows,
     });
 }
 
 /// Tab/Split `×` true kill: sends `GuiToMux::ClosePane` to terminate the PTY in `mica-mux`.
 pub(super) fn close_pane(pane_id: u64) {
-    MUX_CLIENT.with(|c| {
-        if let Some(client) = c.borrow().as_ref() {
-            let _ = client.send(&GuiToMux::ClosePane { pane_id });
-        }
-    });
+    send_ctrl(GuiToMux::ClosePane { pane_id });
 }
 
 pub(super) fn clear_attention(pane_id: u64) {
-    MUX_CLIENT.with(|c| {
-        if let Some(client) = c.borrow().as_ref() {
-            let _ = client.send(&GuiToMux::ClearAttention { pane_id });
-        }
-    });
+    send_ctrl(GuiToMux::ClearAttention { pane_id });
 }
 
 /// Snapshot current window tabs + `TabLayout` trees and persist via `mica-mux`.
@@ -577,7 +769,8 @@ pub(super) fn save_current_layout() {
             }],
         }
     });
-    let _ = client.send(&GuiToMux::SaveLayout(snap));
+    // F11-07:布局快照帧走后台 mux-ctrl 线程(daemon 持锁落盘期间 UI 不冻结)。
+    send_ctrl(GuiToMux::SaveLayout(snap));
 }
 
 /// C3:接收跨窗迁入的 mux pane——输入管道换绑到本窗的 GUI 连接(先建新
@@ -608,7 +801,8 @@ pub(super) fn adopt_mux_pane(t: &mut Terminal) {
     let old = std::mem::replace(&mut t.writeq, writeq);
     old.close();
     t.input_stage.clear();
-    let _ = client.send(&GuiToMux::TransferPane {
+    // F11-07:所有权迁移帧同样走后台 mux-ctrl 线程。
+    send_ctrl(GuiToMux::TransferPane {
         pane_id: t.pane_id,
         target_window_id: client.window_id(),
     });
@@ -621,22 +815,47 @@ pub(super) fn detach() {
     if let Some(client) = MUX_CLIENT.with(|c| c.borrow_mut().take()) {
         client.detach();
     }
+    // F11-07/F11-03:控制写线程随 detach 退场(丢弃 Sender → recv 出错退出);
+    // 积压与重同步待办一并清空。
+    MUX_CTRL_TX.with(|slot| *slot.borrow_mut() = None);
     MUX_PENDING.with(|q| q.borrow_mut().clear());
+    MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
 }
 
-/// Drain all queued & incoming `MuxToGui` frames on `WM_APP_MUX` (UI thread).
+/// Drain queued & incoming `MuxToGui` frames on `WM_APP_MUX` (UI thread).
+///
+/// F11-09:每泵最多消化 [`MUX_PUMP_FRAMES`] 帧,余量留给下一次
+/// WM_APP_MUX(泵间让出消息循环),不再"一次性 drain 全量 feed"。
+/// F11-03:`try_recv` 的 `Disconnected` 分支触发断连收尾(修前与
+/// Empty 同路退出,daemon 崩溃后画面冻结、输入无声丢弃、零提示)。
 pub(super) unsafe fn drain(hwnd: HWND) {
     let client = MUX_CLIENT.with(|c| c.borrow().clone());
     let mut frames = Vec::new();
     MUX_PENDING.with(|q| {
-        frames.extend(q.borrow_mut().drain(..));
+        let mut q = q.borrow_mut();
+        let take = q.len().min(MUX_PUMP_FRAMES);
+        frames.extend(q.drain(..take));
     });
+    let mut disconnected = false;
     if let Some(ref c) = client {
-        while let Ok(msg) = c.try_recv() {
-            frames.push(msg);
+        loop {
+            match c.try_recv() {
+                Ok(msg) => {
+                    if frames.len() < MUX_PUMP_FRAMES {
+                        frames.push(msg);
+                    } else {
+                        enqueue_pending(msg);
+                    }
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    disconnected = true;
+                    break;
+                }
+            }
         }
     }
-    if frames.is_empty() {
+    if frames.is_empty() && !disconnected {
         return;
     }
 
@@ -649,6 +868,23 @@ pub(super) unsafe fn drain(hwnd: HWND) {
             | MuxToGui::PaneOutput { pane_id, ref bytes } => {
                 let is_replay = matches!(msg, MuxToGui::PaneReplay { .. });
                 if bytes.is_empty() {
+                    continue;
+                }
+                // F11-08:ring 快照是字节级截断尾流(修前假定从头喂即可,
+                // 只防了双喂、防不住起点落在转义序列/UTF-8 中段)。重放帧
+                // 先做保守前缀修复;输出帧按流序原样喂。
+                let safe: &[u8] = if is_replay {
+                    let start = safe_replay_start(bytes);
+                    if start > 0 {
+                        eprintln!(
+                            "[mux] pane {pane_id} replay 前缀疑似截断序列/残字符,跳过 {start} 字节"
+                        );
+                    }
+                    &bytes[start..]
+                } else {
+                    bytes
+                };
+                if safe.is_empty() {
                     continue;
                 }
                 TABS.with(|tabs| {
@@ -676,18 +912,31 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                                 t.row_insts.clear();
                                 t.force_full = true;
                             }
-                            t.term.feed(bytes);
+                            t.term.feed(safe);
                             t.content_gen = t.content_gen.wrapping_add(1);
                             // mica-mux already answers DSR/OSC queries on its authoritative Surface.
                             let _ = t.term.take_pty_writes();
-                            if let Some(title) = t.term.take_title() {
-                                t.observed_title = title.clone();
-                                if is_active_pane {
-                                    tab.title = pretty_title(&title);
+                            // F11-06 + 自审返工:OSC 52 写向(tmux 复制/nvim
+                            // "+y)在 mux 模式同样转交系统剪贴板——但**重放帧
+                            // 不得消费**:ring 尾流里的历史 OSC 52 会用陈旧
+                            // 内容覆盖用户剪贴板(attach/transfer/resync 场景),
+                            // 历史 OSC 9 通知同理不得重放点亮 badge。
+                            if !is_replay {
+                                if let Some(text) = t.term.take_clipboard_out().pop() {
+                                    clipboard::set_text(&text);
                                 }
-                            }
-                            if let Some(cwd) = t.term.cwd() {
-                                t.observed_cwd = Some(cwd.to_owned());
+                                // F11-05:复用本地路径的 observe_output 语义——
+                                // 发布 CwdChanged/PromptStateChanged/TitleChanged/
+                                // BadgeChanged(含 shell-mark 溢出的
+                                // disconnect_lagged 一致性保障)。重放帧跳过:
+                                // 标题/元数据由 Snapshot 与 PaneMetaUpdated 提供。
+                                if let Some(title) = window_ipc::observe_output(t)
+                                    && is_active_pane
+                                {
+                                    // F10-07:重命名锁定的标签不被 OSC 0/2 覆写
+                                    tab.title = pinned_title_of_tab(tab)
+                                        .unwrap_or_else(|| pretty_title(&title));
+                                }
                             }
                             if ti != ACTIVE.get() {
                                 tab.dirty = true;
@@ -721,7 +970,14 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                                 if tab.panes.iter().any(|p| p.id == anchor_id) {
                                     let ps = pending_pane.take().expect("pane available");
                                     tab.layout.split(anchor_id, dir, new_id);
-                                    window_ipc::pane_created(hwnd, ti, &ps);
+                                    // F11-05:PaneCreated 带 daemon pid。
+                                    mux_pane_created(
+                                        hwnd,
+                                        ti,
+                                        ps.id,
+                                        pane.info.pid,
+                                        pane.info.cwd.clone(),
+                                    );
                                     tab.panes.push(ps);
                                     tab.focused = tab.panes.len() - 1;
                                     for p in tab.panes.iter_mut() {
@@ -737,7 +993,13 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                         let idx = TABS.with(|tabs| {
                             let mut guard = tabs.borrow_mut();
                             let idx = guard.len();
-                            window_ipc::pane_created(hwnd, idx, &ps);
+                            mux_pane_created(
+                                hwnd,
+                                idx,
+                                ps.id,
+                                pane.info.pid,
+                                pane.info.cwd.clone(),
+                            );
                             guard.push(TabState {
                                 title,
                                 color: None,
@@ -764,6 +1026,9 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                     for tab in tabs.borrow_mut().iter_mut() {
                         if let Some(p) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
                             p.terminal.exited = Some(exit_code);
+                            // F11-05:exit 类目事件补齐(修前 mux pane 的
+                            // 退出从不进 watch 流;与本地 poll_exits 同语义)。
+                            events::publish(events::WatchEvent::PaneExited { pane_id, exit_code });
                             dirty = true;
                             break;
                         }
@@ -819,12 +1084,26 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                     for tab in tabs.borrow_mut().iter_mut() {
                         let is_active_pane = tab.active_pane_id() == Some(pane_id);
                         if let Some(p) = tab.panes.iter_mut().find(|p| p.id == pane_id) {
+                            // F11-05:badge/title 变更发布(对照 observe_output
+                            // 语义:仅在真变化时发,避免 watch 流噪声)。
+                            if p.terminal.badge != badge {
+                                events::publish(events::WatchEvent::BadgeChanged {
+                                    pane_id,
+                                    badge: badge.clone(),
+                                });
+                            }
                             p.terminal.badge = badge;
                             p.terminal.mux_progress = from_mux_progress(progress);
-                            if !title.is_empty() {
+                            if !title.is_empty() && title != p.terminal.observed_title {
                                 p.terminal.observed_title = title.clone();
+                                events::publish(events::WatchEvent::TitleChanged {
+                                    pane_id,
+                                    title: title.clone(),
+                                });
                                 if is_active_pane {
-                                    tab.title = pretty_title(&title);
+                                    // F10-07:重命名锁定的标签不被 mux 元数据覆写
+                                    tab.title = pinned_title_of_tab(tab)
+                                        .unwrap_or_else(|| pretty_title(&title));
                                 }
                             }
                             dirty = true;
@@ -862,6 +1141,7 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                 if let Some(c) = MUX_CLIENT.with(|slot| slot.borrow_mut().take()) {
                     drop(c);
                 }
+                MUX_CTRL_TX.with(|slot| *slot.borrow_mut() = None);
                 should_close_window = true;
             }
             MuxToGui::Snapshot { .. }
@@ -873,11 +1153,225 @@ pub(super) unsafe fn drain(hwnd: HWND) {
         }
     }
 
+    // F11-01:本轮有积压丢弃的 pane 统一请求 ring 重放重同步。
+    if !disconnected {
+        flush_desync_requests();
+    }
+    if disconnected {
+        mark_mux_disconnected();
+        return;
+    }
     if should_close_window {
         let _ = PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
         return;
     }
     if dirty {
         draw_frame();
+    }
+    // F11-09:仍有积压 → 再投一泵,UI 在泵间保持消息循环响应。
+    if MUX_PENDING.with(|q| !q.borrow().is_empty()) {
+        let _ = PostMessageW(Some(hwnd), WM_APP_MUX, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// F11-03:mux daemon 异常断连(daemon 崩溃/被杀,非优雅 ServerShutdown)
+/// 的可见收尾。修前 `drain` 对 `Disconnected` 无分支——画面冻结、输入经
+/// `RejectedClosed` 无声丢弃、无提示、`is_attached()` 恒真。现行为:
+/// 清 MUX_CLIENT/控制通道(与 ServerShutdown 路径同款,但**不关窗**,
+/// 后续新标签按 tabs.rs 的未附着分支回落本地 ConPTY)、关闭各 mux pane
+/// 写队列(F11-10 保证欠账随即作废)、向每个 mux pane 画面注入断连提示。
+/// 不置 `exited`:pane 是否真死只有 daemon 知道,伪装退出码会误导
+/// restart/exit 展示——以画面提示为准。
+fn mark_mux_disconnected() {
+    eprintln!(
+        "[mux] GUI 通道异常断连(daemon 崩溃/被杀):清理附着态,mux pane 画面冻结并注入提示,输入停用"
+    );
+    if let Some(c) = MUX_CLIENT.with(|slot| slot.borrow_mut().take()) {
+        drop(c);
+    }
+    MUX_CTRL_TX.with(|slot| *slot.borrow_mut() = None);
+    MUX_PENDING.with(|q| q.borrow_mut().clear());
+    MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
+    let notice = "\r\n\u{1b}[31m[mica] 与 mica-mux 守护进程的连接已断开,此窗格画面冻结、输入停用;请关闭标签或重启应用。\u{1b}[0m\r\n";
+    TABS.with(|tabs| {
+        let mut dirty = false;
+        for tab in tabs.borrow_mut().iter_mut() {
+            for p in tab.panes.iter_mut() {
+                let t = &mut p.terminal;
+                if !t.mux_backed {
+                    continue;
+                }
+                // 输入侧:关队列(后续 stage_input 走 RejectedClosed,
+                // F11-10 保证遗留欠账随首拍 flush 作废,不再无声滞留)。
+                t.writeq.close();
+                t.input_stage.clear();
+                // UI 提示:直接注入 pane 画面(红色一行)。
+                t.term.feed(notice.as_bytes());
+                t.force_full = true;
+                t.content_gen = t.content_gen.wrapping_add(1);
+                dirty = true;
+            }
+        }
+        if dirty {
+            draw_frame();
+        }
+    });
+}
+
+/// F11-08:`PaneReplay` 载荷是 `RawOutputRing` 的**字节级截断尾流**
+/// (`push` 溢出时从任意字节偏移丢头),起点可能落在转义序列中段
+/// (如 `\e[38;5;` 的 `38;5;`)或 UTF-8 多字节字符中段。本函数做保守
+/// 前缀修复,返回可安全起喂的偏移:
+/// 1. 首字节是 CSI 参数字节(0x30..=0x3F)、参数段含 `;`、且终止符限定
+///    为 `'m'`(SGR final,截断尾流的绝对主形态)/ BEL(纯数字 OSC 尾)/
+///    ESC(干净序列起点)→ 判定截断残段,整段跳过。不认任意 final
+///    byte:正文 `"0;title"`(数字;字母)与残段 `"0;t"` 在字节层不可
+///    区分,`'m'`/BEL 限定把误伤面压到"正文以 数字;…m 开头"的极小集合,
+///    换取解析器把残段当文本/误判 SGR 的持久状态污染;
+/// 2. 落点若在 UTF-8 continuation byte 上,推进到下一字符起点(确定性)。
+fn safe_replay_start(bytes: &[u8]) -> usize {
+    let mut i = 0usize;
+    if let Some(&b0) = bytes.first()
+        && (0x30..=0x3F).contains(&b0)
+    {
+        let window_end = bytes.len().min(32);
+        let mut j = 0usize;
+        let mut saw_sep = false;
+        let mut terminate = None;
+        while j < window_end {
+            let b = bytes[j];
+            match b {
+                b';' => saw_sep = true,
+                // 仅 SGR final('m')/BEL/ESC 可终止残段;其余"final 形态"
+                // 字节更可能是正文(见 doc),按正文放行。
+                b'm' | 0x07 | 0x1B => {
+                    terminate = Some(j);
+                    break;
+                }
+                b if (0x30..=0x3F).contains(&b) => {}
+                _ => break,
+            }
+            j += 1;
+        }
+        if saw_sep && let Some(end) = terminate {
+            i = if bytes[end] == 0x1B { end } else { end + 1 };
+        }
+    }
+    // UTF-8 边界对齐:continuation byte(10xxxxxx)不能作字符起点。
+    while i < bytes.len() && (bytes[i] & 0xC0) == 0x80 {
+        i += 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // ---- F11-02 返工回归锁:resize_pane 不得触碰 TABS ----
+
+    /// 上游热路径(`draw_frame`/`resize_all_grids`)持 TABS `borrow_mut`
+    /// 调用 `resize_terminal` → `resize_pane`;该函数若再借 TABS 即双借
+    /// panic(无 catch_unwind → 进程 abort)。持借用直接调用以锁定结构。
+    #[test]
+    fn resize_pane_does_not_reenter_tabs_borrow() {
+        TABS.with(|tabs| {
+            let guard = tabs.borrow_mut(); // 模拟上游热路径已持借用
+            super::resize_pane(0, 600, 300); // 超界值同时走钳制分支
+            drop(guard);
+        });
+    }
+
+    // ---- F11-08:重放前缀安全对齐 ----
+
+    #[test]
+    fn safe_replay_start_skips_truncated_csi_tail() {
+        // ring 丢头后从 `\e[38;5;196m` 中段开始:参数残段 + final byte。
+        let bytes = b"38;5;196m rest";
+        let start = safe_replay_start(bytes);
+        assert_eq!(&bytes[start..], b" rest", "残段必须整段跳过");
+        // 纯数字参数的 OSC 尾部残段(BEL 终止)同理跳过。
+        let bytes = b"2;1\x07plain";
+        let start = safe_replay_start(bytes);
+        assert_eq!(&bytes[start..], b"plain");
+        // 含正文字母的 OSC 载荷尾(title):字母打断参数段 → 保守放行
+        // (按正文喂,不误跳——启发式的已知盲区,危害仅为残余文本)。
+        assert_eq!(safe_replay_start(b"0;title\x07plain"), 0);
+    }
+
+    #[test]
+    fn safe_replay_start_keeps_plain_text_and_esc_heads() {
+        // 正文以数字+分号开头(含空格打断参数段):按正文放行,不误跳。
+        assert_eq!(safe_replay_start(b"38;5 is fine"), 0);
+        assert_eq!(safe_replay_start(b"200 OK"), 0);
+        assert_eq!(safe_replay_start(b"192.168.0.1 hit"), 0);
+        // ESC 开头 = 干净的序列起点。
+        assert_eq!(safe_replay_start(b"\x1b[38;5;196m ok"), 0);
+        assert_eq!(safe_replay_start(b"plain text"), 0);
+        assert_eq!(safe_replay_start(b""), 0);
+        // 超窗(>32 字节无终止):保守放行。
+        let long_run = vec![b'1'; 40];
+        assert_eq!(safe_replay_start(&long_run), 0);
+    }
+
+    #[test]
+    fn safe_replay_start_aligns_utf8_boundary() {
+        // 头部截掉多字节字符的前缀字节:跳过 continuation byte(10xxxxxx)。
+        let bytes = b"\xa5\xa5\xe4\xb8\xadok";
+        let start = safe_replay_start(bytes);
+        assert_eq!(&bytes[start..], b"\xe4\xb8\xadok");
+        // 截断序列残段 + 残字符双重场景。
+        let bytes = b"7;1m\xa5ok";
+        let start = safe_replay_start(bytes);
+        assert_eq!(&bytes[start..], b"ok");
+    }
+
+    // ---- F11-09:积压有界 + 丢弃记账 + 元数据帧保真 ----
+
+    #[test]
+    fn pending_queue_is_bounded_and_drops_are_accounted() {
+        // TLS 面测试(cargo test 并行线程各自 TLS,互不污染)。
+        MUX_PENDING.with(|q| q.borrow_mut().clear());
+        MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
+        let before = PENDING_DROPPED.load(Ordering::Relaxed);
+
+        let output = || MuxToGui::PaneOutput {
+            pane_id: 1,
+            bytes: vec![b'x'; 8],
+        };
+        for _ in 0..MUX_PENDING_CAP {
+            enqueue_pending(output());
+        }
+        assert_eq!(MUX_PENDING.with(|q| q.borrow().len()), MUX_PENDING_CAP);
+
+        // 超限输出帧:丢新 + 计数 + 标记重同步。
+        enqueue_pending(output());
+        assert_eq!(
+            MUX_PENDING.with(|q| q.borrow().len()),
+            MUX_PENDING_CAP,
+            "超限输出帧不入队"
+        );
+        assert!(
+            PENDING_DROPPED.load(Ordering::Relaxed) > before,
+            "丢弃必须记账"
+        );
+        assert!(
+            MUX_DESYNC_PANES.with(|v| v.borrow().contains(&1)),
+            "被丢 pane 必须标记待重同步"
+        );
+
+        // 生命周期帧:逐出最老一帧输出腾位,自身保真入队。
+        enqueue_pending(MuxToGui::ServerShutdown);
+        assert_eq!(MUX_PENDING.with(|q| q.borrow().len()), MUX_PENDING_CAP);
+        assert!(
+            MUX_PENDING.with(|q| q
+                .borrow()
+                .back()
+                .is_some_and(|m| matches!(m, MuxToGui::ServerShutdown))),
+            "元数据帧必须保真入队"
+        );
+
+        MUX_PENDING.with(|q| q.borrow_mut().clear());
+        MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
     }
 }

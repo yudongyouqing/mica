@@ -27,8 +27,12 @@ pub fn handle_cli() -> i32 {
     fn next_id() -> u64 {
         REQ_ID.fetch_add(1, Ordering::Relaxed)
     }
-    // 崩溃档案(M5b/T1):任何后续 panic 都有 dmp——先于一切安装
+    // 崩溃档案(M5b/T1):任何后续 panic 都有 dmp——先于一切安装。
+    // F9-03 接线:handle_cli 恒运行在进程主线程(UI 线程),先登记再
+    // 分发——`--panic-test` 等早期 panic 才能落 dmp(未登记线程按后台
+    // 线程只写 txt,crash.rs 集成测试会断言 dmp 存在)。
     app::crash::install();
+    app::crash::register_ui_thread();
     let args: Vec<String> = std::env::args().skip(1).collect();
     let is_detached_mux_serve = args.first().map(String::as_str) == Some("mux")
         && args.get(1).map(String::as_str) == Some("serve");

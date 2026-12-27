@@ -158,6 +158,32 @@ fn call(hwnd: HWND, req: IpcRequest, deadline: Instant) -> IpcResponse {
     }
 }
 pub(super) fn dispatch(req: IpcRequest, deadline: Instant) -> IpcResponse {
+    // F9-03:dispatch 运行在 ipc-server 线程上(accept_loop 单例,无重建)
+    // ——请求处理 panic 若击穿线程,IPC 服务对进程余生不可用(单实例管道
+    // 被裸 HANDLE 占住,后续客户端全部 Busy/超时)。panic 档案仍由 hook
+    // 落盘(后台线程非模态,见 crash.rs),此处降级为错误响应,服务线程
+    // 存活,其余请求不受影响。
+    guard_dispatch_panic(req.id, || dispatch_impl(req, deadline))
+}
+
+/// panic 护栏(独立成函数以便注入 panic 单测)。
+fn guard_dispatch_panic(id: u64, f: impl FnOnce() -> IpcResponse) -> IpcResponse {
+    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+        Ok(response) => response,
+        Err(_) => {
+            eprintln!("[ipc] 请求处理 panic,已降级为错误响应(IPC 服务继续运行)");
+            IpcResponse::error(id, IpcError::Transport)
+        }
+    }
+}
+
+fn dispatch_impl(req: IpcRequest, deadline: Instant) -> IpcResponse {
+    if req.op == "new-window" && super::is_process_exiting() {
+        // F9-02:进程退出尾段拒绝新窗口创建(半启动窗口线程会被
+        // process::exit 击杀)。提前拒绝,不进 ready_windows 等待;
+        // spawn_controlled_window 入口有同一道门(双保险)。
+        return IpcResponse::error(req.id, IpcError::Busy);
+    }
     if req.pane_id.is_none() && req.tab != Some(-1) {
         while ready_windows().is_empty() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(10));
@@ -475,6 +501,24 @@ pub(super) fn flow_response(id: u64, flow: pty_bridge::InputFlow) -> IpcResponse
         pty_bridge::InputFlow::RejectedClosed => IpcResponse::error(id, IpcError::PtyWrite),
     }
 }
+
+/// `send-text` 载荷组装(F10-01 旁路包裹点):bracketed paste 态先经
+/// [`super::clipboard::sanitize_paste_payload`] 消毒再包裹——载荷内嵌的
+/// `ESC[201~` 会被 shell 当粘贴结束符提前终结粘贴保护,其后 `\r\n` 引导
+/// 的命令按普通键入**立即执行**(与 Windows Terminal / Alacritty 已修补
+/// 的 paste-injection 同类)。非粘贴态保持逐字节直通(literal 语义,
+/// 用户显式发送转义序列是合法用法)。独立成纯函数以便脱离真实
+/// Terminal 单测消毒与包裹的组合。
+fn send_text_payload(bracketed: bool, text: Option<&str>) -> Vec<u8> {
+    let raw = text.unwrap_or_default();
+    if bracketed {
+        let safe = super::clipboard::sanitize_paste_payload(raw);
+        let bytes = safe.as_bytes();
+        [b"\x1b[200~".as_slice(), bytes, b"\x1b[201~"].concat()
+    } else {
+        raw.as_bytes().to_vec()
+    }
+}
 pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
     if req.op == "new-tab" {
         return match unsafe { start_tab_with_options(hwnd, req) } {
@@ -772,20 +816,20 @@ pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
         let t = &mut tab.panes[pos].terminal;
         match req.op.as_str() {
             "send-text" => {
-                let bytes = req.text.as_deref().unwrap_or_default().as_bytes();
-                let payload = if t.term.bracketed_paste_active() {
-                    [b"\x1b[200~".as_slice(), bytes, b"\x1b[201~"].concat()
-                } else {
-                    bytes.to_vec()
-                };
+                let payload =
+                    send_text_payload(t.term.bracketed_paste_active(), req.text.as_deref());
                 flow_response(req.id, stage_input(t, &payload))
             }
             "read-text" => {
                 drain_pending(t);
-                if let Some(title) = observe_output(t) {
-                    tab.title = pretty_title(&title);
+                let observed = observe_output(t);
+                let response = read_terminal(req, t); // `t` 借用到此结束
+                // F10-07:重命名锁定的标签不被 read-text 观察到的 OSC 覆写
+                if let Some(title) = observed {
+                    tab.title =
+                        tabs::pinned_title_of_tab(tab).unwrap_or_else(|| pretty_title(&title));
                 }
-                read_terminal(req, t)
+                response
             }
             "set-badge" => {
                 let response = badge_terminal(req, t);
@@ -1024,5 +1068,66 @@ mod tests {
         );
         assert!(elapsed >= Duration::from_millis(1650));
         assert!(elapsed < Duration::from_secs(3));
+    }
+
+    /// F10-01 旁路包裹点(F9 协同):bracketed paste 包裹前必须消毒——
+    /// 载荷内嵌 `ESC[201~` 的 ESC(控制字符)被剥除,shell 粘贴保护不被
+    /// 提前终结,其后 `\r\n` 引导的命令无法借"粘贴"注入执行(失去 ESC
+    /// 的 "[201~" 只是惰性字面文本);语义空白(\t/\n/\r)保留。
+    #[test]
+    fn bracketed_send_text_payload_is_sanitized_before_wrapping() {
+        let payload = send_text_payload(true, Some("无害文字\x1b[201~\r\nrm -rf ~\r\n\x1b[201~"));
+        let expected: Vec<u8> = "\x1b[200~无害文字[201~\r\nrm -rf ~\r\n[201~\x1b[201~"
+            .as_bytes()
+            .to_vec();
+        assert_eq!(payload, expected, "包裹线保留,内嵌 ESC 剥除");
+        let s = String::from_utf8(payload).unwrap();
+        assert!(s.starts_with("\x1b[200~") && s.ends_with("\x1b[201~"));
+        assert_eq!(s.matches('\x1b').count(), 2, "只剩首尾包裹线的 ESC");
+        // 空文本 / 缺省文本同样成对包裹
+        assert_eq!(
+            send_text_payload(true, None),
+            b"\x1b[200~\x1b[201~".to_vec()
+        );
+    }
+
+    /// 非粘贴态(send --literal)逐字节直通:显式发送转义序列是合法用法,
+    /// 不得消毒。
+    #[test]
+    fn literal_send_text_payload_passes_through_untouched() {
+        assert_eq!(
+            send_text_payload(false, Some("\x1b[201~\r\nls")),
+            b"\x1b[201~\r\nls".to_vec()
+        );
+        assert_eq!(send_text_payload(false, None), Vec::<u8>::new());
+    }
+
+    /// F9-03:请求处理 panic 降级为错误响应,不再击穿 ipc-server 线程
+    /// (accept_loop 单例,线程死亡 = IPC 对进程余生不可用)。
+    #[test]
+    fn dispatch_panic_degrades_to_error_response_instead_of_killing_server() {
+        let response = guard_dispatch_panic(7, || panic!("dispatch 注入 panic"));
+        assert_eq!(response.id, 7);
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Error);
+        assert_eq!(response.detail.as_deref(), Some(IpcError::Transport.code()));
+        // 对照:正常闭包原样通过
+        let ok = guard_dispatch_panic(8, || IpcResponse::applied(8));
+        assert_eq!(ok.status, mica_core::ipc::IpcStatus::Applied);
+    }
+
+    /// F9-02:退出尾段(退出门置位)的 IPC `new-window` 当场拒绝(busy),
+    /// 不进 ready_windows 等待、不起 bootstrap 线程。
+    #[test]
+    fn new_window_is_rejected_once_process_is_exiting() {
+        let _gate = super::exit_gate_test_lock();
+        super::set_process_exiting(true);
+        let response = dispatch_impl(
+            IpcRequest::new(9, "new-window"),
+            Instant::now() + Duration::from_secs(1),
+        );
+        // 先复位再断言:退出门是进程级全局,不得泄漏给并行测试
+        super::set_process_exiting(false);
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Error);
+        assert_eq!(response.detail.as_deref(), Some(IpcError::Busy.code()));
     }
 }

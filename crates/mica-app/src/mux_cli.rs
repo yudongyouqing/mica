@@ -313,6 +313,43 @@ fn run_start(daemon: bool, socket: Option<String>, idle_grace_secs: Option<u64>)
     1
 }
 
+/// F12-01:`mux serve` 的"更新优雅停机"命名事件名,由端点派生
+/// (同一端点必同名)。更新器在放行 msiexec 前置位该事件,守护进程
+/// 据此走 `shutdown_graceful`,而不是被 Restart Manager 硬杀。
+pub(crate) fn update_stop_event_name(endpoint: &str) -> String {
+    format!(r"Local\mica-mux-update-shutdown-{:016x}", fnv1a64(endpoint))
+}
+
+/// FNV-1a 64(零依赖稳定哈希;仅用于事件命名,非安全用途)。
+fn fnv1a64(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for byte in text.as_bytes() {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
+
+/// 创建"更新优雅停机"命名事件(手动复位、初始未置位)。创建失败仅记
+/// 日志返回 None——更新器侧会退化为等待超时并给出 kill-server 指引。
+fn create_update_stop_event(endpoint: &str) -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::Win32::System::Threading::CreateEventW;
+    use windows::core::PCWSTR;
+    let name = update_stop_event_name(endpoint);
+    let wide: Vec<u16> = name.encode_utf16().chain([0]).collect();
+    // SAFETY: 名字缓冲存活至调用返回;句柄交由托盘线程等待
+    unsafe {
+        match CreateEventW(None, true, false, PCWSTR(wide.as_ptr())) {
+            Ok(handle) if !handle.is_invalid() => Some(handle),
+            Ok(_) => None,
+            Err(e) => {
+                eprintln!("mica mux serve: 更新停机事件创建失败({e});更新期间请手动 kill-server");
+                None
+            }
+        }
+    }
+}
+
 fn run_serve(socket: Option<String>, idle_grace_secs: Option<u64>) -> i32 {
     mica_core::pty::sanitize_conpty_host_path();
     let mut cfg = MuxConfig {
@@ -325,9 +362,10 @@ fn run_serve(socket: Option<String>, idle_grace_secs: Option<u64>) -> i32 {
     if let Some(secs) = idle_grace_secs {
         cfg.idle_grace = Duration::from_secs(secs);
     }
+    let stop_event = create_update_stop_event(&cfg.endpoint);
     match mica_mux::server::start(cfg) {
         Ok(running) => {
-            crate::mux_tray::run_with_tray(running);
+            crate::mux_tray::run_with_tray(running, stop_event);
             0
         }
         Err(e) => {
@@ -447,5 +485,18 @@ mod tests {
         );
         assert!(parse_args(&s(&["endpoint", "--bogus"])).is_err());
         assert!(parse_args(&s(&["unknown"])).is_err());
+    }
+
+    #[test]
+    fn update_stop_event_name_is_endpoint_derived_and_stable() {
+        // F12-01:同端点必同名(更新器与守护进程两侧独立计算必须对齐),
+        // 不同端点不同名(多守护进程互不误伤)。
+        let a = update_stop_event_name(r"\\.\pipe\mica-mux-ctl");
+        let b = update_stop_event_name(r"\\.\pipe\mica-mux-ctl");
+        let other = update_stop_event_name(r"\\.\pipe\custom-socket");
+        assert_eq!(a, b);
+        assert_ne!(a, other);
+        assert!(a.starts_with(r"Local\mica-mux-update-shutdown-"), "{a}");
+        assert_eq!(a.len(), "Local\\mica-mux-update-shutdown-".len() + 16);
     }
 }

@@ -290,21 +290,27 @@ pub(super) fn draw_frame() {
             let active = ACTIVE.get();
             TITLE_SNAP.with(|snap| {
                 let mut s = snap.borrow_mut();
+                // F10-07:窗口标题快照优先显示重命名锁定值(pinned),
+                // 其次全局 title 锁,最后标签自身标题。
+                let display = |tab: &crate::app::TabState| -> String {
+                    lock.clone()
+                        .or_else(|| pinned_title_of_tab(tab))
+                        .unwrap_or_else(|| tab.title.clone())
+                };
                 let changed = s.len() != guard.len()
                     || s.iter()
                         .zip(guard.iter().enumerate())
                         .any(|((a, was_active), (i, tab))| {
-                            *a != lock.as_deref().unwrap_or(tab.title.as_str())
-                                || *was_active != (i == active)
+                            *a != display(tab) || *was_active != (i == active)
                         });
                 if changed {
                     s.clear();
-                    s.extend(guard.iter().enumerate().map(|(i, tab)| {
-                        (
-                            lock.as_deref().unwrap_or(tab.title.as_str()).to_owned(),
-                            i == active,
-                        )
-                    }));
+                    s.extend(
+                        guard
+                            .iter()
+                            .enumerate()
+                            .map(|(i, tab)| (display(tab), i == active)),
+                    );
                 }
             });
         }
@@ -1059,38 +1065,52 @@ pub(super) fn draw_frame() {
                     return; // 批构建后 pane 已关:整批丢弃
                 };
                 gpu.renderer.set_atlas(&p.terminal.router.atlas());
+                // #199 Part 2 / F2-07 两趟合成:Kitty Graphics / Sixel inline
+                // images composited in z-order inside the same RenderPass,
+                // clipped to this pane's scissor rect. 负 z(`under_text`)
+                // 图像先于文本批绘制(文本叠加其上),其余保持在文本批之后
+                // ——与 core 侧 `VisibleImage::under_text()` 的分层契约一致。
+                // Zero overhead when the pane has no active images.
+                let visible = if p.terminal.term.has_images() {
+                    let mut v = p.terminal.term.visible_images();
+                    v.sort_by_key(|v| (v.z_index, v.placement_id));
+                    Some(v)
+                } else {
+                    None
+                };
+                if let Some(ref visible) = visible {
+                    draw_image_pass(
+                        &mut gpu.renderer,
+                        *pane_id,
+                        visible,
+                        true,
+                        Some(*scissor),
+                        batch.offset,
+                        batch.opacity,
+                        p.terminal.metrics.cell_width,
+                        p.terminal.metrics.line_height,
+                        &p.terminal.term,
+                    );
+                }
                 gpu.renderer.draw_batch_with_offset_and_opacity(
                     insts,
                     Some(*scissor),
                     batch.offset,
                     batch.opacity,
                 );
-                // #199 Part 2: Kitty Graphics / Sixel inline images composited in z-order
-                // inside the same RenderPass, clipped to this pane's scissor rect.
-                // Zero overhead when the pane has no active images.
-                if p.terminal.term.has_images() {
-                    let mut visible = p.terminal.term.visible_images();
-                    visible.sort_by_key(|v| (v.z_index, v.placement_id));
-                    let cw = p.terminal.metrics.cell_width;
-                    let lh = p.terminal.metrics.line_height;
-                    let [ox, oy] = batch.offset;
-                    for vis in visible {
-                        if let Some(stored) = p.terminal.term.image_data(vis.image_id) {
-                            let dest = [
-                                ox + vis.col as f32 * cw,
-                                oy + vis.row as f32 * lh,
-                                vis.cols as f32 * cw,
-                                vis.rows as f32 * lh,
-                            ];
-                            gpu.renderer.draw_stored_image(
-                                *pane_id,
-                                stored,
-                                dest,
-                                Some(*scissor),
-                                batch.opacity,
-                            );
-                        }
-                    }
+                if let Some(ref visible) = visible {
+                    draw_image_pass(
+                        &mut gpu.renderer,
+                        *pane_id,
+                        visible,
+                        false,
+                        Some(*scissor),
+                        batch.offset,
+                        batch.opacity,
+                        p.terminal.metrics.cell_width,
+                        p.terminal.metrics.line_height,
+                        &p.terminal.term,
+                    );
                 }
             });
         }
@@ -1117,6 +1137,36 @@ pub(super) fn draw_frame() {
         return_inst_buf(batch.insts);
     }
     return_inst_buf(strip_buf);
+}
+
+/// F2-07:按 `VisibleImage::under_text()` 标记绘制图像子集(单趟)。
+/// 负 z(z<0)批次在文本批**之前**调用、非负 z 批次在文本批**之后**
+/// 调用,同一 RenderPass 内按提交序合成即得"文本叠加在图上"的分层。
+#[allow(clippy::too_many_arguments)]
+fn draw_image_pass(
+    renderer: &mut Renderer,
+    pane_id: u64,
+    visible: &[mica_core::protocol::graphics::VisibleImage],
+    under_text: bool,
+    scissor: Option<(u32, u32, u32, u32)>,
+    offset: [f32; 2],
+    opacity: f32,
+    cell_width: f32,
+    line_height: f32,
+    term: &mica_core::surface::Surface,
+) {
+    let [ox, oy] = offset;
+    for vis in visible.iter().filter(|v| v.under_text() == under_text) {
+        if let Some(stored) = term.image_data(vis.image_id) {
+            let dest = [
+                ox + vis.col as f32 * cell_width,
+                oy + vis.row as f32 * line_height,
+                vis.cols as f32 * cell_width,
+                vis.rows as f32 * line_height,
+            ];
+            renderer.draw_stored_image(pane_id, stored, dest, scissor, opacity);
+        }
+    }
 }
 
 #[cfg(test)]
