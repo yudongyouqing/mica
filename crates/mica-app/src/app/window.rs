@@ -704,6 +704,9 @@ pub fn run_attach_mux(focus_pane_id: Option<u64>) {
 }
 
 pub fn run() {
+    // F9-03:主线程登记为 UI 线程——panic hook 据此区分致命(UI:模态 +
+    // minidump)与后台子组件故障(非模态,进程继续运行)
+    crash::register_ui_thread();
     // #59 启动计时锚(exec 起点近似;MICA_DEBUG_TIMING 门控输出分段)
     let t0 = std::time::Instant::now();
     // Take process startup metadata before any PTY can inherit private response paths.
@@ -842,13 +845,67 @@ pub fn run() {
     // watcher 已停),副窗各在各线程;计数归零(条件变量,零轮询)才让
     // main 返回(进程退出)。期间主线程纯 park,不再拥有任何窗口资源
     wait_all_windows_closed();
+    // F9-02:进程确定退出(计数归零)——先关门(此后一切新窗口创建请求
+    // 当场拒绝),再做收尾
+    set_process_exiting(true);
+    // F9-01/F9-02 确权:主线程在计数归零(WM_DESTROY)即被唤醒,此刻
+    // 在途窗口线程的 bootstrap(含 PTY spawn 与注册表登记)尚未完成。
+    // 限时等待其收尾;超时 = bootstrap 卡死(GPU 初始化等),确认放弃
+    // (进程即将退出,不能无限等;放弃窗口的会话记录按"未确认"保留,
+    // 见 orphan::clear_sessions_for_exit)
+    wait_bootstrap_done(Duration::from_secs(2));
+    // F9-02:复查 window_count——在途 bootstrap 完成会带来"幽灵 +1"
+    // (无人等待也无人消费);短暂等待其自然销毁,仍存活则确认放弃
+    if window_count() > 0 {
+        wait_all_windows_closed_timeout(Duration::from_secs(1));
+        let remaining = window_count();
+        if remaining > 0 {
+            eprintln!(
+                "[exit] 放弃 {remaining} 个退出尾段的在途窗口(进程即将退出,其会话记录留给下次启动 sweep)"
+            );
+        }
+    }
     // B1:最后一窗已关——收尾 QT 专属线程(投 WM_CLOSE → 注销热键 +
     // 回收会话,join 等它退出),再清孤儿注册表
     quickterm::shutdown_dedicated();
+    // F9-01:清孤儿注册表前限时等待 pty-reaper 排空(见该函数)——
+    // 排空失败时保留未确认记录,不再无差别清账
+    orphan::clear_sessions_for_exit();
     // #124 诊断:主线程离开 park 即将 process::exit——此后仍不退出 =
     // CRT/DLL 卸载(loader lock)卡死,不是窗口逻辑
-    orphan::clear_sessions_for_exit();
     eprintln!("[exit] 主线程离开 park,run() 返回,即将 process::exit");
+}
+
+/// 在途窗口 bootstrap 计数(F9-02):窗口线程启动 +1,`bootstrap_window`
+/// 返回(成功或失败)-1。run() 尾部限时等待归零 = 无窗口线程仍处半启动
+/// 态;此后 window_count 的变化只可能是已完成 bootstrap 的"幽灵窗"。
+static BOOTSTRAPS_IN_FLIGHT: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// 限时等待在途窗口 bootstrap 收尾。返回 false = 超时(仍有半启动线程)。
+fn wait_bootstrap_done(budget: Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    while BOOTSTRAPS_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire) > 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    true
+}
+
+/// 窗口线程 bootstrap 阶段的 RAII 计数守卫(panic 安全:unwind 也归还)。
+struct BootstrapGuard;
+impl BootstrapGuard {
+    fn enter() -> Self {
+        BOOTSTRAPS_IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        Self
+    }
+}
+impl Drop for BootstrapGuard {
+    fn drop(&mut self) {
+        BOOTSTRAPS_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// 起新窗口(2026-10-12 多窗口):新线程跑与主窗同构的窗口创建序——
@@ -930,6 +987,13 @@ fn spawn_window_impl(
     detach: Option<(POINT, SharedHwnd, mpsc::Sender<EmptyWindow>)>,
     cwd: Option<String>,
 ) {
+    // F9-02:退出门已置位(计数已归零,进程收尾中)——拒绝新窗口创建。
+    // 早退时 detach 的 tx 随参数释放,源的 DETACHING 挂起项自然收到
+    // Disconnected 并被 finish_detach 清理,不会悬留。
+    if super::is_process_exiting() {
+        eprintln!("[window] 进程退出中,拒绝创建新窗口(detach/new-window 请求被丢弃)");
+        return;
+    }
     // C3:mux 模式下每个新副窗都向 daemon 申请专属窗口槽(create_window)
     if detach.is_none() && mux_bridge::mux_mode_enabled() {
         mux_bridge::queue_window_attach();
@@ -937,6 +1001,10 @@ fn spawn_window_impl(
     if let Err(err) = std::thread::Builder::new()
         .name("mica-window".into())
         .spawn(move || unsafe {
+            // F9-03:窗口线程有自己的 wndproc 消息循环,登记为 UI 线程
+            crash::register_ui_thread();
+            // F9-02:bootstrap 阶段计数(run() 尾部限时等待其归零)
+            let _bootstrap = BootstrapGuard::enter();
             let settings = load_settings();
             let hinstance = HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW").0);
             let window = bootstrap_window(
@@ -947,6 +1015,7 @@ fn spawn_window_impl(
                 None,
                 cwd.as_deref(),
             );
+            drop(_bootstrap);
             if let Some((_, source, tx)) = detach {
                 if let Some((_, slot)) = &window {
                     let _ = tx.send(EmptyWindow(slot.clone()));
@@ -1204,11 +1273,17 @@ pub(super) fn spawn_controlled_window(
     req: IpcRequest,
     deadline: std::time::Instant,
 ) -> IpcResponse {
+    let id = req.id;
+    // F9-02:进程退出门——置位后拒绝新窗口创建(busy:实例活着但在收尾,
+    // 客户端勿盲目重试)。检查先于 mux 槽申请与线程 spawn。
+    if super::is_process_exiting() {
+        eprintln!("[window] 进程退出中,拒绝 IPC new-window(id={id})");
+        return IpcResponse::error(id, IpcError::Busy);
+    }
     // C3:mux 模式下 IPC `new-window` 同样附着专属窗口槽
     if mux_bridge::mux_mode_enabled() {
         mux_bridge::queue_window_attach();
     }
-    let id = req.id;
     let (tx, rx) = mpsc::sync_channel(1);
     if std::thread::Builder::new()
         .name("mica-window".into())
@@ -1216,11 +1291,16 @@ pub(super) fn spawn_controlled_window(
             if std::time::Instant::now() >= deadline {
                 return;
             }
+            // F9-03:窗口线程有自己的 wndproc 消息循环,登记为 UI 线程
+            crash::register_ui_thread();
+            // F9-02:bootstrap 阶段计数(run() 尾部限时等待其归零)
+            let _bootstrap = BootstrapGuard::enter();
             INITIAL_REQUEST.with(|r| *r.borrow_mut() = Some(req));
             INITIAL_DEADLINE.set(Some(deadline));
             let settings = load_settings();
             let hinstance = HINSTANCE(GetModuleHandleW(None).expect("GetModuleHandleW").0);
             let window = bootstrap_window(hinstance, &settings, false, None, None, None);
+            drop(_bootstrap);
             let response = INITIAL_RESPONSE
                 .with(|r| r.borrow_mut().take())
                 .unwrap_or_else(|| IpcResponse::error(id, IpcError::SpawnFailed));
@@ -1289,5 +1369,50 @@ mod tests {
         assert_eq!(super::super::window_destroyed(), 0);
         waiter.join().expect("归零后等待者被唤醒并返回");
         assert_eq!(super::super::window_count(), 0);
+    }
+
+    /// F9-02:进程退出门置位后,spawn_controlled_window 当场拒绝
+    /// (busy)——不起 bootstrap 线程,半启动窗口不再有被 process::exit
+    /// 击杀的面。门是进程级全局:先复位再断言,不得泄漏给并行测试。
+    #[test]
+    fn controlled_window_spawn_is_rejected_once_process_is_exiting() {
+        let _gate = super::exit_gate_test_lock();
+        super::set_process_exiting(true);
+        let response = super::spawn_controlled_window(
+            IpcRequest::new(77, "new-window"),
+            std::time::Instant::now() + std::time::Duration::from_secs(2),
+        );
+        super::set_process_exiting(false);
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Error);
+        assert_eq!(
+            response.detail.as_deref(),
+            Some(IpcError::Busy.code()),
+            "退出门必须拒绝并回 busy"
+        );
+    }
+
+    /// F9-01/F9-02 确权等待:bootstrap 计数为零时立刻返回 true(退出序
+    /// 不空等);守卫 RAII 保证 unwind 也归还计数。
+    #[test]
+    fn bootstrap_done_wait_returns_immediately_when_nothing_in_flight() {
+        let start = std::time::Instant::now();
+        assert!(super::wait_bootstrap_done(std::time::Duration::from_secs(
+            1
+        )));
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(200),
+            "零在途时不得空等,耗时 {:?}",
+            start.elapsed()
+        );
+        // RAII 守卫:进入 +1,drop 归零(此后等待再次立即可证)
+        let guard = super::BootstrapGuard::enter();
+        assert_eq!(
+            super::BOOTSTRAPS_IN_FLIGHT.load(std::sync::atomic::Ordering::Acquire),
+            1
+        );
+        drop(guard);
+        assert!(super::wait_bootstrap_done(
+            std::time::Duration::from_millis(300)
+        ));
     }
 }

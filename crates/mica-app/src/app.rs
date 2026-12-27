@@ -398,6 +398,50 @@ pub(crate) fn wait_all_windows_closed() {
     }
 }
 
+/// F9-02:带预算的版本。返回 true = 计数已归零;false = 超时仍有窗口
+/// (退出序据此"确认放弃"——进程反正即将退出,不能无限等)。
+pub(crate) fn wait_all_windows_closed_timeout(timeout: Duration) -> bool {
+    let mut count = WINDOW_LIFECYCLE.0.lock().unwrap_or_else(|e| e.into_inner());
+    let deadline = std::time::Instant::now() + timeout;
+    while *count > 0 {
+        let Some(remain) = deadline.checked_duration_since(std::time::Instant::now()) else {
+            return false;
+        };
+        let (count_next, _) = WINDOW_LIFECYCLE
+            .1
+            .wait_timeout(count, remain)
+            .unwrap_or_else(|e| e.into_inner());
+        count = count_next;
+    }
+    true
+}
+
+/// 进程退出门(F9-02):`run()` 尾部计数归零(进程确定退出)即置位——
+/// 此后 window::spawn_controlled_window / window::spawn_window_impl /
+/// IPC `new-window` 一律拒绝新窗口创建。半启动窗口线程会被
+/// `process::exit` 击杀:PTY 已 spawn 的,shell+conhost 成双孤儿且注册表
+/// 已被退出序清掉(不可清理形态);置位后新请求当场拒绝,不再产生
+/// 被击杀面。
+static PROCESS_EXITING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 退出序置位(run() 尾部,计数归零后);测试可用 false 复位。
+pub(crate) fn set_process_exiting(exiting: bool) {
+    PROCESS_EXITING.store(exiting, std::sync::atomic::Ordering::Release);
+}
+
+/// 新窗口创建入口必须检查:置位 = 进程退出中,拒绝创建。
+pub(crate) fn is_process_exiting() -> bool {
+    PROCESS_EXITING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// 测试串行闸:退出门是进程级全局,置位/复位的用例并行会互踩
+/// (一方复位后另一方的被测入口放行,断言翻红)。
+#[cfg(test)]
+pub(crate) fn exit_gate_test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// 窗口级 GPU 资源(T7 + #187):`shared` 为进程级共享 Device/Pipeline/图集池;
 /// 每窗仅持有轻量级 `wgpu_surface` + `config` + `renderer`(独立 globals/instance 缓冲)。
 struct WindowGpu {
@@ -911,11 +955,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 // Ctrl+Shift+T 送 ^T 同类,keymap 分支修过硬编码漏了)
                 KEYMAP_ATE_CHAR.with(|c| c.set(true));
                 if let Some(text) = clipboard::get_text() {
+                    let mut outcome = PasteOutcome::Accepted;
                     TABS.with(|tabs| {
                         if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
-                            paste_text_to_tab(tab, &text);
+                            outcome = paste_text_to_tab(tab, &text);
                         }
                     });
+                    // F10-03 接线:借用已还,超容量拒绝段外提示
+                    warn_if_paste_rejected(outcome);
                 }
                 return LRESULT(0);
             }
@@ -1535,6 +1582,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             {
                 return LRESULT(0);
             }
+            let mut paste_outcome = PasteOutcome::Accepted;
             TABS.with(|tabs| {
                 if let Some(tab) = tabs.borrow_mut().get_mut(ACTIVE.get()) {
                     // 选区存在:先复制再读剪贴板,保证粘入的正是刚选中的文本
@@ -1544,10 +1592,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         clipboard::set_text(&sel);
                     }
                     if let Some(text) = clipboard::get_text() {
-                        paste_text_to_tab(tab, &text);
+                        paste_outcome = paste_text_to_tab(tab, &text);
                     }
                 }
             });
+            // F10-03 接线:TABS 借用已还,超容量拒绝段外提示
+            warn_if_paste_rejected(paste_outcome);
             LRESULT(0)
         }
         WM_MBUTTONDOWN => {
@@ -1917,8 +1967,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 }
                 if let Some(title) = title_opt {
                     // 锁定标题(Ghostty `title`):OSC 0/2 忽略;窗口标题
-                    // 保持锁定值(draw_frame titles 已同源,无需另写)
-                    let shown = pretty_title(&title);
+                    // 保持锁定值(draw_frame titles 已同源,无需另写)。
+                    // F10-07:重命名锁定的标签(pinned)同样不被 OSC 0/2 覆写。
+                    let shown = pinned_title_of_tab(&guard[tab_idx])
+                        .unwrap_or_else(|| pretty_title(&title));
                     guard[tab_idx].title = shown.clone();
                     if is_active {
                         let win_title = TITLE_LOCK.with(|t| t.borrow().clone()).unwrap_or(shown);

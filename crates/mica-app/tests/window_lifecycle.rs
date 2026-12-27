@@ -1274,3 +1274,81 @@ fn exit_close_to_exit_timing() {
     }
     assert!(exited, "30s 内未退出:真停滞而非慢(见上方分相计时)");
 }
+
+/// F9-01 回归(退出序 vs 孤儿注册表):正常关窗退出后,本实例 pid 名下
+/// 不得残留任何 **Running** 记录——干净会话由回收确认移除(Closing 残留
+/// 是合法设计:回收未确认时留给下次启动 sweep 按身份清残留)。旧退出序
+/// 在 reaper 未排空时把全部记录无差别抹掉,制造"宿主驻留却无身份可依"
+/// 的永久不可清理孤儿;此测试锁住"清账后注册表与真实会话状态一致"。
+#[test]
+fn exit_leaves_no_running_session_records_for_own_pid() {
+    let _g = guard().lock().unwrap_or_else(|e| e.into_inner());
+    // 自带 iso 目录的独立启动(launch_isolated 不回传路径,注册表断言
+    // 需要读 %LOCALAPPDATA%\mica\pty-sessions.txt)
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let iso = std::env::temp_dir().join(format!("mica-winlife-exit-reg-{unique}"));
+    let cfg_dir = iso.join("mica");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("config"),
+        "command = cmd.exe /Q /K\nquick-terminal-key = none\n",
+    )
+    .unwrap();
+    let user = format!("micawinexit{unique}");
+    *TEST_USER
+        .get_or_init(|| Mutex::new(String::new()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = user.clone();
+    let log_path = iso.join("stderr.log");
+    note_app_stderr(log_path.clone());
+    let mut app = ChildGuard(
+        Command::new(env!("CARGO_BIN_EXE_mica"))
+            .arg("--multi")
+            .env("APPDATA", &iso)
+            .env("LOCALAPPDATA", &iso)
+            .env("USERNAME", &user)
+            .env("MICA_CRASH_NOPROMPT", "1")
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log_path).unwrap())
+            .spawn()
+            .expect("launch mica"),
+    );
+    assert!(wait_ready(Duration::from_secs(20)), "IPC 未就绪");
+    let ws = wait_windows(app.0.id(), 1, Duration::from_secs(10));
+    // SAFETY: 目标是本测试启动的子进程窗口
+    unsafe {
+        let _ = PostMessageW(Some(ws[0]), WM_CLOSE, WPARAM(0), LPARAM(0));
+    }
+    assert!(
+        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(30)),
+        "关最后窗口后进程必须退出"
+    );
+
+    let registry = cfg_dir.join("pty-sessions.txt");
+    let text = std::fs::read_to_string(&registry).unwrap_or_default();
+    let pid = app.0.id();
+    let mut running = Vec::new();
+    let mut closing = 0usize;
+    for line in text.lines() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.len() != 7 || toks[0].parse::<u32>().ok() != Some(pid) {
+            continue;
+        }
+        match toks[6] {
+            "R" => running.push(line.to_string()),
+            "C" => closing += 1,
+            _ => {}
+        }
+    }
+    assert!(
+        running.is_empty(),
+        "退出后本 pid 名下不得残留 Running 记录(会话已全部关闭);残留:{running:?}\n注册表:{text}"
+    );
+    assert!(
+        closing <= 1,
+        "单会话干净退出后 Closing 残留应 ≤1(排空成功时为 0),实际 {closing}"
+    );
+}

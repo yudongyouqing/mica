@@ -17,20 +17,20 @@ use mica_core::{
 use mica_render::font::dwrite::DwriteRouter;
 use mica_render::frame::{build_rows, repack_into};
 use mica_render::pipeline::{Renderer, SharedGpu};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW,
-    IDC_ARROW, IsWindowVisible, LoadCursorW, MSG, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE,
-    WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY, WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW,
-    WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowRect, IDC_ARROW, IsWindowVisible, LoadCursorW, MSG,
+    PostMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_APP, WM_CHAR, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_HOTKEY,
+    WM_KEYDOWN, WM_PAINT, WM_SIZE, WM_TIMER, WNDCLASSEXW, WS_POPUP,
 };
 use windows::core::{HSTRING, w};
 
@@ -626,6 +626,54 @@ pub unsafe fn toggle() {
     }
 }
 
+/// F12-06:QT 下拉矩形应落在哪个显示器——焦点窗口优先(热键呼出时焦点
+/// 即用户当前工作区),无焦点(或焦点就是 QT 自己)退光标位置,再退
+/// MONITOR_DEFAULTTONEAREST 兜底。`init` 只固化过一次位置,主窗跨显示
+/// 器移动/关闭后,不重算会让 QT 永远落在旧屏幕顶。
+///
+/// 返回 `(x, y, w, h)`(显示器全宽 × 配置高度百分比,贴顶)。
+unsafe fn focused_monitor_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    let focus = GetForegroundWindow();
+    let mon = if !focus.0.is_null() && focus.0 != hwnd.0 {
+        MonitorFromWindow(focus, MONITOR_DEFAULTTONEAREST)
+    } else {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+    };
+    let mut mi = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+        return None;
+    }
+    let w = mi.rcMonitor.right - mi.rcMonitor.left;
+    let h = (mi.rcMonitor.bottom - mi.rcMonitor.top)
+        * i32::from(crate::app::quick_terminal_height())
+        / 100;
+    Some((mi.rcMonitor.left, mi.rcMonitor.top, w, h))
+}
+
+/// F12-06:显示器几何变化时的表面/网格重算(对齐 qt_draw 的 device-lost
+/// 重建分支与 reload_appearance 的 resize 分支;跨分辨率显示器才触发)。
+unsafe fn retarget_qt_surface(st: &mut QtState, hwnd: HWND, w: i32, h: i32) {
+    // SAFETY: 调用点持有 QT 状态(QT 专属 UI 线程);hwnd 即 QT 窗口
+    if let Ok(gpu) =
+        unsafe { super::render::init_window_gpu_with_size(hwnd, w.max(1) as u32, h.max(1) as u32) }
+    {
+        st._shared_gpu = gpu.shared;
+        st.gpu_epoch = gpu.epoch;
+        st.renderer = gpu.renderer;
+        st.renderer.set_clear_color(&st.terminal.palette);
+        st.wgpu_surface = gpu.wgpu_surface;
+        st.config = gpu.config;
+    }
+    let area = Rect::new(0.0, 0.0, w.max(1) as f32, h.max(1) as f32);
+    super::resize_terminal(&mut st.terminal, area);
+    st.terminal.force_full = true;
+}
+
 /// Showing via IPC has the same session/frame semantics as the hotkey, while
 /// repeated focus calls keep the terminal visible.
 pub(super) unsafe fn show() -> bool {
@@ -648,18 +696,54 @@ pub(super) unsafe fn show() -> bool {
     if !exists {
         return false;
     }
-    let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
-        hwnd,
-        Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
-        0,
-        0,
-        0,
-        0,
-        windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
-            | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
-            | windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
-    );
+    // F12-06:呼出即按焦点/光标所在显示器重算下拉矩形;几何与当前一致时
+    // 等价于旧 NOMOVE|NOSIZE 路径(同屏重呼零开销)。查询失败保守退回
+    // 原地显示,绝不因重算失手把 QT 弄丢。
+    let mut retarget: Option<(i32, i32, i32, i32)> = None;
+    if let Some((x, y, w, h)) = focused_monitor_rect(hwnd) {
+        let mut cur = RECT::default();
+        let moved = GetWindowRect(hwnd, &mut cur)
+            .map(|_| {
+                cur.left != x
+                    || cur.top != y
+                    || cur.right - cur.left != w
+                    || cur.bottom - cur.top != h
+            })
+            .unwrap_or(true);
+        if moved {
+            retarget = Some((x, y, w, h));
+        }
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+            x,
+            y,
+            w,
+            h,
+            windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
+        );
+    } else {
+        let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowPos(
+            hwnd,
+            Some(windows::Win32::UI::WindowsAndMessaging::HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            windows::Win32::UI::WindowsAndMessaging::SWP_NOMOVE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_NOSIZE
+                | windows::Win32::UI::WindowsAndMessaging::SWP_SHOWWINDOW,
+        );
+    }
     let _ = windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow(hwnd);
+    if let Some((_, _, w, h)) = retarget {
+        QT.with(|q| {
+            if let Some(st) = q.borrow_mut().as_mut() {
+                // SAFETY: QT 状态在本线程;表面/网格按新显示器几何重算
+                unsafe { retarget_qt_surface(st, hwnd, w, h) };
+            }
+        });
+    }
     QT.with(|q| {
         if let Some(st) = q.borrow_mut().as_mut() {
             st.terminal.force_full = true;
@@ -951,6 +1035,21 @@ fn hotkey_binding(value: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
             Key::PageUp => 0x21,
             Key::PageDown => 0x22,
             Key::Grave => 0xc0,
+            // F1-03 新功能键(mica-core Key 扩容)对应的 Win32 VK:
+            // QT 热键同样可绑 Insert / F1-F12
+            Key::Insert => 0x2d,
+            Key::F1 => 0x70,
+            Key::F2 => 0x71,
+            Key::F3 => 0x72,
+            Key::F4 => 0x73,
+            Key::F5 => 0x74,
+            Key::F6 => 0x75,
+            Key::F7 => 0x76,
+            Key::F8 => 0x77,
+            Key::F9 => 0x78,
+            Key::F10 => 0x79,
+            Key::F11 => 0x7a,
+            Key::F12 => 0x7b,
         },
     };
     let mut mods = MOD_NOREPEAT;
@@ -1226,11 +1325,15 @@ pub(super) fn apply_ipc(
             // Quick Terminal 没有标签条,自定义标签标题无落点
             "set-title" => IpcResponse::error(req.id, IpcError::BadTarget),
             "send-text" => {
-                let bytes = req.text.as_deref().unwrap_or_default().as_bytes();
+                // F10 协同:bracketed paste 包裹点路由到统一的粘贴消毒函数
+                // (clipboard::normalize_paste,孤立 \n → \r\n 的 ConPTY 语义)
+                // ——与主窗粘贴路径同一条消毒管线,QT 不再各走各的。
+                let text = req.text.as_deref().unwrap_or_default();
                 let payload = if t.term.bracketed_paste_active() {
-                    [b"\x1b[200~".as_slice(), bytes, b"\x1b[201~"].concat()
+                    let sanitized = crate::app::clipboard::normalize_paste(text);
+                    [b"\x1b[200~".as_slice(), sanitized.as_bytes(), b"\x1b[201~"].concat()
                 } else {
-                    bytes.to_vec()
+                    text.as_bytes().to_vec()
                 };
                 super::window_ipc::flow_response(req.id, accept_qt_input(t, &payload))
             }
@@ -1755,5 +1858,86 @@ mod tests {
         // 杀子回收会话(真 powershell 子进程不留孤儿)
         unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
         forget_state();
+    }
+
+    /// F12-06:呼出必须落到"焦点/光标所在显示器"的顶边下拉矩形(init 只
+    /// 固化过一次)。期望值用与生产同一把尺(`focused_monitor_rect`)计算,
+    /// 多显示器环境下断言的是"show 落地了重算结果",而非具体哪块屏。
+    #[test]
+    fn show_repositions_to_focused_monitor_geometry() {
+        let _lock = QT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = mica_core::config::settings::resolve(
+            "quick-terminal-key = none\nquick-terminal-height = 40",
+        )
+        .unwrap();
+        crate::app::seed_tls_for_tests(&settings);
+        // SAFETY: 本线程创建并拥有测试 QT(anchor null → 默认显示器)
+        unsafe { init(HWND(std::ptr::null_mut())) }.expect("QT init");
+        let hwnd = HWND(QT_HWND.with(|c| c.get()) as _);
+        unsafe { toggle() };
+        let expected = unsafe { focused_monitor_rect(hwnd) }.expect("monitor info");
+        let mut rect = RECT::default();
+        // SAFETY: 本线程自有 QT 窗口的只读几何查询
+        unsafe { GetWindowRect(hwnd, &mut rect) }.expect("GetWindowRect");
+        unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        forget_state();
+        let (x, y, w, h) = expected;
+        assert_eq!(
+            (
+                rect.left,
+                rect.top,
+                rect.right - rect.left,
+                rect.bottom - rect.top
+            ),
+            (x, y, w, h),
+            "show 必须把 QT 钉在当前显示器的顶边下拉矩形(全宽 × 40%)"
+        );
+    }
+
+    /// F10 协同:send-text 的 bracketed paste 包裹点必须经过统一粘贴消毒
+    /// (normalize_paste:孤立 \n → \r\n,ConPTY 语义),与主窗粘贴同管线。
+    #[test]
+    fn qt_send_text_bracketed_paste_routes_through_paste_sanitizer() {
+        let _lock = QT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::app::seed_tls_for_tests(&mica_core::config::settings::Settings::default());
+        // SAFETY: 本线程创建并拥有测试 QT
+        unsafe { init(HWND(std::ptr::null_mut())) }.expect("QT init");
+        let hwnd = HWND(QT_HWND.with(|c| c.get()) as _);
+        QT.with(|q| {
+            q.borrow_mut()
+                .as_mut()
+                .unwrap()
+                .terminal
+                .term
+                .feed(b"\x1b[?2004h");
+        });
+        assert!(
+            QT.with(|q| q
+                .borrow()
+                .as_ref()
+                .unwrap()
+                .terminal
+                .term
+                .bracketed_paste_active()),
+            "前置:bracketed paste 模式已开启"
+        );
+        let mut req = mica_core::ipc::IpcRequest::new(77, "send-text");
+        req.text = Some("a\nb".to_string());
+        let response = apply_ipc(hwnd, &req);
+        let pending = QT.with(|q| {
+            q.borrow()
+                .as_ref()
+                .unwrap()
+                .terminal
+                .writeq
+                .pending_for_test()
+        });
+        unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        forget_state();
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Applied);
+        assert_eq!(
+            pending, b"\x1b[200~a\r\nb\x1b[201~",
+            "孤立 \n 必须先消毒成 \r\n 再包 bracketed paste(旧行为原样直发 \n)"
+        );
     }
 }

@@ -151,6 +151,40 @@ fn closed_queue_reports_rejected_not_silent() {
     assert!(stage.is_empty(), "关闭后暂存不收");
 }
 
+/// F11-10:写失败关队后遗留欠账必须作废——修前 flush_into 对
+/// PushFlow::Closed 保持暂存原样,`flush_all_panes`(input.rs)恒见
+/// 非空暂存 → `any_debt` 恒真 → timer 8 以 30ms 无限重武装空转
+/// (pane 已死仍 33 次/秒 UI 唤醒,欠账滞留 ≤512KiB 直至 pane 关闭)。
+/// 修后:关闭态 flush_into 作废欠账返回 0 → 视为无债 → 定时器撤销。
+#[test]
+fn flush_into_discards_debt_once_queue_is_closed() {
+    // 无 writer(队列只进不出)制造真实欠账:队列 1MiB 填满后余量进暂存
+    let q = WriteQueue::new();
+    let mut stage = InputStage::new();
+    let payload = vec![b'P'; WRITE_QUEUE_BYTES + INPUT_STAGE_BYTES / 2];
+    assert_eq!(
+        stage_into(&mut stage, &q, &payload),
+        InputFlow::Debt(INPUT_STAGE_BYTES / 2),
+        "队列满后余量必须形成有界欠账"
+    );
+    assert!(!stage.is_empty(), "欠账在");
+    // 灌入路径对 open 队列保持欠账(队列仍满,装不下)
+    assert_eq!(
+        stage.flush_into(&q),
+        INPUT_STAGE_BYTES / 2,
+        "队列满,欠账原样"
+    );
+    // 写失败路径关队(abandon_on_write_failure 同款效果:closed=true)
+    q.close();
+    assert_eq!(stage.flush_into(&q), 0, "关闭后欠账必须作废(返回无债)");
+    assert!(
+        stage.is_empty(),
+        "关闭后暂存必须清空,timer 8 才能按无债撤销"
+    );
+    // 再次 flush 幂等零开销
+    assert_eq!(stage.flush_into(&q), 0);
+}
+
 #[test]
 fn overflow_counted_and_visible() {
     let q = WriteQueue::new();

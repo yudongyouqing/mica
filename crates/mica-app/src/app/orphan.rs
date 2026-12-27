@@ -660,6 +660,10 @@ impl Registry {
             s
         };
         let Ok(mut f) = std::fs::File::create(&tmp) else {
+            eprintln!(
+                "[orphan] 注册表临时文件创建失败({}),本轮变更丢失",
+                tmp.display()
+            );
             return; // 注册表是崩溃清理的辅助面:写失败不致命
         };
         if f.write_all(body.as_bytes()).is_err() {
@@ -668,13 +672,27 @@ impl Registry {
         }
         let _ = f.sync_all();
         drop(f);
-        // SAFETY: 路径来自本侧构造;REPLACE_EXISTING + WRITE_THROUGH 原子替换
+        // SAFETY: 路径来自本侧构造;REPLACE_EXISTING + WRITE_THROUGH 原子替换。
+        // 目标可能被杀毒/索引器短暂以无 DELETE 共享的方式打开——有界重试,
+        // 静默丢写会让确认移除/关闭标记落空,记录与真实状态脱节。
         unsafe {
             let src = windows::core::HSTRING::from(tmp.as_os_str());
             let dst = windows::core::HSTRING::from(self.path.as_os_str());
             let flags = windows::Win32::Storage::FileSystem::MOVEFILE_REPLACE_EXISTING
                 | windows::Win32::Storage::FileSystem::MOVEFILE_WRITE_THROUGH;
-            if MoveFileExW(&src, &dst, flags).is_err() {
+            let mut replaced = false;
+            for _ in 0..3 {
+                if MoveFileExW(&src, &dst, flags).is_ok() {
+                    replaced = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            if !replaced {
+                eprintln!(
+                    "[orphan] 注册表原子替换失败({}),本轮变更丢失",
+                    self.path.display()
+                );
                 let _ = std::fs::remove_file(&tmp);
             }
         }
@@ -728,6 +746,47 @@ impl Registry {
         self.modify(|all| {
             all.retain(|r| r.mica_pid != mica_pid);
         });
+    }
+
+    /// 进程退出序清账(F9-01):**只清已确认的 Closing 记录**——
+    /// - `Closing` = 回收尚未确认(设计契约:回收确认才移除)。reaper
+    ///   排空成功时它们本就该被确认移除,此处再清只是幂等兜底;排空
+    ///   失败(超时/降级 forget)时宿主可能仍驻留,**必须保留**给下次
+    ///   启动 sweep 按登记身份清残留——旧退出序无差别抹掉 Closing,
+    ///   正是"宿主驻留 + 无记录 = 永久不可清理孤儿"的复活路径。
+    /// - `Running` = 关闭从未发起(会话可能仍活,如退出尾段被放弃的
+    ///   半启动窗):无论排空与否都保留,下次启动 sweep 见 owner 已死,
+    ///   按身份核实后连 shell 带宿主一并清理——清掉反而丢失活会话的
+    ///   唯一清理凭据。
+    pub fn clear_for_exit(&self, mica_pid: u32, reaper_confirmed: bool) {
+        let mut retained_unconfirmed = 0usize;
+        self.modify(|all| {
+            all.retain(|r| {
+                if r.mica_pid != mica_pid {
+                    return true;
+                }
+                // Running:关闭从未发起(会话可能仍活,如放弃中的半启动窗)
+                // ——无论排空与否都保留;Closing:回收未确认(排空超时/降级
+                // forget)——宿主可能仍驻留,保留给下次 sweep 清残留;排空
+                // 成功时本就该被确认移除,此处清除只是幂等兜底。
+                let keep = r.state == RecordState::Running || !reaper_confirmed;
+                if keep {
+                    retained_unconfirmed += 1;
+                }
+                keep
+            });
+        });
+        if retained_unconfirmed > 0 {
+            eprintln!(
+                "[orphan] 退出序:保留 {retained_unconfirmed} 条未确认记录(排空{}),\
+                 留给下次启动 sweep 按身份核实处置",
+                if reaper_confirmed {
+                    "成功"
+                } else {
+                    "超时/降级"
+                }
+            );
+        }
     }
 
     /// 当前登记的全部会话(诊断/测试面)。只读,自带短事务。
@@ -899,15 +958,50 @@ fn track_since_impl(registry: &Registry, probe: &SpawnProbe, child_pid: u32) {
     });
 }
 
-/// 进程退出序:本进程记录全清。先限时等 worker 排空在途登记(T2:
-/// 异步 Track 尚未落盘时直接清理会漏删,残留记录由下次启动 sweep 兜底,
-/// 但排空能避免常见的"快速开关标签"窗口)。
-pub fn clear_sessions_for_exit() {
+/// 限时排空 orphan-worker(Flush 确认):在途 Track/MarkClosing/Remove
+/// 落盘后才继续,否则退出序的清账会漏掉异步登记。
+fn flush_orphan_worker(budget: std::time::Duration) {
     let (ack_tx, ack_rx) = std::sync::mpsc::channel();
     if orphan_worker_tx().send(OrphanOp::Flush(ack_tx)).is_ok() {
-        let _ = ack_rx.recv_timeout(std::time::Duration::from_secs(2));
+        let _ = ack_rx.recv_timeout(budget);
     }
-    Registry::new(Registry::default_path()).clear_for(std::process::id());
+}
+
+/// 限时等待 pty-reaper 排空(F9-01):ClosePseudoConsole 在管道半死时可
+/// 陷内核秒级(lifecycle 模块自述),而 `process::exit` 会杀死 reaper
+/// 线程——未 Drop 的会话宿主从此无人回收。返回 true 仅当:
+/// - 在途计数归零(全部已入队任务完成 Drop),**且**
+/// - 全程零降级 forget(降级 forget 的宿主驻留,记录必须留待下次 sweep)。
+///
+/// 与 orphan-worker 是两条独立 FIFO:reaper 完成触发的确认移除
+/// (remove_closed_session_async)走 orphan-worker,调用方在等待后须再
+/// Flush 一次让确认落盘。
+fn reaper_drained_within(budget: std::time::Duration) -> bool {
+    let deadline = std::time::Instant::now() + budget;
+    while super::lifecycle::reaper_stats().2 != 0 {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    super::lifecycle::reaper_stats().1 == 0
+}
+
+/// 进程退出序(F9-01 重造):限时排空两条 FIFO 后才清账,且**只清已
+/// 确认的记录**——
+/// ① 排空 orphan-worker:异步 Track/MarkClosing 落盘(未落盘就清账会
+///    漏删;排空也能避免常见的"快速开关标签"窗口);
+/// ② 限时等待 pty-reaper 排空(有界 2s):给在途 ClosePseudoConsole
+///    完成的机会,而不是立刻 process::exit 杀死 reaper 线程;
+/// ③ 再排空 orphan-worker:reaper 完成触发的确认移除落盘;
+/// ④ 清账:排空成功 → 本进程记录已全部确认移除,幂等清账兜底;排空
+///    失败 → 未确认记录(Closing/降级 forget)**保留**,由下次启动
+///    sweep 按身份三元组核实处置(见 `Registry::clear_for_exit`)。
+pub fn clear_sessions_for_exit() {
+    flush_orphan_worker(std::time::Duration::from_secs(2));
+    let confirmed = reaper_drained_within(std::time::Duration::from_secs(2));
+    flush_orphan_worker(std::time::Duration::from_secs(2));
+    Registry::new(Registry::default_path()).clear_for_exit(std::process::id(), confirmed);
 }
 
 /// 启动期清杀入口:跨进程锁事务内 读 → 快照 → 纯计划 →(execute 时)
@@ -1313,5 +1407,138 @@ mod tests {
         );
         assert_eq!(got[0].mica_pid, std::process::id());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// F9-01:退出序清账语义(`clear_for_exit`)——
+    /// - 排空失败(false):本进程记录**全部保留**(Closing 宿主可能
+    ///   驻留、Running 会话可能仍活),留待下次启动 sweep;
+    /// - 排空成功(true):仅已确认 Closing 清(幂等兜底),Running 与
+    ///   他进程记录不动。
+    ///
+    /// 注册表事务走全机共享命名互斥体,并行用例/真实 Mica 实例竞争时
+    /// 单次操作可能锁超时被跳过——事务幂等,失败重试到期望态为止。
+    #[test]
+    fn clear_for_exit_keeps_unconfirmed_records() {
+        let dir = std::env::temp_dir().join(format!(
+            "mica-orphan-exit-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let reg = Registry::new(dir.join("sessions.txt"));
+        let me = (std::process::id(), 7u64);
+        let other = (999u32, 5u64);
+        let mine_running = rec_running(me, (200, 50), (300, 55));
+        let mine_closing = rec_closing(me, (201, 51), (301, 56));
+        let other_running = rec_running(other, (202, 52), (302, 57));
+        let other_closing = rec_closing(other, (203, 53), (303, 58));
+        let wanted = [mine_running, mine_closing, other_running, other_closing];
+
+        // 登记(幂等重试:track 按 child_pid 去重,重复登记安全)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            for rec in &wanted {
+                reg.track(*rec);
+            }
+            let present: Vec<u32> = reg.records().iter().map(|r| r.child_pid).collect();
+            if wanted.iter().all(|w| present.contains(&w.child_pid)) {
+                break;
+            }
+            eprintln!(
+                "[test] 登记未收敛,重试: present={present:?} file={:?}",
+                std::fs::read_to_string(reg.path_ref()).unwrap_or_default()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "注册表事务持续锁超时/写丢失(登记未收敛): present={present:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // 排空失败:什么都不清(旧退出序在这里无差别抹掉,正是
+        // "宿主驻留 + 无记录 = 永久孤儿"的复活路径)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            reg.clear_for_exit(me.0, false);
+            let got = reg.records();
+            if wanted
+                .iter()
+                .all(|w| got.iter().any(|r| r.child_pid == w.child_pid))
+            {
+                break;
+            }
+            eprintln!(
+                "[test] 排空失败路径未收敛,重试: got={:?} file={:?}",
+                got.iter().map(|r| r.child_pid).collect::<Vec<_>>(),
+                std::fs::read_to_string(reg.path_ref()).unwrap_or_default()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "排空失败路径必须保留全部记录(事务重试未收敛)"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+
+        // 排空成功:仅已确认 Closing 清;Running(关闭从未发起)与他进程记录保留
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let got = loop {
+            reg.clear_for_exit(me.0, true);
+            let got = reg.records();
+            if got.len() == 3 {
+                break got;
+            }
+            eprintln!(
+                "[test] 确认清账未收敛,重试: got={:?} file={:?}",
+                got.iter()
+                    .map(|r| (r.child_pid, r.state.as_char()))
+                    .collect::<Vec<_>>(),
+                std::fs::read_to_string(reg.path_ref()).unwrap_or_default()
+            );
+            assert!(
+                std::time::Instant::now() < deadline,
+                "只清已确认 Closing(事务重试未收敛): {got:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert!(
+            got.iter().all(|r| r.child_pid != 201),
+            "已确认 Closing 应移除"
+        );
+        assert!(
+            got.iter().any(|r| r.child_pid == 200),
+            "Running 必须保留(会话可能仍活,如放弃中的半启动窗)"
+        );
+        assert!(
+            got.iter().filter(|r| r.mica_pid == other.0).count() == 2,
+            "他进程记录不得触碰"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// F9-01:reaper 排空等待——无在途且无降级时立刻返回 true(退出序
+    /// 不空等)。REAPER_IN_FLIGHT / 降级计数是进程级全局,与 lifecycle
+    /// 回收测试共用串行闸;若并行用例已抬升降级计数,语义即变为"保留",
+    /// 与既有 condvar 测试同款跳过模式。
+    #[test]
+    fn reaper_drained_returns_quickly_when_idle() {
+        let _g = super::super::lifecycle::tests::global_test_guard();
+        let (_, fallback_before, inflight, _) = super::super::lifecycle::reaper_stats();
+        if fallback_before != 0 || inflight != 0 {
+            return; // 全局态被前置用例污染,断言不可判定
+        }
+        let start = std::time::Instant::now();
+        let drained = reaper_drained_within(std::time::Duration::from_secs(2));
+        let (_, fallback_after, _, _) = super::super::lifecycle::reaper_stats();
+        if fallback_after != fallback_before {
+            return; // 等待期间并行用例抬升了降级计数,不可判定
+        }
+        assert!(drained, "无在途且无降级时必须判定排空成功");
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(500),
+            "排空判定不得空等,耗时 {:?}",
+            start.elapsed()
+        );
     }
 }

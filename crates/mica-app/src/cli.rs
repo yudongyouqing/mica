@@ -170,15 +170,22 @@ pub(crate) fn parse(args: &[String], id: u64) -> Result<Command, String> {
                     target_set = true;
                 }
                 // Phase B 多窗 IPC 寻址:--window <id> 定向到指定窗口
-                // (id 与 `mica list` 的 WINDOW 列同源);focus 下亦算一种目标
+                // (id 与 `mica list` 的 WINDOW 列同源);focus 下亦算一种
+                // 目标——与 --pane/--tab/--qt 同锁互斥(F12-09:此前只置位
+                // 不检查,`focus --pane=5 --window=9` 被静默合并成双目标)
                 "--window" if matches!(command, "new-tab" | "focus" | "list") => {
                     let id: u64 = value
                         .unwrap()
                         .parse()
                         .map_err(|_| "--window 应为非负整数(mica list 的 WINDOW 列)")?;
-                    request.window_id = Some(id);
                     if command == "focus" {
+                        if target_set {
+                            return Err("只能指定一个目标".into());
+                        }
+                        request.window_id = Some(id);
                         target_set = true;
+                    } else {
+                        request.window_id = Some(id);
                     }
                 }
                 "--cwd" if launch => request.cwd = Some(value.unwrap().into()),
@@ -685,6 +692,37 @@ mod tests {
         ] {
             assert!(parse(&args(&invalid), 1).is_err(), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn focus_window_participates_in_target_mutex() {
+        // F12-09:focus 下 --window 与 --pane/--tab/--qt 互斥,双目标一律
+        // 拒绝(此前 --window 只置位不检查,`focus --pane=5 --window=9`
+        // 被静默合并成"窗口 9 内的 pane 5")
+        for invalid in [
+            vec!["focus", "--pane=5", "--window=9"],
+            vec!["focus", "--window=9", "--pane=5"],
+            vec!["focus", "--qt", "--window=9"],
+            vec!["focus", "--window=9", "--tab=1"],
+            vec!["focus", "--window=9", "--window=10"],
+        ] {
+            assert!(parse(&args(&invalid), 1).is_err(), "{invalid:?}");
+        }
+        // 非 focus 的 --window 不参与目标互斥,维持既有形态:
+        // new-tab --window=X 可带 cwd/list --window=X 照常定向
+        let Command::Control { request, .. } =
+            parse(&args(&["new-tab", "--window=9", "--cwd", "C:/w"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.window_id, Some(9));
+        assert_eq!(request.cwd.as_deref(), Some("C:/w"));
+        let Command::Control { request, .. } =
+            parse(&args(&["list", "--window=9", "--json"]), 1).unwrap()
+        else {
+            panic!("control")
+        };
+        assert_eq!(request.window_id, Some(9));
     }
 
     #[test]
