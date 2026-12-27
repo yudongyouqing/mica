@@ -14,10 +14,14 @@
 /// shaping 吃掉,精灵只拦到孤立字符,oh-my-posh 的 PUA 三角因字体缺字
 /// shaping 失败回落才偶然正常)。几何/Powerline 子集与 draw() 的命中集
 /// 严格一致,防止"covers 说有、draw 画不出"的回落死洞。
+/// F8-02:U+254C..254F(单双虚线制表符)在 draw_box 无对应臂,必须移出
+/// covers——否则这四个码位 covers=true/draw=None,落回字体墨迹,同一条
+/// TUI 边框线 sprite 几何与字体字形混排出接缝,恰是注释声明的死洞。
 pub fn covers(cp: u32) -> bool {
     matches!(
         cp,
-        0x2500..=0x257F
+        0x2500..=0x254B
+            | 0x2550..=0x257F
             | 0x2580..=0x259F
             | 0x2800..=0x28FF
             | 0x25A0
@@ -790,5 +794,25 @@ mod tests {
     fn out_of_range_returns_none() {
         assert!(draw(0x41, 10.0, 21.0).is_none(), "字母回落字体");
         assert!(draw(0x25FF, 10.0, 21.0).is_none(), "未覆盖几何形状回落字体");
+    }
+
+    /// F8-02 一致性锁:模块头声明的严格一致不变量——covers 说有的码位
+    /// draw 必画得出,covers 说无的 draw 必不画。此前 U+254C..254F 是
+    /// covers=true/draw=None 的回落死洞(covers 声明 0x2500..=0x257F 全段,
+    /// draw_box 无这四个码位的臂)。全 BMP 常用区逐码位遍历锁定。
+    #[test]
+    fn covers_matches_draw_hit_set_across_bmp() {
+        for cp in 0..0x11000u32 {
+            assert_eq!(
+                covers(cp),
+                draw(cp, 10.0, 21.0).is_some(),
+                "U+{cp:04X} covers/draw 命中集不一致"
+            );
+        }
+        // 收窄回归锁:虚线制表符四码位明确移出精灵,走字体路径
+        for cp in 0x254C..=0x254Fu32 {
+            assert!(!covers(cp), "U+{cp:04X} 应已移出 covers");
+            assert!(draw(cp, 10.0, 21.0).is_none());
+        }
     }
 }

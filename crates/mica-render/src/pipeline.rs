@@ -447,6 +447,15 @@ struct SharedAtlasEntry {
     _color_process_permit: Option<crate::font::atlas::BytePermit>,
 }
 
+/// One `set_atlas` sync result: the pinned textures, upload counters, and
+/// whether the RGBA color plane is stale/missing under quota pressure (F7-01)
+/// so the renderer can degrade color glyphs instead of sampling stale bounds.
+struct SyncOutcome {
+    textures: std::sync::Arc<SharedAtlasTextures>,
+    stats: AtlasStats,
+    color_degraded: bool,
+}
+
 struct SharedAtlasPool {
     entries: std::collections::HashMap<u64, SharedAtlasEntry>,
     tick: u64,
@@ -521,7 +530,7 @@ impl SharedAtlasPool {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         atlas: &GlyphAtlas,
-    ) -> Option<(std::sync::Arc<SharedAtlasTextures>, AtlasStats)> {
+    ) -> Option<SyncOutcome> {
         let _ = device.poll(wgpu::PollType::Poll);
         self.tick += 1;
         self.sweep_dead(queue);
@@ -686,7 +695,49 @@ impl SharedAtlasPool {
                 color_hit = false;
                 let color_bytes = atlas.color_texture().len();
                 let valid = atlas.color_width() <= max_dim && atlas.color_height() <= max_dim;
-                if let Some(cp) = valid.then(|| self.budget.reserve(color_bytes)).flatten() {
+                // F7-01:单色平面在放弃前有 evict_lru 循环 + poll 兜底,彩色
+                // 平面同样必须重试——一次 reserve 失败就放弃会留下过期的
+                // 小号纹理继续被绑定/上传/提交虚假 revision。
+                let mut cp = valid.then(|| self.budget.reserve(color_bytes)).flatten();
+                while cp.is_none() {
+                    if !self.evict_lru(queue) {
+                        break;
+                    }
+                    cp = valid.then(|| self.budget.reserve(color_bytes)).flatten();
+                }
+                if cp.is_none() {
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    cp = valid.then(|| self.budget.reserve(color_bytes)).flatten();
+                }
+                if cp.is_none() {
+                    // 最后兜底:退役本条目自己的过期彩色平面,把配额腾给下次
+                    // sync 的真实重建(新 revision)。重建成功前渲染端标记
+                    // color-degraded,越界彩色字形跳过绘制而非采到边缘垃圾。
+                    let mono = entry.textures.mono.clone();
+                    let epoch = self.next_epoch;
+                    self.next_epoch += 1;
+                    let stale = std::mem::replace(
+                        &mut entry.textures,
+                        std::sync::Arc::new(SharedAtlasTextures {
+                            mono,
+                            color: None,
+                            epoch,
+                        }),
+                    );
+                    let old_cp = entry._color_process_permit.take();
+                    queue.submit([]);
+                    queue.on_submitted_work_done(move || {
+                        if let Ok(t) = std::sync::Arc::try_unwrap(stale)
+                            && let Some(ct) = t.color
+                        {
+                            ct.destroy();
+                        }
+                        drop(old_cp);
+                    });
+                    let _ = device.poll(wgpu::PollType::Poll);
+                    cp = valid.then(|| self.budget.reserve(color_bytes)).flatten();
+                }
+                if let Some(cp) = cp {
                     let new_ct = device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("shared color glyph atlas (RGBA8)"),
                         size: color_size,
@@ -790,6 +841,12 @@ impl SharedAtlasPool {
             delta.cache_hits += usize::from(same_size);
         }
         entry.touched = self.tick;
+        // F7-01:彩色平面在配额承压下可能缺失或停留在过期的小号尺寸——
+        // 如实上报给渲染端,由它降级越界彩色字形,而不是提交虚假 revision。
+        let color_degraded = atlas.color_height() > 0
+            && entry.textures.color.as_ref().is_none_or(|t| {
+                t.width() != atlas.color_width() || t.height() != atlas.color_height()
+            });
         let out = std::sync::Arc::clone(&entry.textures);
         self.entries.insert(id, entry);
 
@@ -797,7 +854,11 @@ impl SharedAtlasPool {
         self.stats.upload_bytes += delta.upload_bytes;
         self.stats.texture_creations += delta.texture_creations;
         self.stats.cache_hits += delta.cache_hits;
-        Some((out, delta))
+        Some(SyncOutcome {
+            textures: out,
+            stats: delta,
+            color_degraded,
+        })
     }
 }
 
@@ -893,6 +954,20 @@ impl SharedGpu {
     }
 }
 
+/// F7-01:越界上传诊断(5 秒节流)。修复前脏矩形会被无条件写入过期的小号
+/// 旧纹理(wgpu 校验拒绝、上传静默丢失且 revision 被虚假提交);现在这一
+/// 形态在源头被跳过,此处仅留痕。
+fn log_out_of_bounds_upload_skip() {
+    static LAST: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+    let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5)) {
+        *last = Some(std::time::Instant::now());
+        eprintln!(
+            "Mica: skipped atlas upload exceeding stale texture bounds; rebuild retries when quota is released"
+        );
+    }
+}
+
 fn upload_plane_rect_raw(
     queue: &wgpu::Queue,
     scratch: &mut Vec<u8>,
@@ -903,6 +978,14 @@ fn upload_plane_rect_raw(
     rect: crate::font::atlas::Rect,
 ) -> u64 {
     if rect.w == 0 || rect.h == 0 {
+        return 0;
+    }
+    // F7-01:上传前必须断言矩形完全落在目标纹理内——宁可不传(保持已提交
+    // revision 不动、下帧重试),也不向过期小纹理越界写或提交虚假 revision。
+    if rect.u.saturating_add(rect.w) > texture.width()
+        || rect.v.saturating_add(rect.h) > texture.height()
+    {
+        log_out_of_bounds_upload_skip();
         return 0;
     }
     let bpp = bpp as usize;
@@ -1029,11 +1112,16 @@ pub struct Renderer {
     clear_color: wgpu::Color,
     base_clear_rgb: [f64; 3],
     surface_alpha: f32,
-    /// #77 背景图纹理(持有供 bind group;None = 无图)
-    bg_texture: Option<wgpu::Texture>,
-    bg_view: Option<wgpu::TextureView>,
+    /// #77 背景图(进程级共享纹理的引用;None = 无图/纯色保底)。
+    /// F7-02:同一图片跨窗复用同一 GPU 纹理并计入进程级背景纹理预算。
+    bg: Option<std::sync::Arc<crate::background::SharedBackground>>,
     /// #77 当前背景参数(写 globals 的缓存)
     bg_param: [f32; 4],
+    /// F7-01:彩色平面配额承压时置位——过期/缺失平面越界的彩色字形跳过
+    /// 绘制;热路径短路被禁用,每帧重试真实重建直到配额恢复。
+    color_degraded: bool,
+    /// F7-01 诊断:降级期间累计跳过的越界彩色字形实例数。
+    skipped_color_glyphs: usize,
     /// 帧目标(单 Pass 合批绘制):begin_frame 建立,draw_batch 记录到暂存缓冲,
     /// end_frame 一次性上传 + 单 RenderPass + 单次 queue.submit 后呈现。
     frame: Option<FrameTarget>,
@@ -1057,15 +1145,25 @@ pub struct Renderer {
     image_cache: std::collections::HashMap<(u64, u32), CachedGpuImage>,
     image_cache_bytes: usize,
     image_cache_tick: u64,
+    /// F7-03:已入队后台解码、尚未取用的内联图像 `(pane, id, revision)`。
+    /// 命中即从进程解码缓存上传;未命中则跳过本帧绘制,绝不阻塞 present。
+    pending_image_decodes: std::collections::HashSet<(u64, u32, u64)>,
 }
 
 /// One process-wide nonblocking retirement pump also services GPU shells which
 /// the Win32 driver workaround deliberately forgets at window close.
 const MAX_RETIREMENT_CONTEXTS: usize = 32;
 
+/// F7-04:健康设备上空提交在几个泵轮询(20ms)内必然完成;超过此宽限期仍未
+/// 完成 = 设备已丢失(wgpu 不会为 GPU 重置时在途的提交补发 work-done 闭包)。
+/// 此时强制归还退役槽位并核销进程图集账本,阻断预算棘轮缩水与 32 槽退役
+/// 配额泄漏(表现为新窗/QT 创建永久硬失败)。
+const RETIREMENT_GRACE: std::time::Duration = std::time::Duration::from_secs(3);
+
 struct PendingRetirement {
     device: wgpu::Device,
     done: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    enqueued_at: std::time::Instant,
     // Acquired before constructing a Renderer, transferred exactly once at
     // close. Active + queued + polling contexts share this practical bound.
     _slot: crate::font::atlas::BytePermit,
@@ -1098,7 +1196,21 @@ fn retirement_sender() -> anyhow::Result<&'static std::sync::mpsc::SyncSender<Pe
                     pending.extend(rx.try_iter());
                     pending.retain(|item| {
                         let _ = item.device.poll(wgpu::PollType::Poll);
-                        !item.done.load(std::sync::atomic::Ordering::Acquire)
+                        if item.done.load(std::sync::atomic::Ordering::Acquire) {
+                            return false;
+                        }
+                        if item.enqueued_at.elapsed() >= RETIREMENT_GRACE {
+                            // F7-04:设备已丢失,闭包永不再触发。退役槽位随
+                            // 条目 Drop 正常归还(槽位账本未被写销);进程图
+                            // 集账本一次性核销——搁浅在闭包里的租约成为
+                            // no-op,新设备的预约从基线重新记账。
+                            crate::font::atlas::gpu_atlas_budget().write_off_leases();
+                            eprintln!(
+                                "Mica: retirement device stopped completing work; released slot and wrote off in-flight atlas leases"
+                            );
+                            return false;
+                        }
+                        true
                     });
                     if !pending.is_empty() {
                         match rx.recv_timeout(std::time::Duration::from_millis(20)) {
@@ -1138,6 +1250,128 @@ fn pump_retirement(item: PendingRetirement) {
         | std::sync::mpsc::TrySendError::Disconnected(item)) = error;
         std::mem::forget(item);
     }
+}
+
+/// 进程级内联图像解码产物缓存上限(F7-03):PNG 在后台线程解码完成后存
+/// RGBA,窗口线程只上传;LRU 上限防止 revision churn 无界增长。
+const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// 解码任务队列深度:饱和即拒收(下一帧重试入队),为图流提供反压。
+const IMAGE_DECODE_QUEUE: usize = 8;
+
+type DecodedKey = (u64, u32, u64);
+
+struct DecodedImage {
+    width: u32,
+    height: u32,
+    rgba: std::sync::Arc<[u8]>,
+}
+
+enum DecodedEntry {
+    Ready(DecodedImage),
+    Failed,
+}
+
+fn decoded_entry_bytes(entry: &DecodedEntry) -> usize {
+    match entry {
+        DecodedEntry::Ready(image) => image.rgba.len(),
+        DecodedEntry::Failed => 0,
+    }
+}
+
+type DecodedCache = (
+    std::collections::HashMap<DecodedKey, (std::sync::Arc<DecodedEntry>, u64)>,
+    usize,
+    u64,
+);
+
+#[allow(clippy::type_complexity)]
+fn decoded_image_cache() -> &'static std::sync::Mutex<DecodedCache> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<DecodedCache>> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new((std::collections::HashMap::new(), 0, 0)))
+}
+
+struct DecodedImageJob {
+    key: DecodedKey,
+    png: Vec<u8>,
+    max_dim: u32,
+}
+
+/// PNG 解码(限幅与旧的内联路径一致):成功返回尺寸 + RGBA8。
+fn decode_png_off_thread(png: &[u8], max_dim: u32) -> Option<DecodedImage> {
+    let mut reader =
+        image::ImageReader::with_format(std::io::Cursor::new(png), image::ImageFormat::Png);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(max_dim);
+    limits.max_image_height = Some(max_dim);
+    limits.max_alloc = Some(MAX_GPU_IMAGE_BYTES as u64);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?;
+    let rgba = decoded.to_rgba8();
+    let (width, height) = (rgba.width(), rgba.height());
+    if width == 0 || height == 0 || width > max_dim || height > max_dim {
+        return None;
+    }
+    Some(DecodedImage {
+        width,
+        height,
+        rgba: rgba.into_raw().into(),
+    })
+}
+
+fn insert_decoded_image(key: DecodedKey, decoded: Option<DecodedImage>) {
+    let entry_bytes = decoded.as_ref().map_or(0, |image| image.rgba.len());
+    let entry = std::sync::Arc::new(match decoded {
+        Some(image) => DecodedEntry::Ready(image),
+        None => DecodedEntry::Failed,
+    });
+    let mut cache = decoded_image_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let (map, total, tick) = &mut *cache;
+    *tick = tick.wrapping_add(1);
+    if let Some((old, _)) = map.remove(&key) {
+        *total = total.saturating_sub(decoded_entry_bytes(&old));
+    }
+    while *total + entry_bytes > MAX_DECODED_IMAGE_BYTES {
+        let victim = map
+            .iter()
+            .filter(|&(k, _)| *k != key)
+            .min_by_key(|(_, (_, touched))| *touched)
+            .map(|(k, _)| *k);
+        let Some(victim) = victim else {
+            break;
+        };
+        if let Some((old, _)) = map.remove(&victim) {
+            *total = total.saturating_sub(decoded_entry_bytes(&old));
+        }
+    }
+    map.insert(key, (entry, *tick));
+    *total += entry_bytes;
+}
+
+/// 单例后台解码线程(F7-03):PNG 解码 + to_rgba8 全程离开窗口线程,
+/// present 不再被解码时长推迟。
+fn decoded_image_sender() -> Option<&'static std::sync::mpsc::SyncSender<DecodedImageJob>> {
+    static SENDER: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<DecodedImageJob>>> =
+        std::sync::OnceLock::new();
+    SENDER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::sync_channel::<DecodedImageJob>(IMAGE_DECODE_QUEUE);
+            let worker = std::thread::Builder::new()
+                .name("image-decode".into())
+                .spawn(move || {
+                    for job in rx.iter() {
+                        let decoded = decode_png_off_thread(&job.png, job.max_dim);
+                        insert_decoded_image(job.key, decoded);
+                    }
+                });
+            if worker.is_err() {
+                eprintln!("Mica: cannot start inline image decode worker");
+                return None;
+            }
+            Some(tx)
+        })
+        .as_ref()
 }
 impl Drop for Renderer {
     fn drop(&mut self) {
@@ -1320,9 +1554,10 @@ impl Renderer {
                 [c.r, c.g, c.b]
             },
             surface_alpha: 1.0,
-            bg_texture: None,
-            bg_view: None,
+            bg: None,
             bg_param: [0.0, 1.0, 1.0, 1.0],
+            color_degraded: false,
+            skipped_color_glyphs: 0,
             frame: None,
             frame_extent: (0, 0),
             frame_globals: Vec::with_capacity(globals_stride * 4),
@@ -1335,6 +1570,7 @@ impl Renderer {
             image_cache: std::collections::HashMap::new(),
             image_cache_bytes: 0,
             image_cache_tick: 0,
+            pending_image_decodes: std::collections::HashSet::new(),
         })
     }
 
@@ -1384,12 +1620,10 @@ impl Renderer {
         self.bound_atlas_key = None;
         self.image_cache.clear();
         self.image_cache_bytes = 0;
-        // #77 背景图可能是数 MiB 的 GPU 纹理:与图集/图像缓存同批释放
-        // (`set_background_image` 可随时重建,Drop 路径无需保留)。
-        if let Some(texture) = self.bg_texture.take() {
-            texture.destroy();
-        }
-        self.bg_view = None;
+        self.pending_image_decodes.clear();
+        // #77/F7-02:背景图是进程级共享纹理(可能仍被其他窗口引用),此处只
+        // 释放本窗引用、不得 destroy;最后一个引用离开时由缓存/预算回收。
+        self.bg = None;
         if let Some(pool) = self.shared_pool.as_ref() {
             let _shared_q = self
                 .queue_gate
@@ -1426,6 +1660,7 @@ impl Renderer {
             pump_retirement(PendingRetirement {
                 device: self.device.clone(),
                 done,
+                enqueued_at: std::time::Instant::now(),
                 _slot: slot,
             });
         }
@@ -1493,7 +1728,9 @@ impl Renderer {
         );
         // 热点快路径:同一图集且版本/修订/尺寸未变、且无已死图集待回收时直接短路,
         // 消除每批/每帧冗余的 device.poll、Vec 扫描与 HashMap 拆装。
+        // F7-01:彩色平面降级期间禁用短路,让每帧 sync 都重试真实重建。
         if !self.atlas_degraded
+            && !self.color_degraded
             && self.bind_group.is_some()
             && self.bound_atlas_key == Some(key)
             && (self.shared_pool.is_some()
@@ -1581,6 +1818,7 @@ impl Renderer {
                     );
                 }
                 self.atlas_degraded = true;
+                self.color_degraded = true;
                 let view = self
                     .fallback_texture
                     .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1698,7 +1936,39 @@ impl Renderer {
                 let color_bytes = atlas.color_texture().len();
                 let valid = atlas.color_width() <= self.max_atlas_dimension()
                     && atlas.color_height() <= self.max_atlas_dimension();
-                if let Some((cp, cwp)) = valid.then(|| self.reserve_atlas(color_bytes)).flatten() {
+                // F7-01:与单色路径同构的三段兜底(evict → poll → 退役自身
+                // 旧彩色平面)。一次 reserve 失败就放弃会保留过期小纹理并把
+                // revision 虚假提交为已上传,新页字形越界错绘且永不自愈。
+                let mut permits = valid.then(|| self.reserve_atlas(color_bytes)).flatten();
+                while permits.is_none() {
+                    self.flush_pending_draws();
+                    if !self.evict_atlas() {
+                        break;
+                    }
+                    permits = valid.then(|| self.reserve_atlas(color_bytes)).flatten();
+                }
+                if permits.is_none() {
+                    let _ = self.device.poll(wgpu::PollType::Poll);
+                    permits = valid.then(|| self.reserve_atlas(color_bytes)).flatten();
+                }
+                if permits.is_none()
+                    && let Some(stale_ct) = resource.color_texture.take()
+                {
+                    // 最后兜底:退役本资源自己的过期彩色平面,把配额腾给后续
+                    // sync 重试;重建成功前越界彩色字形跳过绘制。
+                    self.flush_pending_draws();
+                    let old_pp = resource._color_process_permit.take();
+                    let old_wp = resource._color_window_permit.take();
+                    resource.bind_group = None;
+                    self.queue.submit([]);
+                    self.queue.on_submitted_work_done(move || {
+                        stale_ct.destroy();
+                        drop((old_pp, old_wp));
+                    });
+                    let _ = self.device.poll(wgpu::PollType::Poll);
+                    permits = valid.then(|| self.reserve_atlas(color_bytes)).flatten();
+                }
+                if let Some((cp, cwp)) = permits {
                     let new_ct = self.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("color glyph atlas (RGBA8)"),
                         size: color_size,
@@ -1781,6 +2051,12 @@ impl Renderer {
         if mono_hit && color_hit {
             self.atlas_stats.cache_hits += usize::from(same_size);
         }
+        // F7-01:彩色平面缺失或停留在过期小号尺寸时置位,禁用热路径短路并
+        // 在绘制时跳过越界彩色字形,直到真实重建成功(新 revision)。
+        self.color_degraded = atlas.color_height() > 0
+            && resource.color_texture.as_ref().is_none_or(|t| {
+                t.width() != atlas.color_width() || t.height() != atlas.color_height()
+            });
         if resource.bind_group.is_none() {
             let view = resource
                 .texture
@@ -1828,7 +2104,7 @@ impl Renderer {
                 .unwrap_or_else(|e| e.into_inner())
                 .sync(&self.device, &self.queue, atlas)
         };
-        let Some((textures, delta)) = synced else {
+        let Some(outcome) = synced else {
             if !self.atlas_degraded
                 && self
                     .last_limit_log
@@ -1840,6 +2116,7 @@ impl Renderer {
                 );
             }
             self.atlas_degraded = true;
+            self.color_degraded = true;
             let view = self
                 .fallback_texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1849,6 +2126,9 @@ impl Renderer {
             self.atlas_color_texture = None;
             return;
         };
+        let delta = outcome.stats;
+        let textures = outcome.textures;
+        self.color_degraded = outcome.color_degraded;
 
         self.atlas_degraded = false;
         self.atlas_uploads += delta.uploads;
@@ -1966,64 +2246,32 @@ impl Renderer {
 
     /// #77 背景 (view, sampler) 句柄:有图取真源,无图复用预建 1x1 占位
     fn bg_resources(&self) -> (&wgpu::TextureView, &wgpu::Sampler) {
-        (
-            self.bg_view
-                .as_ref()
-                .unwrap_or(&self.shared_pipeline.bg_placeholder_view),
-            &self.shared_pipeline.bg_sampler,
-        )
+        let view = self
+            .bg
+            .as_ref()
+            .map(|shared| &shared.view)
+            .unwrap_or(&self.shared_pipeline.bg_placeholder_view);
+        (view, &self.shared_pipeline.bg_sampler)
     }
 
-    /// #77 设置背景图:解码(png/jpeg/bmp/webp)→ 上传 → 重绑。
-    /// opacity 0..1 为图的混合强度;None 关图。长边钳 4096(显存折中)
+    /// #77 设置背景图:进程级缓存命中直接复用共享纹理(F7-02),未命中才
+    /// 解码+上传;超进程预算时拒绝(保底纯色,旧图保持不变)。opacity 0..1
+    /// 为图的混合强度;None 关图。长边钳 4096(显存折中)。
     pub fn set_background_image(
         &mut self,
         path: Option<&std::path::Path>,
         opacity: f32,
     ) -> Result<(), String> {
         let Some(p) = path else {
-            self.bg_texture = None;
-            self.bg_view = None;
+            self.bg = None;
             self.bg_param = [0.0, 1.0, 1.0, self.surface_alpha];
             self.rebind_after_bg();
             return Ok(());
         };
-        let rgba = crate::background::load(p)?;
-        let (w, h) = (rgba.width(), rgba.height());
-        let size = wgpu::Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        };
-        let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("bg image"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
-        });
-        // wgpu::Queue::write_texture 接受紧凑行步长,无需额外复制补齐
-        {
-            let _shared_q = self
-                .queue_gate
-                .as_ref()
-                .map(|g| g.read().unwrap_or_else(|e| e.into_inner()));
-            self.queue.write_texture(
-                texture.as_image_copy(),
-                rgba.as_raw(),
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(h),
-                },
-                size,
-            );
-        }
-        self.bg_texture = Some(texture.clone());
-        self.bg_view = Some(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        let shared =
+            crate::background::acquire(p, &self.device, &self.queue, self.queue_gate.as_deref())?;
+        let (w, h) = (shared.texture.width(), shared.texture.height());
+        self.bg = Some(shared);
         self.bg_param = [
             opacity.clamp(0.0, 1.0),
             w as f32,
@@ -2167,6 +2415,37 @@ impl Renderer {
             .bind_group
             .clone()
             .expect("set_atlas() must be called before draw_batch()");
+        // F7-01:彩色平面降级期间(配额承压),UV 越过绑定纹理边界的彩色
+        // 字形会经 ClampToEdge 采到边缘垃圾纹素——跳过这些字形(其余照常
+        // 绘制),真实重建成功后字形自动回归。None = 无降级,直通。
+        let color_bounds = if self.color_degraded {
+            Some(
+                self.atlas_color_texture
+                    .as_ref()
+                    .map_or((0, 0), |t| (t.width(), t.height())),
+            )
+        } else {
+            None
+        };
+        let filtered: Vec<CellInstance>;
+        let instances: &[CellInstance] = match color_bounds {
+            None => instances,
+            Some((max_w, max_h)) => {
+                filtered = instances
+                    .iter()
+                    .copied()
+                    .filter(|inst| {
+                        (inst.flags() & crate::frame::INST_FLAG_COLOR_GLYPH) == 0 || {
+                            let v = f32::from((inst.uv_origin >> 16) as u16) * 0.25;
+                            inst.uv_x() + inst.uv_w() <= max_w as f32
+                                && v + inst.uv_h() <= max_h as f32
+                        }
+                    })
+                    .collect();
+                self.skipped_color_glyphs += instances.len() - filtered.len();
+                &filtered
+            }
+        };
         // globals 随批写入独立动态槽位:atlas_size/opacity/offset 可逐批变化,
         // 同帧内多 pane + strip 合并为单次 RenderPass 提交。
         let atlas_w = self
@@ -2252,6 +2531,48 @@ impl Renderer {
             }
         });
         self.image_cache_bytes = self.image_cache_bytes.saturating_sub(freed);
+        self.pending_image_decodes
+            .retain(|&(pid, _, _)| pid != pane_id);
+        self.purge_decoded_images(pane_id, None);
+    }
+
+    /// F7-03:取用进程解码缓存中的内联图像产物(命中即续期 LRU touched)。
+    /// `Ok((w, h, rgba))` = 已就绪;`Err(())` = 解码失败(永久放弃);
+    /// `None` = 仍在后台解码。
+    #[allow(clippy::type_complexity)]
+    fn take_decoded_image(
+        &self,
+        key: &DecodedKey,
+    ) -> Option<Result<(u32, u32, std::sync::Arc<[u8]>), ()>> {
+        let mut cache = decoded_image_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (map, _total, tick) = &mut *cache;
+        let (entry, touched) = map.get_mut(key)?;
+        *touched = *tick;
+        match &**entry {
+            DecodedEntry::Ready(image) => Some(Ok((image.width, image.height, image.rgba.clone()))),
+            DecodedEntry::Failed => Some(Err(())),
+        }
+    }
+
+    /// F7-03:回收指定 pane 的解码产物;`keep = Some((image, revision))` 时
+    /// 保留该图当前 revision 的产物(纹理重建可直接复用)。
+    fn purge_decoded_images(&self, pane_id: u64, keep: Option<(u32, u64)>) {
+        let mut cache = decoded_image_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let (map, total, _tick) = &mut *cache;
+        let mut freed = 0usize;
+        map.retain(|&(pid, image_id, revision), entry| {
+            let stale = pid == pane_id
+                && keep.is_none_or(|(k_id, k_rev)| image_id != k_id || revision != k_rev);
+            if stale {
+                freed += decoded_entry_bytes(&entry.0);
+            }
+            !stale
+        });
+        *total = total.saturating_sub(freed);
     }
 
     /// Current cached GPU inline image count & byte footprint (diagnostics / tests).
@@ -2298,24 +2619,43 @@ impl Renderer {
                         (stored.width, stored.height, std::borrow::Cow::Borrowed(px))
                     }
                     mica_core::protocol::graphics::ImagePayload::Png(png_bytes) => {
-                        let mut reader = image::ImageReader::with_format(
-                            std::io::Cursor::new(png_bytes),
-                            image::ImageFormat::Png,
-                        );
-                        let mut limits = image::Limits::default();
-                        limits.max_image_width = Some(max_dim);
-                        limits.max_image_height = Some(max_dim);
-                        limits.max_alloc = Some(MAX_GPU_IMAGE_BYTES as u64);
-                        reader.limits(limits);
-                        let Ok(decoded) = reader.decode() else {
-                            return;
-                        };
-                        let rgba = decoded.to_rgba8();
-                        (
-                            rgba.width(),
-                            rgba.height(),
-                            std::borrow::Cow::Owned(rgba.into_raw()),
-                        )
+                        // F7-03:PNG 解码在后台线程完成;帧内只消费已就绪的
+                        // RGBA。未就绪 → 跳过本帧绘制(present 不等解码),
+                        // 下一帧缓存命中再画;解码失败 → 永久放弃不再重试。
+                        let decode_key = (pane_id, stored.id, stored.revision);
+                        match self.take_decoded_image(&decode_key) {
+                            Some(Ok(image)) => {
+                                self.pending_image_decodes.remove(&decode_key);
+                                (image.0, image.1, std::borrow::Cow::Owned(image.2.to_vec()))
+                            }
+                            Some(Err(())) => {
+                                self.pending_image_decodes.remove(&decode_key);
+                                return;
+                            }
+                            None => {
+                                // 同图旧 revision 的在途标记作废;当前 revision
+                                // 保持/新建标记,避免重复入队。
+                                self.pending_image_decodes.retain(|&(p, i, r)| {
+                                    !(p == pane_id && i == stored.id) || r == stored.revision
+                                });
+                                if self.pending_image_decodes.insert(decode_key) {
+                                    let enqueued = decoded_image_sender().is_some_and(|sender| {
+                                        sender
+                                            .try_send(DecodedImageJob {
+                                                key: decode_key,
+                                                png: png_bytes.clone(),
+                                                max_dim,
+                                            })
+                                            .is_ok()
+                                    });
+                                    if !enqueued {
+                                        // 队列饱和/线程不可用:撤销标记,后续帧重试入队。
+                                        self.pending_image_decodes.remove(&decode_key);
+                                    }
+                                }
+                                return;
+                            }
+                        }
                     }
                 };
             let rgba_slice: &[u8] = &rgba_buf;
@@ -2404,6 +2744,8 @@ impl Renderer {
                     touched: tick,
                 },
             );
+            // F7-03:GPU 纹理就绪后即可丢弃同图旧 revision 的解码产物。
+            self.purge_decoded_images(pane_id, Some((stored.id, stored.revision)));
         }
 
         let Some(entry) = self.image_cache.get_mut(&key) else {
@@ -2623,6 +2965,13 @@ mod tests {
     use mica_core::config::palette::Palette;
     use wgpu::TextureFormat;
 
+    /// 背景图进程级缓存的计数断言只在串行下稳定(pipeline_and_atlas 与
+    /// background_texture_is_shared 两个用例曾并行互踩 left=2/right=1)。
+    fn bg_cache_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn retiring_context_count_is_bounded_until_completion() {
         use crate::font::atlas::ByteBudget;
@@ -2642,6 +2991,7 @@ mod tests {
         super::pump_retirement(super::PendingRetirement {
             device: ctx.device.clone(),
             done: done.clone(),
+            enqueued_at: std::time::Instant::now(),
             _slot: slots.reserve(1).unwrap(),
         });
         let rejected = Renderer::with_resource_budgets(
@@ -2850,6 +3200,7 @@ mod tests {
     /// 本测试的等价路径是"两批都绑 A":右半会呈红色,断言失败。
     #[test]
     fn split_batches_bind_own_atlas_pixels() {
+        let _bg_guard = bg_cache_lock(); // 末段预填背景缓存,与计数断言用例串行
         let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
             backends: if cfg!(windows) {
                 wgpu::Backends::DX12
@@ -3477,9 +3828,9 @@ mod tests {
             payload: mica_core::protocol::graphics::ImagePayload::Png(png_bytes),
         };
 
+        // F7-03:Rgba8 直传仍当帧绘制;PNG 首次仅入队后台解码,当帧不绘制。
         renderer.begin_frame_offscreen(&view, (256, 64));
         renderer.draw_stored_image(42, &red, [8.0, 8.0, 16.0, 16.0], None, 1.0);
-        renderer.draw_stored_image(42, &blue_png, [32.0, 8.0, 16.0, 16.0], None, 1.0);
         renderer.end_frame();
 
         let px = read_pixels(&ctx.device, &ctx.queue, &target, size);
@@ -3490,6 +3841,21 @@ mod tests {
             &[0, 0, 255],
             "red RGBA8 pixel in BGRA"
         );
+
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(42, &blue_png, [32.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+        assert_eq!(
+            renderer.image_cache_stats().0,
+            1,
+            "PNG payload must not draw before its background decode lands"
+        );
+        wait_decoded(&(42u64, 2u32, 1u64));
+
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(42, &blue_png, [32.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+        let px = read_pixels(&ctx.device, &ctx.queue, &target, size);
         let p_blue = (16 * 256 + 40) * 4;
         assert_eq!(
             &px[p_blue..p_blue + 3],
@@ -3520,5 +3886,400 @@ mod tests {
 
         renderer.release_pane_images(42);
         assert_eq!(renderer.image_cache_stats(), (0, 0));
+    }
+
+    /// 等待后台解码线程落盘(`insert_decoded_image`,成功或失败都算完成)。
+    fn wait_decoded(key: &(u64, u32, u64)) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let ready = || {
+            super::decoded_image_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .0
+                .contains_key(key)
+        };
+        while !ready() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(ready(), "background image decode worker finished");
+    }
+
+    fn solid_blue_png() -> Vec<u8> {
+        let mut png_bytes = Vec::new();
+        let mut buf = image::RgbaImage::new(2, 2);
+        for px in buf.pixels_mut() {
+            *px = image::Rgba([0, 0, 255, 255]);
+        }
+        buf.write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode 2x2 blue png");
+        png_bytes
+    }
+
+    fn offscreen_target(
+        device: &wgpu::Device,
+        label: &str,
+    ) -> (wgpu::Texture, wgpu::TextureView, wgpu::Extent3d) {
+        let size = wgpu::Extent3d {
+            width: 256,
+            height: 64,
+            depth_or_array_layers: 1,
+        };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: TextureFormat::Bgra8Unorm,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        (target, view, size)
+    }
+
+    /// F7-03 回归锁:PNG 解码离开 begin/end_frame 路径——首次 draw 仅入队,
+    /// 当帧不绘制(present 不被解码时长推迟);解码落盘后下一帧上传绘制;
+    /// 损坏 PNG 永久放弃,不再逐帧重试解码。
+    #[test]
+    fn png_decode_runs_off_the_frame_path() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: if cfg!(windows) {
+                wgpu::Backends::DX12
+            } else {
+                wgpu::Backends::all()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(ctx) = pollster::block_on(super::create_context(&instance, None)) else {
+            return;
+        };
+        let mut renderer = Renderer::new(&ctx, TextureFormat::Bgra8Unorm).unwrap();
+        let (target, view, size) = offscreen_target(&ctx.device, "png-off-frame");
+        let stored = mica_core::protocol::graphics::StoredImage {
+            id: 9,
+            revision: 1,
+            width: 2,
+            height: 2,
+            payload: mica_core::protocol::graphics::ImagePayload::Png(solid_blue_png()),
+        };
+
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(77, &stored, [32.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+        assert_eq!(
+            renderer.image_cache_stats(),
+            (0, 0),
+            "decode still pending: nothing may draw this frame"
+        );
+        assert!(
+            renderer.pending_image_decodes.contains(&(77, 9, 1)),
+            "decode job must be enqueued off the frame path"
+        );
+        wait_decoded(&(77u64, 9u32, 1u64));
+
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(77, &stored, [32.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+        let px = read_pixels(&ctx.device, &ctx.queue, &target, size);
+        let p_blue = (16 * 256 + 40) * 4;
+        assert_eq!(
+            &px[p_blue..p_blue + 3],
+            &[255, 0, 0],
+            "decoded PNG drawn once ready"
+        );
+        assert_eq!(renderer.image_cache_stats(), (1, 16));
+
+        let bad = mica_core::protocol::graphics::StoredImage {
+            id: 10,
+            revision: 1,
+            width: 2,
+            height: 2,
+            payload: mica_core::protocol::graphics::ImagePayload::Png(vec![0u8; 16]),
+        };
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(77, &bad, [64.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+        wait_decoded(&(77u64, 10u32, 1u64));
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_stored_image(77, &bad, [64.0, 8.0, 16.0, 16.0], None, 1.0);
+        renderer.end_frame();
+        assert_eq!(
+            renderer.image_cache_stats(),
+            (1, 16),
+            "failed decode skips drawing without re-decoding every frame"
+        );
+    }
+
+    /// F7-01 回归锁:彩色平面扩容被配额拒绝时——(a) 不向过期小纹理越界
+    /// 上传、不提交虚假 revision;(b) 降级期间越界彩色字形跳过绘制,单色
+    /// 字形照常;(c) 配额恢复后走真实重建(全幅上传,新 revision),被阻塞
+    /// 期插入的字形纹素落位(旧缺陷:拷贝路径复用虚假 revision,纹素永久
+    /// 缺失,emoji 静默错绘)。
+    #[test]
+    fn color_plane_quota_refusal_skips_drawing_and_recovers_with_real_revision() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: if cfg!(windows) {
+                wgpu::Backends::DX12
+            } else {
+                wgpu::Backends::all()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return; // 无适配器:跳过(与既有设备测试同哲学)
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("mica-render-color-quota-test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("test device");
+        let ctx = GpuContext {
+            adapter,
+            device: device.clone(),
+            queue: queue.clone(),
+        };
+
+        let mut atlas = GlyphAtlas::new(256, 256);
+        let mono_rect = atlas.insert(&GlyphBitmap::from_coverage(8, 12, vec![255; 8 * 12]));
+
+        // 预算 700,000 字节的三种状态:
+        //   初建(fallback 1 + mono 65,536 + 占位 200,000 + color 262,144)✓
+        //   扩容 512 页(再 +524,288;退役自身旧平面后仍差 89,825)✗ → 降级
+        //   释放占位(65,537 + 524,288 = 589,825)✓ → 真实重建
+        let quota = crate::font::atlas::ByteBudget::new(700_000);
+        let spacer = quota.reserve(200_000).unwrap();
+        let mut renderer = Renderer::with_atlas_budgets(
+            &ctx,
+            TextureFormat::Bgra8Unorm,
+            quota.clone(),
+            4 * 1024 * 1024,
+        )
+        .unwrap();
+        renderer.set_atlas(&atlas);
+
+        let red_px: Vec<u8> = [255u8, 0, 0, 255].repeat(8 * 12);
+        atlas
+            .insert_color(8, 12, &red_px)
+            .expect("initial color plane");
+        renderer.set_atlas(&atlas);
+        assert!(!renderer.color_degraded);
+
+        // 高 250 的彩色字形触发彩色平面 256 → 512 页追加:CPU 侧插入成功,
+        // GPU 侧扩容在下一步 set_atlas 中被配额拒绝。
+        let mut tall_rect = None;
+        for i in 0..3u8 {
+            let mut px = vec![0u8; 8 * 250 * 4];
+            for texel in px.as_chunks_mut::<4>().0 {
+                *texel = [i * 30 + 15, 255, 0, 255];
+            }
+            let rect = atlas.insert_color(8, 250, &px).expect("color page append");
+            if rect.v + rect.h > 256 {
+                tall_rect = Some(rect);
+                break;
+            }
+        }
+        let tall_rect = tall_rect.expect("tall color glyph lands on the appended page");
+        assert_eq!(atlas.color_height(), 512);
+
+        renderer.set_atlas(&atlas);
+        assert!(
+            renderer.color_degraded,
+            "quota refusal must degrade, never commit a fake color revision"
+        );
+        assert!(
+            renderer.atlas_color_texture.is_none(),
+            "stale plane retired so no out-of-bounds texture stays bound"
+        );
+        // 自退役经设备完成回调异步生效:有界轮询等待配额回收(慢机上
+        // 即时断言曾间歇红——回调尚未触发)。
+        let expected_after_retire = 65_537 + 200_000;
+        let mut spins = 0usize;
+        while quota.used() != expected_after_retire {
+            assert!(
+                spins < 600,
+                "self-retirement did not free the stale plane within 3s \
+                 (quota.used() = {})",
+                quota.used()
+            );
+            let _ = device.poll(wgpu::PollType::Wait {
+                submission_index: None,
+                timeout: Some(std::time::Duration::from_millis(50)),
+            });
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            spins += 1;
+        }
+
+        let (target, view, size) = offscreen_target(&device, "color-quota-offscreen");
+        let mono_inst = CellInstance::glyph(
+            12.0,
+            26.0,
+            8.0,
+            12.0,
+            [
+                mono_rect.u as f32,
+                mono_rect.v as f32,
+                mono_rect.w as f32,
+                mono_rect.h as f32,
+            ],
+            CellInstance::pack_rgb([0, 255, 0]),
+            0,
+            false,
+        );
+        let color_inst = CellInstance::glyph(
+            100.0,
+            0.0,
+            8.0,
+            250.0,
+            [
+                tall_rect.u as f32,
+                tall_rect.v as f32,
+                tall_rect.w as f32,
+                tall_rect.h as f32,
+            ],
+            CellInstance::pack_rgb([255, 255, 255]),
+            0,
+            true,
+        );
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_batch(&[mono_inst, color_inst], None);
+        renderer.end_frame();
+        let degraded = read_pixels(&device, &queue, &target, size);
+        let px_mono = (32 * 256 + 16) * 4;
+        assert_eq!(
+            &degraded[px_mono..px_mono + 3],
+            &[0, 255, 0],
+            "mono glyph keeps drawing while the color plane is degraded"
+        );
+        let px_color = (32 * 256 + 104) * 4;
+        assert_eq!(
+            &degraded[px_color..px_color + 3],
+            &[0x34, 0x2c, 0x28],
+            "out-of-bounds color glyph must be skipped, not smeared with edge texels"
+        );
+        assert_eq!(renderer.skipped_color_glyphs, 1);
+
+        drop(spacer);
+        renderer.set_atlas(&atlas);
+        assert!(
+            !renderer.color_degraded,
+            "released quota must trigger a real rebuild with a fresh revision"
+        );
+        let ct = renderer
+            .atlas_color_texture
+            .as_ref()
+            .expect("color plane rebuilt");
+        assert_eq!((ct.width(), ct.height()), (256, 512));
+        renderer.begin_frame_offscreen(&view, (256, 64));
+        renderer.draw_batch(&[color_inst], None);
+        renderer.end_frame();
+        let recovered = read_pixels(&device, &queue, &target, size);
+        assert_eq!(
+            &recovered[px_color..px_color + 3],
+            &[0, 255, 15],
+            "texels inserted during the blocked period must land via the real rebuild"
+        );
+        assert_eq!(quota.used(), 65_537 + 524_288);
+        renderer.release_atlas_resources();
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        wait_quota(&device, &quota, 0);
+    }
+
+    /// F7-04 回归锁:设备停止完成工作(GPU 重置)时,退役泵必须在宽限期后
+    /// 强制归还 32 槽退役配额——旧行为在途 `done` 永不置位,槽位按次泄漏,
+    /// 32 次后新窗/QT 创建永久硬失败。
+    #[test]
+    fn retirement_grace_releases_slot_when_device_stops_completing() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(ctx) = pollster::block_on(super::create_context(&instance, None)) else {
+            eprintln!("no GPU adapter; retirement grace regression skipped");
+            return;
+        };
+        let slots = crate::font::atlas::ByteBudget::new(1);
+        super::pump_retirement(super::PendingRetirement {
+            device: ctx.device.clone(),
+            done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            enqueued_at: std::time::Instant::now() - super::RETIREMENT_GRACE * 2,
+            _slot: slots.reserve(1).unwrap(),
+        });
+        wait_quota(&ctx.device, &slots, 0);
+    }
+
+    /// F7-02 回归锁:同一图片跨窗只建一份共享纹理(引用计数复用),第二窗
+    /// 直接用第一窗上传的纹理渲染出相同像素。
+    #[test]
+    fn background_texture_is_shared_across_renderers() {
+        let _bg_guard = bg_cache_lock();
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor {
+            backends: if cfg!(windows) {
+                wgpu::Backends::DX12
+            } else {
+                wgpu::Backends::all()
+            },
+            ..wgpu::InstanceDescriptor::new_without_display_handle()
+        });
+        let Ok(ctx) = pollster::block_on(super::create_context(&instance, None)) else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!(
+            "mica-bg-share-{}-{}.png",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 255, 255]))
+            .save(&path)
+            .unwrap();
+
+        let mut win_a = Renderer::new(&ctx, TextureFormat::Bgra8Unorm).unwrap();
+        let mut win_b = Renderer::new(&ctx, TextureFormat::Bgra8Unorm).unwrap();
+        // 相对增量断言:进程级缓存可能已被其他(串行化的)背景用例预填,
+        // 绝对计数只在锁内对本用例自身的增量成立。
+        let (entries0, bytes0) = crate::background::background_cache_stats();
+        win_a.set_background_image(Some(&path), 1.0).unwrap();
+        let (entries, bytes) = crate::background::background_cache_stats();
+        assert_eq!(entries, entries0 + 1);
+        assert_eq!(bytes, bytes0 + 4 * 4 * 4);
+        win_b.set_background_image(Some(&path), 1.0).unwrap();
+        let (entries, _) = crate::background::background_cache_stats();
+        assert_eq!(
+            entries,
+            entries0 + 1,
+            "same image must reuse the single process-wide texture"
+        );
+        assert_eq!(win_b.bg_param[0], 1.0);
+
+        let (target, view, size) = offscreen_target(&ctx.device, "bg-share-offscreen");
+        let mut atlas = GlyphAtlas::new(256, 256);
+        atlas.insert(&GlyphBitmap::from_coverage(8, 12, vec![255; 8 * 12]));
+        win_b.set_atlas(&atlas);
+        let green = CellInstance::pack_rgb([0, 255, 0]);
+        let mut bg_cell = CellInstance::solid(12.0, 26.0, 8.0, 12.0, green, green);
+        bg_cell.fg |= u32::from(crate::frame::INST_FLAG_BG_IMAGE) << 24;
+        win_b.begin_frame_offscreen(&view, (256, 64));
+        win_b.draw_batch(&[bg_cell], None);
+        win_b.end_frame();
+        let px = read_pixels(&ctx.device, &ctx.queue, &target, size);
+        let center = (32 * 256 + 16) * 4;
+        assert_eq!(
+            &px[center..center + 3],
+            &[255, 0, 255],
+            "window B must sample the texture uploaded by window A"
+        );
+
+        win_a.set_background_image(None, 0.0).unwrap();
+        win_b.set_background_image(None, 0.0).unwrap();
+        std::fs::remove_file(&path).unwrap();
     }
 }

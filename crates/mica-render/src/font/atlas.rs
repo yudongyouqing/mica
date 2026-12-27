@@ -52,7 +52,7 @@ pub struct Rect {
 use std::collections::VecDeque;
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicU64, Ordering},
 };
 
 pub const PANE_ATLAS_BYTES: usize = 16 * 1024 * 1024;
@@ -61,24 +61,50 @@ pub const WINDOW_GPU_ATLAS_BYTES: usize = 32 * 1024 * 1024;
 
 /// Live owned resource bytes, shared by every window/thread. Reservations precede
 /// allocation; Drop returns the quota. This excludes allocator/driver overhead.
+///
+/// The ledger is a mutex-guarded `(used, epoch)` pair rather than a bare atomic
+/// so [`ByteBudget::write_off_leases`] (F7-04 device-loss recovery) can zero the
+/// ledger and turn every pre-reset lease into a drop/shrink no-op without racing
+/// a concurrent reservation.
 pub struct ByteBudget {
     limit: usize,
-    used: AtomicUsize,
+    ledger: std::sync::Mutex<Ledger>,
 }
+
+#[derive(Clone, Copy)]
+struct Ledger {
+    used: usize,
+    epoch: u64,
+}
+
 impl ByteBudget {
     pub fn new(limit: usize) -> Arc<Self> {
         Arc::new(Self {
             limit,
-            used: AtomicUsize::new(0),
+            ledger: std::sync::Mutex::new(Ledger { used: 0, epoch: 0 }),
         })
     }
+    fn ledger(&self) -> std::sync::MutexGuard<'_, Ledger> {
+        self.ledger.lock().unwrap_or_else(|e| e.into_inner())
+    }
     pub fn used(&self) -> usize {
-        self.used.load(Ordering::Relaxed)
+        self.ledger().used
+    }
+    /// F7-04: forgive every outstanding lease (GPU reset stranded the retire
+    /// work-done closures that used to return the bytes). Zeroes the ledger and
+    /// bumps the epoch, so permits issued before this call return nothing on
+    /// drop/shrink; a permit that grows again adopts the new epoch and only its
+    /// post-reset bytes stay accounted.
+    pub fn write_off_leases(&self) {
+        let mut ledger = self.ledger();
+        ledger.used = 0;
+        ledger.epoch = ledger.epoch.wrapping_add(1);
     }
     pub fn reserve(self: &Arc<Self>, bytes: usize) -> Option<BytePermit> {
         let mut permit = BytePermit {
             budget: self.clone(),
             bytes: 0,
+            epoch: self.ledger().epoch,
         };
         permit.grow(bytes).then_some(permit)
     }
@@ -86,38 +112,45 @@ impl ByteBudget {
 pub struct BytePermit {
     budget: Arc<ByteBudget>,
     bytes: usize,
+    epoch: u64,
 }
 impl BytePermit {
     pub fn bytes(&self) -> usize {
         self.bytes
     }
     pub fn grow(&mut self, bytes: usize) -> bool {
-        // Keep the reservation compatible with both the local toolchain and
-        // newer stable Rust, where fetch_update was renamed. No allowance or
-        // version-specific API is needed for this ordinary CAS loop.
-        let mut used = self.budget.used.load(Ordering::Relaxed);
-        loop {
-            let Some(next) = used.checked_add(bytes).filter(|&n| n <= self.budget.limit) else {
-                return false;
-            };
-            match self.budget.used.compare_exchange_weak(
-                used,
-                next,
-                Ordering::AcqRel,
-                Ordering::Relaxed,
-            ) {
-                Ok(_) => break,
-                Err(observed) => used = observed,
-            }
+        if bytes == 0 {
+            return true;
         }
+        let mut ledger = self.budget.ledger();
+        if ledger.epoch != self.epoch {
+            // A write-off happened while this permit was alive: its earlier
+            // bytes were forgiven, so only post-reset bytes stay accounted.
+            self.bytes = 0;
+            self.epoch = ledger.epoch;
+        }
+        let Some(next) = ledger
+            .used
+            .checked_add(bytes)
+            .filter(|&n| n <= self.budget.limit)
+        else {
+            return false;
+        };
+        ledger.used = next;
         self.bytes += bytes;
         true
     }
     pub fn shrink(&mut self, bytes: usize) {
         assert!(bytes <= self.bytes);
         if bytes != 0 {
+            let mut ledger = self.budget.ledger();
+            if ledger.epoch != self.epoch {
+                // Forgiven by a write-off: nothing left to return.
+                self.bytes = 0;
+                return;
+            }
             self.bytes -= bytes;
-            self.budget.used.fetch_sub(bytes, Ordering::AcqRel);
+            ledger.used -= bytes;
         }
     }
 }
@@ -347,6 +380,21 @@ impl GlyphAtlas {
         (width as usize)
             .checked_mul(height as usize)?
             .checked_mul(4)
+    }
+    /// 单字形几何超限(宽/高超出图集平面容量或算术溢出):确定的局部事实,
+    /// 不是资源耗尽——不得置 exhausted(F8-03:旧实现把两者混为一谈,
+    /// 单字形失败也会把整图集标为耗尽,内容一变的帧 fingerprint 变化即
+    /// 触发 version+1 全代重置重建风暴)。含 padding 位(同 alloc 判定)。
+    fn mono_oversized(width: u32, height: u32, atlas_width: u32, max_height: u32) -> bool {
+        width.checked_add(1).is_none_or(|w| w > atlas_width)
+            || height.checked_add(1).is_none_or(|h| h > max_height)
+    }
+    /// 彩色平面几何超限:平面宽度上限 = 图集宽度夹进 [512, 8192]
+    /// (与 `alloc_color_rect` 的 max_color_w 一致),高度上限同 mono。
+    fn color_oversized(&self, width: u32, height: u32) -> bool {
+        let max_color_w = self.width.clamp(512, 8192);
+        width.checked_add(1).is_none_or(|w| w > max_color_w)
+            || height.checked_add(1).is_none_or(|h| h > self.max_height)
     }
     pub fn identity(&self) -> u64 {
         self.id
@@ -602,6 +650,18 @@ impl GlyphAtlas {
         if let Some(rect) = self.try_insert(bmp) {
             return rect;
         }
+        // F8-03 语义拆分:几何超限(单字形不可表达)只落可见 fallback,
+        // 不置 exhausted;仅真实配额/平面尺寸失败才标记,交 frame 边界
+        // 按 fingerprint 变化重建回收。
+        let oversized = match bmp.format {
+            GlyphFormat::Coverage => {
+                Self::mono_oversized(bmp.width, bmp.height, self.width, self.max_height)
+            }
+            GlyphFormat::ColorRgba => self.color_oversized(bmp.width, bmp.height),
+        };
+        if oversized {
+            return self.fallback_rect();
+        }
         self.mark_exhausted(bmp.width, bmp.height);
         self.fallback_rect()
     }
@@ -617,7 +677,12 @@ impl GlyphAtlas {
         let hash = hash_bitmap(&bmp);
         let res = self.try_insert_color_with_hash(&bmp, hash);
         if res.is_none() {
-            self.mark_exhausted(width, height);
+            // F8-03:非法位图/几何超限是局部事实,不置 exhausted;仅真实
+            // 配额失败才标记。
+            let len_ok = Self::color_byte_len(width, height).is_some_and(|n| n == pixels.len());
+            if len_ok && !self.color_oversized(width, height) {
+                self.mark_exhausted(width, height);
+            }
         }
         res
     }
@@ -626,6 +691,10 @@ impl GlyphAtlas {
     pub fn insert_coverage(&mut self, width: u32, height: u32, coverage: &[u8]) -> Rect {
         if let Some(rect) = self.try_insert_coverage(width, height, coverage) {
             return rect;
+        }
+        if Self::mono_oversized(width, height, self.width, self.max_height) {
+            // F8-03:几何超限/非法切片不置 exhausted(仅真实配额失败才触发重建)
+            return self.fallback_rect();
         }
         self.mark_exhausted(width, height);
         self.fallback_rect()
@@ -1087,6 +1156,56 @@ impl GlyphAtlas {
 
 #[cfg(test)]
 mod tests {
+    /// F7-04 回归锁:GPU 重置会搁浅在途退役租约的 work-done 闭包,wgpu 不补发。
+    /// `write_off_leases` 必须把账本归零,并让 forgiven 租约在 drop/shrink 时
+    /// 不再扣减(也不下溢);写销后的新预约正常记账、正常归还。
+    #[test]
+    fn write_off_leases_forgives_outstanding_permits() {
+        let budget = ByteBudget::new(100);
+        let forgiven_a = budget.reserve(40).unwrap();
+        let forgiven_b = budget.reserve(30).unwrap();
+        assert_eq!(budget.used(), 70);
+        budget.write_off_leases();
+        assert_eq!(budget.used(), 0, "write-off must reset the ledger");
+        drop(forgiven_a);
+        drop(forgiven_b);
+        assert_eq!(
+            budget.used(),
+            0,
+            "forgiven permits must not resurrect bytes"
+        );
+
+        // 写销后新预约恢复正常生命周期。
+        let mut fresh = budget.reserve(100).unwrap();
+        assert_eq!(budget.used(), 100);
+        assert!(budget.reserve(1).is_none(), "limit still enforced");
+        fresh.shrink(40);
+        assert_eq!(budget.used(), 60);
+        drop(fresh);
+        assert_eq!(budget.used(), 0);
+    }
+
+    /// F7-04:被写销的租约再次 grow 时必须切换到新纪元,只把新增部分记账;
+    /// 旧行为(纯原子计数)会在此处凭空回加已写销的字节。
+    #[test]
+    fn stale_permit_grow_adopts_post_write_off_epoch() {
+        let budget = ByteBudget::new(100);
+        let mut stale = budget.reserve(60).unwrap();
+        budget.write_off_leases();
+        assert!(stale.grow(20), "grow after a write-off still succeeds");
+        assert_eq!(
+            budget.used(),
+            20,
+            "only post-write-off bytes stay accounted"
+        );
+        assert!(
+            !stale.grow(81),
+            "post-write-off accounting respects the limit"
+        );
+        drop(stale);
+        assert_eq!(budget.used(), 0);
+    }
+
     #[test]
     fn recovery_tracks_latest_denied_budget_after_metadata_then_pixel_pressure() {
         let pixels = ByteBudget::new(64 * 320);
@@ -1421,14 +1540,45 @@ mod tests {
         assert!(r3.v + r3.h > 32, "新条目必然伸入追加页(原 32 高放不下)");
     }
 
-    /// 超宽字形守卫(页追加式):宽度恒定,超宽即快败(不静默死循环)
+    /// 超宽字形守卫(页追加式):宽度恒定,超宽即快败(不静默死循环)。
+    /// F8-03:单字形超限是局部事实——可见 fallback 但**不置 exhausted**
+    /// (旧实现把"单字形超限"与"图集资源耗尽"混为一谈,本测试曾把该
+    /// 错误行为锁死为断言,重建风暴因此被测试固化)。
     #[test]
     fn glyph_wider_than_atlas_has_visible_fallback() {
         let mut a = GlyphAtlas::new(16, 16);
         let rect = a.insert(&bmp(40, 8, 3));
         assert_eq!(rect, a.fallback_rect());
-        assert!(a.exhausted());
+        assert!(!a.exhausted());
         assert!(a.texture().iter().any(|&v| v != 0));
+    }
+
+    /// F8-03 回归锁:单字形超限(mono/彩色几何)不得置 exhausted、不得
+    /// 触发 frame 边界的全代重置(version 不变),图集容量不受影响。
+    /// 真实配额耗尽的重建语义由
+    /// `generations_preserve_uv_until_boundary_and_recover_without_storm`
+    /// 锁定,两条通道保持互不污染。
+    #[test]
+    fn oversized_glyph_does_not_mark_generation_exhausted() {
+        let mut a = GlyphAtlas::new(16, 16);
+        let version = a.version();
+        assert_eq!(
+            a.insert_coverage(40, 8, &[3; 40 * 8]),
+            a.fallback_rect(),
+            "mono 几何超限落可见 fallback"
+        );
+        assert!(!a.exhausted());
+        assert!(!a.prepare_frame(7, 8192), "无耗尽即无全代重置");
+        assert_eq!(a.version(), version);
+        assert_ne!(
+            a.insert_coverage(6, 6, &[1; 36]),
+            a.fallback_rect(),
+            "图集仍正常接收字形"
+        );
+        // 彩色平面同款:宽度超 max_color_w(512)不置 exhausted
+        let px = [7u8, 8, 9, 255].repeat(600 * 8);
+        assert_eq!(a.insert_color(600, 8, &px), None, "彩色几何超限返回 None");
+        assert!(!a.exhausted());
     }
 
     /// C1 回归锁:普通插入必须递增 revision(set_atlas 门控靠它重传),
