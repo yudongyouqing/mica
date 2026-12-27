@@ -2,8 +2,17 @@
 //!
 //! Parses the subset of options Mica needs per host alias — `HostName`,
 //! `User`, `Port`, `Include` — with first-match-wins semantics consistent
-//! with OpenSSH. Everything is best-effort: a missing or malformed config
-//! yields an empty host list, never an error.
+//! with OpenSSH. Two documented approximations:
+//!
+//! * `Match` blocks are recognized but their criteria are NOT evaluated:
+//!   options inside a `Match` block are attributed to no alias (never merged
+//!   into the preceding `Host` block — prefer no data to wrong data) and a
+//!   one-time notice is logged per file.
+//! * `Include` expands a leading `~` like OpenSSH; glob support covers `*`
+//!   only (`?` is not supported and such paths are treated literally).
+//!
+//! Everything is best-effort: a missing or malformed config yields an empty
+//! host list, never an error.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -25,9 +34,17 @@ const MAX_INCLUDE_DEPTH: usize = 4;
 /// `base_dir` anchors relative `Include` paths (typically the directory of
 /// the config file being parsed); `None` falls back to `~/.ssh`.
 pub fn parse_ssh_config(content: &str, base_dir: Option<&Path>) -> Vec<SshHostEntry> {
+    let home = home_dir();
     let mut entries: Vec<SshHostEntry> = Vec::new();
     let mut visited = HashSet::new();
-    parse_into(content, base_dir, 0, &mut visited, &mut entries);
+    parse_into(
+        content,
+        base_dir,
+        home.as_deref(),
+        0,
+        &mut visited,
+        &mut entries,
+    );
     entries
 }
 
@@ -47,16 +64,23 @@ pub fn default_ssh_config_path() -> Option<PathBuf> {
     Some(default_ssh_dir().join("config"))
 }
 
-fn default_ssh_dir() -> PathBuf {
-    let home = std::env::var("HOME")
+/// User home directory (`$HOME`, falling back to `%USERPROFILE%`).
+fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_default();
-    Path::new(&home).join(".ssh")
+        .ok()
+        .filter(|h| !h.trim().is_empty())
+        .map(PathBuf::from)
+}
+
+fn default_ssh_dir() -> PathBuf {
+    home_dir().unwrap_or_default().join(".ssh")
 }
 
 fn parse_into(
     content: &str,
     base_dir: Option<&Path>,
+    home: Option<&Path>,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
     entries: &mut Vec<SshHostEntry>,
@@ -70,6 +94,7 @@ fn parse_into(
     // Indices of entries receiving option lines; empty until a `Host` line
     // creates at least one (blocks whose patterns are all skipped/duped receive nothing).
     let mut current: Vec<usize> = Vec::new();
+    let mut logged_match = false;
     for raw_line in content.lines() {
         let line = strip_comment(raw_line).trim();
         if line.is_empty() {
@@ -103,6 +128,20 @@ fn parse_into(
                     current.push(entries.len() - 1);
                 }
             }
+            "match" => {
+                // OpenSSH evaluates `Match` criteria per-connection at connect
+                // time; this static parse cannot. Attributing Match-block
+                // options to the preceding `Host` alias produced silently
+                // wrong hostname/user/port (F6-05) — prefer no data to wrong
+                // data: drop them, and say so once per file.
+                if !logged_match {
+                    logged_match = true;
+                    eprintln!(
+                        "[mica-mux] ssh_config: options inside `Match` block(s) are skipped (conditional matching is not evaluated)"
+                    );
+                }
+                current.clear();
+            }
             "hostname" => {
                 if let Some(v) = unquote(&value) {
                     for idx in &current {
@@ -128,7 +167,7 @@ fn parse_into(
             }
             "include" => {
                 for inc in value.split_whitespace().filter_map(unquote) {
-                    include_file(&inc, &anchor, depth, visited, entries);
+                    include_file(&inc, &anchor, home, depth, visited, entries);
                 }
             }
             _ => {}
@@ -136,23 +175,71 @@ fn parse_into(
     }
 }
 
-/// Resolve one `Include` argument: direct path or simple `*.conf` glob,
-/// relative to `anchor`. Missing files are silently ignored; cycles are cut
-/// by canonical-path tracking plus the depth bound.
+/// Leading-`~` handling for `Include` paths (F6-06).
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum TildePath {
+    /// No leading `~` — use the path as-is.
+    Literal,
+    /// Expanded to an absolute path under the home directory.
+    Expanded(PathBuf),
+    /// A leading `~` (bare or `~user`) that cannot be resolved in this
+    /// environment — logged and skipped instead of silently joining a
+    /// literal `~` directory component.
+    Unresolvable,
+}
+
+fn expand_tilde(path: &str, home: Option<&Path>) -> TildePath {
+    if !path.starts_with('~') {
+        return TildePath::Literal;
+    }
+    let Some(home) = home else {
+        return TildePath::Unresolvable;
+    };
+    if path == "~" {
+        return TildePath::Expanded(home.to_path_buf());
+    }
+    if let Some(rest) = path.strip_prefix("~/") {
+        return TildePath::Expanded(home.join(rest));
+    }
+    // `~user/...` needs account lookups Mica does not perform.
+    TildePath::Unresolvable
+}
+
+/// Resolve one `Include` argument: `~`-expanded (F6-06), then direct path or
+/// simple `*.conf` glob, relative to `anchor`. Unresolvable/missing files are
+/// logged and skipped; cycles are cut by canonical-path tracking plus the
+/// depth bound.
 fn include_file(
     inc: &str,
     anchor: &Path,
+    home: Option<&Path>,
     depth: usize,
     visited: &mut HashSet<PathBuf>,
     entries: &mut Vec<SshHostEntry>,
 ) {
+    let inc: String = match expand_tilde(inc, home) {
+        TildePath::Literal => inc.to_string(),
+        TildePath::Expanded(path) => path.to_string_lossy().into_owned(),
+        TildePath::Unresolvable => {
+            eprintln!("[mica-mux] ssh_config: cannot expand include path `{inc}`; skipped");
+            return;
+        }
+    };
     let candidates: Vec<PathBuf> = if inc.contains('*') {
-        glob_simple(inc, anchor)
+        glob_simple(&inc, anchor)
     } else {
-        vec![anchor.join(inc)]
+        vec![anchor.join(&inc)]
     };
     for path in candidates {
         let Ok(canonical) = path.canonicalize() else {
+            // A direct include that does not resolve is worth a line; glob
+            // misses are normal (the pattern legitimately matched nothing).
+            if !inc.contains('*') {
+                eprintln!(
+                    "[mica-mux] ssh_config: include `{inc}` not found under {}; skipped",
+                    anchor.display()
+                );
+            }
             continue;
         };
         if !visited.insert(canonical.clone()) {
@@ -163,7 +250,7 @@ fn include_file(
         };
         // Included files resolve their own relative Includes against their directory.
         let base = canonical.parent().map(Path::to_path_buf);
-        parse_into(&content, base.as_deref(), depth + 1, visited, entries);
+        parse_into(&content, base.as_deref(), home, depth + 1, visited, entries);
     }
 }
 
@@ -394,5 +481,137 @@ Host main
         let p = default_ssh_config_path().expect("home always resolves");
         assert!(p.parent().is_some_and(|d| d.ends_with(".ssh")));
         assert!(p.file_name().is_some_and(|n| n == "config"));
+    }
+
+    /// F6-05: `Match` blocks are conditional — their options must never be
+    /// merged into the preceding `Host` alias (the old parser silently
+    /// overwrote `work`'s hostname/user/port with the Match block's values).
+    #[test]
+    fn match_block_options_do_not_leak_into_previous_host() {
+        let cfg = "\
+Host work
+  HostName work.example.com
+  Port 2222
+
+Match host work user alice
+  User alice
+  HostName work-alice.internal
+  Port 2223
+
+Host later
+  HostName later.example.com
+";
+        let mut entries = Vec::new();
+        let mut visited = HashSet::new();
+        parse_into(cfg, None, None, 0, &mut visited, &mut entries);
+        // The Match block contributes no alias of its own.
+        assert_eq!(
+            entries.iter().map(|e| e.alias.as_str()).collect::<Vec<_>>(),
+            vec!["work", "later"]
+        );
+        let work = entries.iter().find(|e| e.alias == "work").unwrap();
+        assert_eq!(work.hostname.as_deref(), Some("work.example.com"));
+        assert_eq!(work.user, None);
+        assert_eq!(work.port, Some(2222));
+        // A `Host` line after the Match block resumes normal attribution.
+        let later = entries.iter().find(|e| e.alias == "later").unwrap();
+        assert_eq!(later.hostname.as_deref(), Some("later.example.com"));
+        assert_eq!(later.user, None);
+    }
+
+    /// F6-05: a Match block before any `Host` line (or after a skipped/duped
+    /// Host line) must not break parsing of later blocks.
+    #[test]
+    fn match_block_before_any_host_does_not_break_parsing() {
+        let cfg = "Match all\n  User nobody\n\nHost solo\n  User real\n";
+        let mut entries = Vec::new();
+        let mut visited = HashSet::new();
+        parse_into(cfg, None, None, 0, &mut visited, &mut entries);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].alias, "solo");
+        assert_eq!(entries[0].user.as_deref(), Some("real"));
+    }
+
+    #[test]
+    fn expand_tilde_shapes() {
+        let home = Path::new("/home/alice");
+        assert_eq!(expand_tilde("plain.conf", Some(home)), TildePath::Literal);
+        assert_eq!(
+            expand_tilde("~", Some(home)),
+            TildePath::Expanded(PathBuf::from("/home/alice"))
+        );
+        assert_eq!(
+            expand_tilde("~/.ssh/conf.d/*.conf", Some(home)),
+            TildePath::Expanded(PathBuf::from("/home/alice/.ssh/conf.d/*.conf"))
+        );
+        // `~user` needs account lookups Mica does not perform.
+        assert_eq!(
+            expand_tilde("~bob/pool.conf", Some(home)),
+            TildePath::Unresolvable
+        );
+        // No home resolvable: any tilde form is unresolvable, plain paths pass.
+        assert_eq!(expand_tilde("~/x.conf", None), TildePath::Unresolvable);
+        assert_eq!(expand_tilde("~", None), TildePath::Unresolvable);
+        assert_eq!(expand_tilde("plain.conf", None), TildePath::Literal);
+    }
+
+    /// F6-06: `Include ~/.ssh/conf.d/*.conf` must expand `~` (previously the
+    /// path was joined literally under the anchor and silently dropped).
+    #[test]
+    fn include_with_tilde_glob_expands_against_home() {
+        let home =
+            std::env::temp_dir().join(format!("mica-ssh-tilde-{}-{}", std::process::id(), line!()));
+        let conf = home.join(".ssh").join("conf.d");
+        std::fs::create_dir_all(&conf).expect("mkdir");
+        std::fs::write(
+            conf.join("10-work.conf"),
+            "Host work\n  HostName work.example.com\n",
+        )
+        .expect("write work");
+        let cfg = "Include ~/.ssh/conf.d/*.conf\nHost main\n";
+        let mut entries = Vec::new();
+        let mut visited = HashSet::new();
+        parse_into(
+            cfg,
+            None,
+            Some(home.as_path()),
+            0,
+            &mut visited,
+            &mut entries,
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.alias.as_str()).collect::<Vec<_>>(),
+            vec!["work", "main"]
+        );
+        let _ = std::fs::remove_dir_all(&home);
+    }
+
+    /// F6-06: direct tilde includes work, and an unresolvable `~user` include
+    /// is logged and skipped instead of hiding later hosts.
+    #[test]
+    fn include_with_tilde_direct_file_and_unresolvable_user() {
+        let home = std::env::temp_dir().join(format!(
+            "mica-ssh-tilde2-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(home.join(".ssh")).expect("mkdir");
+        std::fs::write(home.join(".ssh").join("extra"), "Host extra\n").expect("write extra");
+        let cfg = "Include ~/.ssh/extra\nInclude ~other/pool.conf\nHost main\n";
+        let mut entries = Vec::new();
+        let mut visited = HashSet::new();
+        parse_into(
+            cfg,
+            None,
+            Some(home.as_path()),
+            0,
+            &mut visited,
+            &mut entries,
+        );
+        assert_eq!(
+            entries.iter().map(|e| e.alias.as_str()).collect::<Vec<_>>(),
+            vec!["extra", "main"]
+        );
+        let _ = std::fs::remove_dir_all(&home);
     }
 }

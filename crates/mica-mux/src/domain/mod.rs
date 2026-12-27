@@ -33,8 +33,11 @@ impl DomainRegistry {
         };
         reg.register(MicaDomainInfo::local());
         if discover_wsl {
-            for distro in wsl::discover_wsl_distros() {
-                reg.register(wsl_distro_domain_info(&distro));
+            // Distros and their remote-mux probes are fanned out concurrently
+            // (F6-03): total discovery cost is bounded by two `wsl.exe`
+            // timeouts instead of one per distro serially.
+            for (distro, has_remote_mux) in wsl::discover_wsl_distros_probed() {
+                reg.register(wsl_distro_domain_info(&distro, has_remote_mux));
             }
         }
         if discover_ssh {
@@ -113,9 +116,9 @@ fn ssh_host_domain_info(entry: &ssh_config::SshHostEntry) -> MicaDomainInfo {
     }
 }
 
-/// Build the domain descriptor for one discovered WSL distro.
-fn wsl_distro_domain_info(distro: &str) -> MicaDomainInfo {
-    let has_remote_mux = wsl::probe_wsl_remote_mux(distro);
+/// Build the domain descriptor for one discovered WSL distro. The remote-mux
+/// probe result is supplied by the caller (probes run concurrently; F6-03).
+fn wsl_distro_domain_info(distro: &str, has_remote_mux: bool) -> MicaDomainInfo {
     MicaDomainInfo {
         domain_id: format!("wsl:{distro}"),
         kind: MicaDomainKind::Wsl,

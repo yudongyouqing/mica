@@ -24,6 +24,9 @@ pub struct MuxClient {
     rx: mpsc::Receiver<WireFrame>,
     pending_events: VecDeque<RpcEvent>,
     next_id: u64,
+    /// F5-06: endpoint the client connected to, used to look up the daemon's
+    /// session token file for the `hello` handshake.
+    endpoint: String,
 }
 
 impl Drop for MuxClient {
@@ -76,10 +79,15 @@ impl MuxClient {
             rx,
             pending_events: VecDeque::new(),
             next_id: 1,
+            endpoint: endpoint.to_owned(),
         })
     }
 
     /// Perform the v2 `hello` handshake.
+    ///
+    /// F5-06: the daemon's session token (from its user-private token file) is
+    /// attached automatically when present, so existing callers gain auth
+    /// without any signature change.
     pub fn hello(
         &mut self,
         client_name: &str,
@@ -90,6 +98,7 @@ impl MuxClient {
             client_name: Some(client_name.to_owned()),
             client_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
             suppress_native_toast,
+            token: crate::auth::read_session_token(&self.endpoint),
         };
         self.call(
             "hello",

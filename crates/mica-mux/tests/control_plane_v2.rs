@@ -1018,6 +1018,226 @@ fn zero_pane_idle_grace_auto_exits_daemon() {
     );
 }
 
+/// F5-01: shell 自己退出的 headless pane 会被延迟 GC——先 `pane_exited`,
+/// 宽限后 `pane_closed(process_exit)` 并从 `pane.list` 消失;死 pane 不再
+/// 永久滞留 map 阻断零 pane 自动退出(此前 daemon 会带着尸体 pane 永久
+/// 常驻)。
+#[test]
+fn exited_headless_pane_is_garbage_collected_and_zero_pane_idle_exits() {
+    let ep = unique_endpoint("dead-gc");
+    let srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        // idle_grace must exceed the GC grace: the auto-exit arms only after
+        // the GC removed the corpse and the live-pane count hit zero.
+        idle_grace: Duration::from_millis(400),
+        exited_pane_gc: Duration::from_millis(250),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    assert!(client.hello("gc-test", false).expect("hello").ok);
+    assert!(
+        client
+            .call(
+                "events.subscribe",
+                json!({ "events": ["pane_closed", "pane_exited"] }),
+                Duration::from_secs(3),
+            )
+            .expect("subscribe")
+            .ok
+    );
+
+    // A headless shell that exits all by itself (the everyday path that used
+    // to leave an unreapable corpse in the pane map).
+    let spawned = client
+        .call(
+            "pane.spawn",
+            json!({ "mode": "headless", "argv": echo_pane_id_argv() }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn exiting shell");
+    assert!(spawned.ok, "spawn failed: {:?}", spawned.error);
+    let pane: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+
+    // pane_exited arrives right away…
+    let mut saw_exited = false;
+    let mut saw_gc_closed = false;
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while Instant::now() < deadline && !(saw_exited && saw_gc_closed) {
+        if let Some(ev) = client.recv_event(Duration::from_millis(150)).expect("recv") {
+            if ev.event == "pane_exited" && ev.data["pane_id"] == json!(pane.pane_id) {
+                saw_exited = true;
+            }
+            if ev.event == "pane_closed"
+                && ev.data["pane_id"] == json!(pane.pane_id)
+                && ev.data["reason"] == json!("process_exit")
+            {
+                saw_gc_closed = true;
+            }
+        }
+    }
+    assert!(saw_exited, "expected pane_exited for the exiting shell");
+    assert!(
+        saw_gc_closed,
+        "expected delayed GC to emit pane_closed(process_exit)"
+    );
+
+    // …and the dead pane disappears from pane.list.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut gone = false;
+    while Instant::now() < deadline {
+        let list = client
+            .call("pane.list", json!({}), Duration::from_secs(3))
+            .expect("pane.list");
+        let panes: Vec<MicaPaneInfo> =
+            serde_json::from_value(list.result.unwrap()).expect("panes vec");
+        if panes.is_empty() {
+            gone = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(gone, "GC must remove the exited pane from the map");
+
+    // Zero-pane auto-exit fires now that the corpse no longer blocks it.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while !srv.is_stopped() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        srv.is_stopped(),
+        "zero-pane auto-exit must fire after dead panes are collected"
+    );
+}
+
+/// F5-06: 会话令牌鉴权框架。强制模式:无/错 token 的 hello 拒绝
+/// (`unauthorized`),未授权客户端的非 hello RPC 也被拒,自动携带 token 的
+/// `MuxClient::hello` 照常工作。宽松默认(默认值):缺 token 放行(不破坏
+/// 现有客户端),但 supplied-but-wrong 仍拒绝;非 hello 方法保持开放。
+#[test]
+fn session_token_auth_framework_enforced_and_lenient_default() {
+    // --- enforced mode ---
+    let ep = unique_endpoint("auth-enforced");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(30),
+        auth_enforced: true,
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let token_path = mica_mux::auth::token_path_for(&ep);
+    assert!(
+        token_path.is_file(),
+        "daemon must persist its session token ({})",
+        token_path.display()
+    );
+
+    // MuxClient attaches the token transparently → hello succeeds.
+    let mut good = MuxClient::connect(&ep).expect("connect good");
+    assert!(good.hello("conflux", false).expect("hello").ok);
+
+    // Wrong token → unauthorized.
+    let mut bad = MuxClient::connect(&ep).expect("connect bad");
+    let resp = bad
+        .call(
+            "hello",
+            json!({ "protocol_version": PROTOCOL_VERSION, "token": "bogus" }),
+            Duration::from_secs(3),
+        )
+        .expect("hello wrong token");
+    assert!(!resp.ok);
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::UNAUTHORIZED)
+    );
+
+    // Missing token → unauthorized in enforced mode.
+    let mut tokenless = MuxClient::connect(&ep).expect("connect tokenless");
+    let resp = tokenless
+        .call(
+            "hello",
+            json!({ "protocol_version": PROTOCOL_VERSION }),
+            Duration::from_secs(3),
+        )
+        .expect("hello without token");
+    assert!(!resp.ok);
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::UNAUTHORIZED)
+    );
+
+    // Non-hello RPC from a client that never authorized is refused too…
+    let mut stranger = MuxClient::connect(&ep).expect("connect stranger");
+    let resp = stranger
+        .call("pane.list", json!({}), Duration::from_secs(3))
+        .expect("pane.list before hello");
+    assert!(!resp.ok);
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::UNAUTHORIZED)
+    );
+
+    // …while the authorized client proceeds normally.
+    assert!(
+        good.call("pane.list", json!({}), Duration::from_secs(3))
+            .expect("pane.list after hello")
+            .ok
+    );
+
+    srv.shutdown();
+    let _ = std::fs::remove_file(&token_path);
+
+    // --- lenient default (production default; existing clients keep working) ---
+    let ep = unique_endpoint("auth-lenient");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let mut client = MuxClient::connect(&ep).expect("connect");
+    let resp = client
+        .call(
+            "hello",
+            json!({ "protocol_version": PROTOCOL_VERSION }),
+            Duration::from_secs(3),
+        )
+        .expect("tokenless hello in lenient mode");
+    assert!(resp.ok, "lenient mode must accept tokenless hellos");
+
+    // A supplied-but-wrong token is rejected in every mode.
+    let resp = client
+        .call(
+            "hello",
+            json!({ "protocol_version": PROTOCOL_VERSION, "token": "bogus" }),
+            Duration::from_secs(3),
+        )
+        .expect("hello wrong token lenient");
+    assert_eq!(
+        resp.error.as_ref().map(|e| e.code.as_str()),
+        Some(err_code::UNAUTHORIZED)
+    );
+
+    // Non-hello methods stay reachable without auth (no breaking change).
+    let mut stranger = MuxClient::connect(&ep).expect("connect stranger");
+    assert!(
+        stranger
+            .call("pane.list", json!({}), Duration::from_secs(3))
+            .expect("pane.list without hello")
+            .ok
+    );
+
+    srv.shutdown();
+    let _ = std::fs::remove_file(mica_mux::auth::token_path_for(&ep));
+}
+
 #[test]
 fn close_non_conflux_preserves_conflux_and_graceful_shutdown_broadcasts_server_shutdown() {
     let ep = unique_endpoint("tray-safety");
