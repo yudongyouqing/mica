@@ -356,3 +356,43 @@ fn production_virtual_key_route_encodes_backtab() {
         Some(b"\x1b[Z".as_slice())
     );
 }
+
+/// F1-03 协同(F10 侧 app 接线):VK_F1..VK_F12 / VK_INSERT 翻译到
+/// core `Key` 变体,legacy 路径(xterm 基线:F1-F4 无修饰 SS3、F5-F12
+/// CSI n~、Insert CSI 2~)与 kitty 分流(vk_to_key 供 kitty_encode)两侧可用。
+#[test]
+fn production_function_keys_route_to_legacy_and_kitty_forms() {
+    use mica_core::input::Key;
+    // VK 翻译(kitty 编码路径入参)
+    assert_eq!(vk_to_key(0x70), Some(Key::F1));
+    assert_eq!(vk_to_key(0x73), Some(Key::F4));
+    assert_eq!(vk_to_key(0x7B), Some(Key::F12));
+    assert_eq!(vk_to_key(0x2D), Some(Key::Insert));
+    assert_eq!(vk_to_key(0x7C), None, "VK_F12 之后无映射");
+    // legacy 编码:无修饰 F1 走 SS3(DECCKM 不影响功能键)
+    assert_eq!(
+        vkey_bytes(0x70, Mods::NONE, false).as_deref(),
+        Some(b"\x1bOP".as_slice())
+    );
+    assert_eq!(
+        vkey_bytes(0x74, Mods::NONE, false).as_deref(),
+        Some(b"\x1b[15~".as_slice())
+    );
+    assert_eq!(
+        vkey_bytes(0x7B, Mods::NONE, false).as_deref(),
+        Some(b"\x1b[24~".as_slice())
+    );
+    assert_eq!(
+        vkey_bytes(0x2D, Mods::NONE, false).as_deref(),
+        Some(b"\x1b[2~".as_slice())
+    );
+    // F1 + Ctrl:SS3 无修饰参数位,xterm 回落 CSI 1;<p>P 形态
+    let ctrl = Mods {
+        ctrl: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        vkey_bytes(0x70, ctrl, false).as_deref(),
+        Some(b"\x1b[1;5P".as_slice())
+    );
+}

@@ -1016,11 +1016,20 @@ impl InputStage {
         bytes.len() - take
     }
 
-    /// 灌入写队列(保序:队头先走)。返回仍剩的暂存量。关闭后
-    /// (PushFlow::Closed)保持暂存原样——欠账的作废由会话换代的
-    /// `clear` 负责,不在灌入路径隐式丢弃。
+    /// 灌入写队列(保序:队头先走)。返回仍剩的暂存量。
+    ///
+    /// F11-10:队列已关闭(写失败 `abandon_on_write_failure` / mux 断连
+    /// 清理)时欠账**永无出路**——保留只会让输入续灌定时器(input.rs
+    /// timer 8)以 30ms 无限重武装空转,滞留 ≤512KiB 直至 pane 关闭。
+    /// 故关闭态下作废全部欠账并返回 0:`flush_all_panes` 视为无债,
+    /// 定时器自然撤销。作废即"不再无声滞留";调用方对 Closed 的可见
+    /// 反馈(断连横幅/退出日志)由断连处理路径负责。
     pub fn flush_into(&mut self, q: &WriteQueue) -> usize {
         if self.data.is_empty() {
+            return 0;
+        }
+        if q.is_closed() {
+            self.data.clear();
             return 0;
         }
         match q.try_push(&self.data) {
@@ -1028,6 +1037,10 @@ impl InputStage {
                 self.flushed_total
                     .set(self.flushed_total.get() + accepted as u64);
                 self.data.drain(..accepted);
+            }
+            // 锁内复查看到关闭(与上方预检之间的竞态):同样作废欠账。
+            PushFlow::Closed => {
+                self.data.clear();
             }
             _ => {}
         }

@@ -27,6 +27,23 @@ jobs:
         run: |
           pwsh -File scripts/fetch-conpty.ps1 -OutDir target/conpty -Arch x64
           "MICA_CONPTY_DIR=$((Resolve-Path target/conpty).Path)" >> $env:GITHUB_ENV
+      - name: Verify tag matches Cargo version
+        # F12-03:MSI 的 ProductVersion 来自 Cargo.toml(CARGO_PKG_VERSION),
+        # 而更新胶囊的广告版本派生自 tag;tag 与 Cargo 版本错位会产出
+        # "广告版本 ≠ 安装版本"的 Release,安装后 evaluate 判定永远 newer,
+        # 胶囊对同一版本无限重推。发版前硬校验,不一致直接失败。
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $version = ($meta.packages | Where-Object { $_.name -eq 'mica-app' }).version
+          $tag = $env:RELEASE_TAG.TrimStart('v', 'V')
+          if (-not $version -or ($tag -cne $version)) {
+            Write-Error "::error::release tag '$env:RELEASE_TAG' != Cargo.toml version '$version'; refusing to publish a mismatched release."
+            exit 1
+          }
+          "tag $tag == Cargo version $version"
       - name: Build MSI
         run: |
           cargo install cargo-wix --locked

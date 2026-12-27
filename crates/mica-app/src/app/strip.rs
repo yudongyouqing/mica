@@ -702,8 +702,12 @@ pub(super) fn tab_follow_active() {
     TAB_SCROLL.set(want);
 }
 
-/// 标签显示名(#81 导出文件名用):TITLE_LOCK 优先,回退标签自身标题
+/// 标签显示名(#81 导出文件名用):手动重命名锁定(F10-07)优先,
+/// 其次 TITLE_LOCK,回退标签自身标题
 pub(super) fn tab_title_safe(tab: &TabState) -> String {
+    if let Some(pinned) = pinned_title_of_tab(tab) {
+        return pinned;
+    }
     TITLE_LOCK
         .with(|t| t.borrow().clone())
         .unwrap_or_else(|| tab.title.clone())

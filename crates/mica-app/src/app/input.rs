@@ -4,42 +4,103 @@
 
 use super::*;
 
-pub(super) fn paste_input(t: &mut Terminal, bytes: &[u8]) {
-    match stage_input(t, bytes) {
-        pty_bridge::InputFlow::Accepted | pty_bridge::InputFlow::Debt(_) => {}
-        pty_bridge::InputFlow::RejectedOverflow => {
-            eprintln!(
-                "[paste] 拒绝粘贴 {} 字节(当前可用 {} B):输入通道饱和,零副作用",
-                bytes.len(),
-                paste_capacity(t),
-            );
-            warn_box(&format!(
-                "粘贴内容({} KB)超出当前输入通道容量({} KB)\n\nshell 正在消化未消费的输入,已接收内容不受影响。\n请稍后重试或分批粘贴。",
-                bytes.len() / 1024,
-                paste_capacity(t) / 1024,
-            ));
+/// F10-03:粘贴事务结果。携带拒绝摘要供调用方在 TABS 借用域**外**弹窗
+/// ——`borrow_mut` 存活期间弹模态 MessageBox(`warn_box`)会让模态循环
+/// 派发 WM_APP_RENDER / WM_TIMER → `RefCell` 双借 panic → 穿过 wndproc
+/// `extern "system"` 边界即 abort(全部标签/会话随进程丢失)。
+/// 自定义枚举而非 `Option`:`Option`/`Result` 是 `#[must_use]`,会把
+/// app.rs 等仅记日志的调用点变成编译警告(那是其他代理的文件)。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PasteOutcome {
+    Accepted,
+    /// 超容量被拒(零副作用);bytes = 拒绝载荷量,capacity = 当时最紧目标余量
+    Rejected {
+        bytes: usize,
+        capacity: usize,
+    },
+}
+
+impl PasteOutcome {
+    /// 广播态多目标聚合:字节累计、容量取最紧目标(提示文案只弹一次)。
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (
+                Self::Rejected {
+                    bytes: b1,
+                    capacity: c1,
+                },
+                Self::Rejected {
+                    bytes: b2,
+                    capacity: c2,
+                },
+            ) => Self::Rejected {
+                bytes: b1.saturating_add(b2),
+                capacity: c1.min(c2),
+            },
+            (Self::Accepted, r) | (r, Self::Accepted) => r,
         }
-        pty_bridge::InputFlow::RejectedClosed => {}
     }
 }
 
-/// 粘贴文本统一入口:CRLF 归一 + DECSET 2004 bracketed paste 包裹 + 事务接收。
-pub(super) fn paste_text(t: &mut Terminal, text: &str) {
+/// 返回 [`PasteOutcome::Rejected`] = 粘贴被拒(超容量,零副作用)。
+/// F10-03:本函数**绝不弹窗**,提示交由调用方在 TABS 借用释放后统一
+/// `warn_box`(execute_action 的 Paste 分支已接线;app.rs 的右键粘贴/
+/// Ctrl+V 直连路径暂只落 eprintln,弹窗由 app.rs 归属代理按同一返回值接线)。
+pub(super) fn paste_input(t: &mut Terminal, bytes: &[u8]) -> PasteOutcome {
+    match stage_input(t, bytes) {
+        pty_bridge::InputFlow::Accepted | pty_bridge::InputFlow::Debt(_) => PasteOutcome::Accepted,
+        pty_bridge::InputFlow::RejectedOverflow => {
+            let capacity = paste_capacity(t);
+            eprintln!(
+                "[paste] 拒绝粘贴 {} 字节(当前可用 {} B):输入通道饱和,零副作用",
+                bytes.len(),
+                capacity,
+            );
+            PasteOutcome::Rejected {
+                bytes: bytes.len(),
+                capacity,
+            }
+        }
+        pty_bridge::InputFlow::RejectedClosed => PasteOutcome::Accepted,
+    }
+}
+
+/// 粘贴文本统一入口:F10-01 消毒(`normalize_paste` 内)+ CRLF 归一 +
+/// DECSET 2004 bracketed paste 包裹 + 事务接收。
+pub(super) fn paste_text(t: &mut Terminal, text: &str) -> PasteOutcome {
     let normalized = clipboard::normalize_paste(text);
     if t.term.bracketed_paste_active() {
         let mut wrapped = Vec::with_capacity(normalized.len() + 12);
         wrapped.extend_from_slice(b"\x1b[200~");
         wrapped.extend_from_slice(normalized.as_bytes());
         wrapped.extend_from_slice(b"\x1b[201~");
-        paste_input(t, &wrapped);
+        paste_input(t, &wrapped)
     } else {
-        paste_input(t, normalized.as_bytes());
+        paste_input(t, normalized.as_bytes())
     }
 }
 
-/// 粘贴文本到当前标签(广播态下按每个目标 pane 各自的 `bracketed_paste_active()` 独立包裹)。
-pub(super) fn paste_text_to_tab(tab: &mut TabState, text: &str) {
-    tab.for_each_input_target(|t| paste_text(t, text));
+/// 粘贴文本到当前标签(广播态下按每个目标 pane 各自的 `bracketed_paste_active()`
+/// 独立包裹);多目标拒绝聚合为一次 [`PasteOutcome::Rejected`]。
+pub(super) fn paste_text_to_tab(tab: &mut TabState, text: &str) -> PasteOutcome {
+    let mut outcome = PasteOutcome::Accepted;
+    tab.for_each_input_target(|t| {
+        outcome = outcome.merge(paste_text(t, text));
+    });
+    outcome
+}
+
+/// F10-03 统一的段外超容量粘贴提示(app.rs 的 Ctrl+V/右键直连路径与
+/// `execute_action` 共用)。**调用前提:TABS 借用已还**——warn_box 是
+/// 模态弹窗,借用存活期调用会经消息泵重入双借 panic。
+pub(super) fn warn_if_paste_rejected(outcome: PasteOutcome) {
+    if let PasteOutcome::Rejected { bytes, capacity } = outcome {
+        warn_box(&format!(
+            "粘贴内容({} KB)超出当前输入通道容量({} KB)\n\nshell 正在消化未消费的输入,已接收内容不受影响。\n请稍后重试或分批粘贴。",
+            bytes / 1024,
+            capacity / 1024,
+        ));
+    }
 }
 
 /// 当前可整体接收的粘贴容量(与 stage_into 容量规则同源)。
@@ -201,6 +262,19 @@ pub(super) fn vk_to_key(vk: u32) -> Option<mica_core::input::Key> {
         0x2E => mica_core::input::Key::Delete,   // VK_DELETE
         0x21 => mica_core::input::Key::PageUp,   // VK_PRIOR
         0x22 => mica_core::input::Key::PageDown, // VK_NEXT
+        0x2D => mica_core::input::Key::Insert,   // VK_INSERT(F1-03)
+        0x70 => mica_core::input::Key::F1,       // VK_F1..VK_F12(F1-03)
+        0x71 => mica_core::input::Key::F2,
+        0x72 => mica_core::input::Key::F3,
+        0x73 => mica_core::input::Key::F4,
+        0x74 => mica_core::input::Key::F5,
+        0x75 => mica_core::input::Key::F6,
+        0x76 => mica_core::input::Key::F7,
+        0x77 => mica_core::input::Key::F8,
+        0x78 => mica_core::input::Key::F9,
+        0x79 => mica_core::input::Key::F10,
+        0x7A => mica_core::input::Key::F11,
+        0x7B => mica_core::input::Key::F12,
         _ => return None,
     })
 }
@@ -240,6 +314,21 @@ pub(super) fn vkey_bytes(vk: u32, mods: Mods, app_cursor: bool) -> Option<Vec<u8
         VK_DELETE => Key::Delete,
         VK_PRIOR => Key::PageUp,
         VK_NEXT => Key::PageDown,
+        // F1-03 功能键(VK 翻译,编码在 core encode;数值模式避开
+        // windows-rs const 模式的可达性误报,VK_INSERT=0x2D/VK_F1..=VK_F12=0x70..=0x7B)
+        VIRTUAL_KEY(0x2D) => Key::Insert,
+        VIRTUAL_KEY(0x70) => Key::F1,
+        VIRTUAL_KEY(0x71) => Key::F2,
+        VIRTUAL_KEY(0x72) => Key::F3,
+        VIRTUAL_KEY(0x73) => Key::F4,
+        VIRTUAL_KEY(0x74) => Key::F5,
+        VIRTUAL_KEY(0x75) => Key::F6,
+        VIRTUAL_KEY(0x76) => Key::F7,
+        VIRTUAL_KEY(0x77) => Key::F8,
+        VIRTUAL_KEY(0x78) => Key::F9,
+        VIRTUAL_KEY(0x79) => Key::F10,
+        VIRTUAL_KEY(0x7A) => Key::F11,
+        VIRTUAL_KEY(0x7B) => Key::F12,
         _ => return None,
     };
     Some(mica_core::input::encode(key, mods, app_cursor))
@@ -471,13 +560,14 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
     let mut toggle_palette = false;
     let mut jump_attention = false;
     let mut toggle_broadcast = false;
+    let mut paste_outcome = PasteOutcome::Accepted; // F10-03:段外弹窗(借用域内禁模态框)
     TABS.with(|cell| {
         let mut tabs = cell.borrow_mut();
         let tab_count = tabs.len();
         if let Some(tab) = tabs.get_mut(ACTIVE.get()) {
             if matches!(action, Action::Paste) {
                 if let Some(text) = clipboard::get_text() {
-                    paste_text_to_tab(tab, &text);
+                    paste_outcome = paste_text_to_tab(tab, &text);
                 }
                 return;
             }
@@ -562,6 +652,11 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
             }
         }
     });
+    // F10-03:TABS 借用已还,超容量拒绝此时才弹模态框——旧实现把
+    // warn_box 放在 paste_input 内(borrow_mut 存活期),模态循环派发
+    // WM_APP_RENDER/WM_TIMER → RefCell 双借 panic → wndproc 边界外 abort。
+    // 粘贴大文件是常规操作(>1.5MB 必拒),曾是最高频的进程级崩溃入口。
+    warn_if_paste_rejected(paste_outcome);
     if need_draw {
         draw_frame();
     }
@@ -769,4 +864,35 @@ pub(super) fn execute_action(action: Action, hwnd: HWND) -> bool {
         switch_tab(idx);
     }
     true
+}
+
+#[cfg(test)]
+mod paste_outcome_tests {
+    use super::*;
+
+    /// F10-03 回归:广播态多 pane 拒绝聚合为一次提示(字节累计、容量取
+    /// 最紧目标),单侧 Accepted 不吞掉另一侧的拒绝。结构性约定:paste
+    /// 路径的拒绝信息只经返回值带出 TABS 借用域,paste_input/paste_text
+    /// 内**不得**出现 warn_box(借用域内模态框 = 重入双借 panic → abort,
+    /// 见 F10-03 审计链;warn_box 已上移至 execute_action 的 TABS.with 段外)。
+    #[test]
+    fn paste_reject_merge_aggregates_broadcast_targets() {
+        let a = PasteOutcome::Rejected {
+            bytes: 600_000,
+            capacity: 512 * 1024,
+        };
+        let b = PasteOutcome::Rejected {
+            bytes: 600_000,
+            capacity: 400_000,
+        };
+        assert_eq!(
+            a.merge(b),
+            PasteOutcome::Rejected {
+                bytes: 1_200_000,
+                capacity: 400_000,
+            }
+        );
+        assert_eq!(PasteOutcome::Accepted.merge(a), a);
+        assert_eq!(a.merge(PasteOutcome::Accepted), a);
+    }
 }

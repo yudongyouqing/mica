@@ -11,8 +11,11 @@ use std::cell::RefCell;
 use mica_core::ipc::{BadgeState, PromptState};
 use mica_mux::protocol::{MicaPaneInfo, MicaPaneOwner};
 use mica_mux::server::RunningServer;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WAIT_TIMEOUT, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
 use windows::Win32::UI::Shell::{
     NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     Shell_NotifyIconW,
@@ -21,17 +24,27 @@ use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION, IDNO, IDYES, KillTimer,
     LoadIconW, MB_DEFBUTTON3, MB_ICONWARNING, MB_YESNOCANCEL, MF_GRAYED, MF_SEPARATOR, MF_STRING,
-    MessageBoxW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SetForegroundWindow,
-    SetTimer, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage,
-    WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER, WNDCLASSW,
-    WS_POPUP,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetTimer, TPM_BOTTOMALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu,
+    TranslateMessage, WM_APP, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONDBLCLK, WM_RBUTTONUP, WM_TIMER,
+    WNDCLASSW, WS_POPUP,
 };
 use windows::core::{HSTRING, PCWSTR, w};
 
 const WM_TRAY_CALLBACK: u32 = WM_APP + 41;
+/// F12-01:更新器命名事件触发的进程内优雅停机消息(仅投递给本进程托盘窗)。
+const WM_APP_UPDATE_STOP: u32 = WM_APP + 42;
 const TRAY_TIMER_ID: usize = 1;
 const TRAY_UID: u32 = 1;
 const GRACEFUL_KILL_MS: u64 = 2000;
+
+/// F12-01:更新器与托盘两侧按同名注册的广播消息。自定义 `--socket` 端点
+/// 且更新进程无对应环境变量时,管道与命名事件都打不中守护进程,但它的
+/// 托盘窗仍能收到该广播并优雅停机(避免 Restart Manager 硬杀)。
+pub(crate) const TRAY_UPDATE_SHUTDOWN_MSG_NAME: &str = "MicaMuxTrayUpdateShutdown";
+
+/// 托盘窗句柄(供命名事件等待线程投递 WM_APP_UPDATE_STOP;窗口创建后置位)。
+static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
 
 const CMD_OPEN_WINDOW: usize = 1001;
 const CMD_CLOSE_NON_CONFLUX: usize = 1002;
@@ -188,6 +201,8 @@ struct TrayHostState {
     icon_added: bool,
     last_tooltip: String,
     taskbar_created_msg: u32,
+    /// F12-01:按 [`TRAY_UPDATE_SHUTDOWN_MSG_NAME`] 注册的广播消息 id。
+    update_shutdown_msg: u32,
 }
 
 thread_local! {
@@ -196,19 +211,56 @@ thread_local! {
 
 /// Run the native Win32 tray message loop alongside a live `mica-mux` server until shutdown
 /// or 30s zero-pane auto-exit. Set `MICA_MUX_NO_TRAY=1` to run headless without a tray icon.
-pub(crate) fn run_with_tray(server: RunningServer) {
+///
+/// F12-01:`stop_event` 是 `mux serve` 创建的"更新优雅停机"命名事件——
+/// 更新器放行 msiexec 前置位它,守护进程据此走 `shutdown_graceful`,
+/// 而不是被 Restart Manager 硬杀。无窗(NO_TRAY)模式下它是唯一的
+/// 优雅停机入口;有托盘时经 `WM_APP_UPDATE_STOP` 转入 UI 线程关停。
+pub(crate) fn run_with_tray(server: RunningServer, stop_event: Option<HANDLE>) {
     if std::env::var_os("MICA_MUX_NO_TRAY").is_some() {
-        server.wait();
+        match stop_event {
+            Some(event) => {
+                // F12-01 自审返工:INFINITE 只观察停机事件会令零 pane 30s
+                // 自动退出失效(无窗守护永久滞留)。改 500ms 轮询:事件
+                // 置位走优雅停机,服务自然退出(自动退出/致命错误)也即时返回。
+                let mut server = server;
+                let graceful = loop {
+                    // SAFETY: 事件句柄由 serve 创建,仅本分支使用
+                    match unsafe { WaitForSingleObject(event, 500) } {
+                        WAIT_OBJECT_0 => break true,
+                        WAIT_TIMEOUT => {
+                            if server.is_stopped() {
+                                break false;
+                            }
+                        }
+                        _ => break false, // 等待失败:退化为原行为,自然退出
+                    }
+                };
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(event) };
+                if graceful && !server.is_stopped() {
+                    server.shutdown_graceful(GRACEFUL_KILL_MS);
+                } else {
+                    server.wait();
+                }
+            }
+            None => server.wait(),
+        }
         return;
     }
 
     let taskbar_created_msg = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    let update_shutdown_msg = unsafe {
+        RegisterWindowMessageW(PCWSTR(
+            HSTRING::from(TRAY_UPDATE_SHUTDOWN_MSG_NAME).as_ptr(),
+        ))
+    };
     TRAY_STATE.with(|cell| {
         *cell.borrow_mut() = Some(TrayHostState {
             server,
             icon_added: false,
             last_tooltip: String::new(),
             taskbar_created_msg,
+            update_shutdown_msg,
         });
     });
 
@@ -244,6 +296,28 @@ pub(crate) fn run_with_tray(server: RunningServer) {
                 return;
             }
         };
+        TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::Release);
+
+        // F12-01:命名事件等待线程——置位后向托盘窗投递进程内停机消息,
+        // 由 UI 线程走同一优雅关停路径(会话 SIGINT 宽限 → 强杀兜底)。
+        // HANDLE 含裸指针非 Send,跨线程以 isize 传递。
+        if let Some(event) = stop_event {
+            let event_raw = event.0 as isize;
+            let spawned = std::thread::Builder::new()
+                .name("mux-update-stop".into())
+                .spawn(move || {
+                    // SAFETY: 事件句柄由 serve 创建,仅本等待线程使用
+                    let event = HANDLE(event_raw as *mut core::ffi::c_void);
+                    let signaled = WaitForSingleObject(event, INFINITE) == WAIT_OBJECT_0;
+                    let _ = windows::Win32::Foundation::CloseHandle(event);
+                    if signaled && let Some(hwnd) = tray_hwnd() {
+                        let _ = PostMessageW(Some(hwnd), WM_APP_UPDATE_STOP, WPARAM(0), LPARAM(0));
+                    }
+                });
+            if spawned.is_err() {
+                eprintln!("mux_tray: 更新停机等待线程创建失败;更新期间请手动 kill-server");
+            }
+        }
 
         let _ = SetTimer(Some(hwnd), TRAY_TIMER_ID, 500, None);
         sync_tray_icon(hwnd);
@@ -256,6 +330,7 @@ pub(crate) fn run_with_tray(server: RunningServer) {
 
         let _ = KillTimer(Some(hwnd), TRAY_TIMER_ID);
         remove_tray_icon(hwnd);
+        TRAY_HWND.store(0, std::sync::atomic::Ordering::Release);
         let _ = DestroyWindow(hwnd);
     }
 
@@ -266,6 +341,25 @@ pub(crate) fn run_with_tray(server: RunningServer) {
             st.server.wait();
         }
     }
+}
+
+/// F12-01:优雅关停请求统一入口(命名事件消息 / 注册广播消息共用):
+/// 会话 SIGINT 宽限 → 强杀兜底 → 退出托盘消息循环。
+fn request_graceful_shutdown() {
+    TRAY_STATE.with(|cell| {
+        if let Some(st) = cell.borrow_mut().as_mut()
+            && !st.server.is_stopped()
+        {
+            st.server.shutdown_graceful(GRACEFUL_KILL_MS);
+        }
+    });
+    // SAFETY: 结束本线程的消息循环(WM_QUIT)
+    unsafe { PostQuitMessage(0) };
+}
+
+fn tray_hwnd() -> Option<HWND> {
+    let raw = TRAY_HWND.load(std::sync::atomic::Ordering::Acquire);
+    (raw != 0).then_some(HWND(raw as *mut core::ffi::c_void))
 }
 
 unsafe fn build_nid(hwnd: HWND, tip: &str) -> NOTIFYICONDATAW {
@@ -525,8 +619,13 @@ unsafe extern "system" fn tray_wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    let taskbar_msg = TRAY_STATE.with(|c| c.borrow().as_ref().map(|s| s.taskbar_created_msg));
-    if taskbar_msg.is_some_and(|tm| tm != 0 && msg == tm) {
+    let (taskbar_msg, update_stop_msg) = TRAY_STATE.with(|c| {
+        c.borrow()
+            .as_ref()
+            .map(|s| (s.taskbar_created_msg, s.update_shutdown_msg))
+            .unwrap_or((0, 0))
+    });
+    if taskbar_msg != 0 && msg == taskbar_msg {
         // Explorer restarted: force re-adding tray icon on next sync.
         TRAY_STATE.with(|cell| {
             if let Some(st) = cell.borrow_mut().as_mut() {
@@ -536,10 +635,21 @@ unsafe extern "system" fn tray_wndproc(
         unsafe { sync_tray_icon(hwnd) };
         return LRESULT(0);
     }
+    if update_stop_msg != 0 && msg == update_stop_msg {
+        // F12-01:更新器广播(自定义 socket 守护进程的管道/命名事件都
+        // 打不中时的兜底通道)——优雅停机,防 Restart Manager 硬杀。
+        request_graceful_shutdown();
+        return LRESULT(0);
+    }
 
     match msg {
         WM_TIMER if wparam.0 == TRAY_TIMER_ID => {
             unsafe { sync_tray_icon(hwnd) };
+            LRESULT(0)
+        }
+        WM_APP_UPDATE_STOP => {
+            // F12-01:命名事件触发的进程内优雅停机(事件等待线程投递)。
+            request_graceful_shutdown();
             LRESULT(0)
         }
         WM_TRAY_CALLBACK => {
@@ -662,5 +772,28 @@ mod tests {
         assert_eq!(resolve_kill_dialog(IDNO.0), KillDecision::CloseNonConflux);
         assert_eq!(resolve_kill_dialog(2), KillDecision::Cancel);
         assert_eq!(resolve_kill_dialog(0), KillDecision::Cancel);
+    }
+
+    /// F12-01:更新器与托盘按同名注册的广播消息必须拿到同一 id,且落在
+    /// RegisterWindowMessageW 的 0xC000..=0xFFFF 区间(不与 WM_APP 系冲突)。
+    #[test]
+    fn update_shutdown_registration_is_stable_and_in_registered_range() {
+        // SAFETY: 只读注册表查询,全局原子按名返回稳定 id
+        let a = unsafe {
+            RegisterWindowMessageW(PCWSTR(
+                HSTRING::from(TRAY_UPDATE_SHUTDOWN_MSG_NAME).as_ptr(),
+            ))
+        };
+        let b = unsafe {
+            RegisterWindowMessageW(PCWSTR(
+                HSTRING::from(TRAY_UPDATE_SHUTDOWN_MSG_NAME).as_ptr(),
+            ))
+        };
+        assert_eq!(a, b, "同名注册必须稳定");
+        assert!(
+            (0xC000..=0xFFFF).contains(&a),
+            "registered message id {a:#x} 越界"
+        );
+        assert_ne!(a, WM_APP_UPDATE_STOP, "不得与进程内 WM_APP 消息域冲突");
     }
 }

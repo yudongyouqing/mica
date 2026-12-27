@@ -48,6 +48,14 @@ pub(super) fn grid_size(area: mica_core::layout::Rect, metrics: &FontMetrics) ->
 
 pub(super) fn resize_terminal(terminal: &mut Terminal, area: mica_core::layout::Rect) -> bool {
     let (cols, rows) = grid_size(area, &terminal.metrics);
+    // F11-02:mux pane 与 daemon 同界钳制后再落本地网格,消除超宽屏/小字号
+    // 下 app 548 列 vs daemon 500 列的永久失配(本地修回在此完成,
+    // `mux_bridge::resize_pane` 只负责发送、不触碰 TABS)。
+    let (cols, rows) = if terminal.mux_backed {
+        mica_mux::gui_proto::clamp_grid(cols, rows)
+    } else {
+        (cols, rows)
+    };
     if (cols, rows) == (terminal.cols, terminal.rows) {
         return false;
     }
@@ -732,10 +740,30 @@ pub(super) fn close_pane_action() {
 }
 
 /// 活跃标签分屏:布局 split + 新 pane(独立 pty/forwarder,WPARAM=pane id)。
+/// F10-02:create 失败的错误经 [`split_pane_install`] 返回值带出 TABS 写
+/// 借用域,`warn_box`(模态 MessageBoxW)只在借用释放后弹——borrow_mut
+/// 存活期间弹模态框,模态循环会派发本线程全部消息(WM_APP_RENDER/
+/// WM_TIMER 3 退出轮询等,后者无条件武装)→ `RefCell` 双借 panic →
+/// 穿过 wndproc `extern "system"` 边界即 abort,全部标签随进程丢失。
+/// 与 start_tab_with_shell 的段外写法(input.rs:1087-1093 同款)对齐。
 pub(super) unsafe fn split_pane(hwnd: HWND, dir: mica_core::layout::SplitDir) {
-    let Some(slot) = SHARED_HWND.with(|s| s.borrow().clone()) else {
-        return;
-    };
+    let spawn_err = split_pane_install(hwnd, dir, |hwnd| create_pane(*hwnd, &launch_command(None)));
+    if let Some(e) = spawn_err {
+        warn_box(&e);
+    }
+}
+
+/// 分屏装配内核(可测):TABS 写借用域内只装配 pane,`spawn` 失败的
+/// 错误字符串经返回值带出(None = 无活跃标签/成功),**借用域内零弹窗**。
+/// `spawn` 闭包注入使回归测试无需真 ConPTY。返回 Some(e) 时布局未动、
+/// 无半装 pane(与 split_pane_with_options 的失败语义一致)。
+unsafe fn split_pane_install(
+    hwnd: HWND,
+    dir: mica_core::layout::SplitDir,
+    spawn: impl FnOnce(&HWND) -> Result<(PaneState, Option<PtyReader>), String>,
+) -> Option<String> {
+    let slot = SHARED_HWND.with(|s| s.borrow().clone())?;
+    let mut spawn_err: Option<String> = None;
     TABS.with(|tabs| {
         let mut guard = tabs.borrow_mut();
         let Some(tab) = guard.get_mut(ACTIVE.get()) else {
@@ -744,10 +772,11 @@ pub(super) unsafe fn split_pane(hwnd: HWND, dir: mica_core::layout::SplitDir) {
         let Some(target) = tab.active_pane_id() else {
             return;
         };
-        let (pane, reader) = match create_pane(hwnd, &launch_command(None)) {
+        let (pane, reader) = match spawn(&hwnd) {
             Ok(pair) => pair,
             Err(e) => {
-                warn_box(&e);
+                // F10-02:只记录,借用域外统一弹窗
+                spawn_err = Some(e);
                 return;
             }
         };
@@ -766,6 +795,7 @@ pub(super) unsafe fn split_pane(hwnd: HWND, dir: mica_core::layout::SplitDir) {
             spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
         }
     });
+    spawn_err
 }
 
 /// IPC `split`(L2 控制面):在 `--target` pane(缺省 = 目标窗口活跃
@@ -1240,6 +1270,71 @@ pub(super) fn switch_tab(idx: usize) {
     draw_frame();
 }
 
+// ── F10-07:手动重命名标题锁定(#87 闭环)─────────────────────────
+// 用户经 rename 条确认的标题必须存活到"再次改名或标签关闭",不被下一次
+// OSC 0/2 标题事件覆盖(ConPTY/PSReadLine 每个提示符/前台程序切换都会
+// 发标题,旧实现改名存活 ≈ 一次回车)。TabState 结构体在 app.rs(本块
+// 禁改文件),故最小状态位落在 tabs.rs 的 pane id → 标题映射:pane id
+// 跨切换/重排稳定,标签下标会随关闭漂移。
+//
+// 复用点(覆写点归其他代理,接线即一行守卫):
+// - app.rs:1922 `guard[tab_idx].title = shown` →
+//   `if !tabs::is_tab_title_pinned(tab_idx) { … }`
+// - mux_bridge.rs:686 `tab.title = pretty_title(&title)` → 同上(先取 tab_index)
+// - window_ipc.rs:786 read-text 标题覆写 → 同上
+// - render.rs:297/304 titles 快照 → `tabs::pinned_title_of_tab(tab)` 优先展示
+thread_local! {
+    static TITLE_PINS: std::cell::RefCell<std::collections::HashMap<u64, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// 重命名确认时锁定(overlay.rs rename_char Enter 调用)。锁到标签的
+/// **全部** pane id 上:多 pane 标签按任一 pane 即命中,单 pane 关闭后
+/// 余下 pane 仍持锁。
+pub(super) fn pin_tab_title(pane_ids: &[u64], title: &str) {
+    TITLE_PINS.with(|pins| {
+        let mut pins = pins.borrow_mut();
+        for &id in pane_ids {
+            pins.insert(id, title.to_string());
+        }
+    });
+}
+
+/// 这组 pane 所属标签当前锁定的标题(任一 pane 命中即视为同标签)。
+pub(super) fn pinned_title_for_panes(pane_ids: &[u64]) -> Option<String> {
+    TITLE_PINS.with(|pins| {
+        let pins = pins.borrow();
+        pane_ids.iter().find_map(|id| pins.get(id).cloned())
+    })
+}
+
+/// [`TabState`] 视角的锁定标题(strip/palette/导出展示用):None = 未锁定。
+pub(super) fn pinned_title_of_tab(tab: &TabState) -> Option<String> {
+    let ids: Vec<u64> = tab.panes.iter().map(|p| p.id).collect();
+    pinned_title_for_panes(&ids)
+}
+
+/// 标签级锁定查询(供 OSC 0/2 覆写点守卫,见上方复用点注释):
+/// true = 该标签的用户命名仍锁定,标题事件应跳过覆写。
+/// 覆写点归其他代理(app.rs/mux_bridge.rs/window_ipc.rs),接线前生产
+/// 路径暂无调用点(测试覆盖语义),临时允许 dead_code。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(super) fn is_tab_title_pinned(tab_index: usize) -> bool {
+    TABS.with(|tabs| {
+        tabs.borrow()
+            .get(tab_index)
+            .and_then(pinned_title_of_tab)
+            .is_some()
+    })
+}
+
+/// 存活 pane 集合外的 pin 条目回收(关闭标签即解锁;孤儿条目不泄漏)。
+pub(super) fn gc_title_pins(alive: &[u64]) {
+    TITLE_PINS.with(|pins| {
+        pins.borrow_mut().retain(|id, _| alive.contains(id));
+    });
+}
+
 /// 关闭指定标签:Drop 杀 pty(既有契约)→ 读线程 EOF → forwarder 自然退。
 /// 关的是活跃标签则邻位顶上;池空 → 退出应用。
 pub(super) fn close_tab(idx: usize) {
@@ -1247,12 +1342,14 @@ pub(super) fn close_tab(idx: usize) {
     let mut quit = false;
     let old_active = ACTIVE.get();
     let mut new_active: Option<usize> = None;
+    let mut removed_pane_ids: Vec<u64> = Vec::new(); // F10-07:关闭即解锁
     TABS.with(|tabs| {
         let mut guard = tabs.borrow_mut();
         if idx >= guard.len() {
             return;
         }
         let removed = guard.remove(idx);
+        removed_pane_ids.extend(removed.panes.iter().map(|p| p.id));
         {
             let first = removed.panes.first().map(|p| {
                 (
@@ -1305,6 +1402,8 @@ pub(super) fn close_tab(idx: usize) {
         }
     });
     if quit {
+        // F10-07:全标签已清空(存活集为空),重命名 pin 一并回收
+        gc_title_pins(&[]);
         let hwnd = SHARED_HWND
             .with(|s| s.borrow().clone())
             .and_then(|slot| *slot.lock().unwrap_or_else(|e| e.into_inner()));
@@ -1322,6 +1421,16 @@ pub(super) fn close_tab(idx: usize) {
         }
         return;
     }
+    // F10-07:关闭标签即解锁——以"存活 pane 集合"回收 pin(含刚移除的
+    // 标签与其余孤儿条目,不泄漏)
+    let alive: Vec<u64> = TABS.with(|tabs| {
+        tabs.borrow()
+            .iter()
+            .flat_map(|tab| tab.panes.iter().map(|p| p.id))
+            .collect()
+    });
+    debug_assert!(alive.iter().all(|id| !removed_pane_ids.contains(id)));
+    gc_title_pins(&alive);
     window_ipc::clear_active_attention();
     if let Some(na) = new_active {
         if new_tab_anim_ms() > 0.0 {
@@ -1389,5 +1498,78 @@ mod cwd_tests {
             effective_initial_cwd(None, Some(missing.as_os_str())),
             Some(process)
         );
+    }
+}
+
+#[cfg(test)]
+mod split_modal_tests {
+    use super::*;
+
+    /// F10-02 回归(结构性):分屏 create 失败的错误必须经
+    /// [`split_pane_install`] 返回值带出 TABS 写借用域,模态 `warn_box`
+    /// 只允许在借用释放后执行。旧实现把 warn_box 放在 `borrow_mut()`
+    /// 存活期内,模态循环派发 WM_APP_RENDER / WM_TIMER 3(退出轮询,
+    /// 无条件武装)→ `RefCell` 双借 panic → 穿过 wndproc `extern
+    /// "system"` 边界即 abort,全部标签随进程丢失。
+    /// 本测试锁住装配内核契约:无活跃标签短路返回 None、不触达 pane
+    /// 创建、TABS 不被改写;spawn 闭包注入,回归无需真 ConPTY。
+    #[test]
+    fn split_install_defers_error_out_of_tabs_borrow() {
+        SHARED_HWND.with(|s| *s.borrow_mut() = Some(Arc::new(std::sync::Mutex::new(Some(0)))));
+        TABS.with(|tabs| *tabs.borrow_mut() = Vec::new());
+        ACTIVE.with(|a| a.set(0));
+        let err = unsafe {
+            split_pane_install(
+                HWND(std::ptr::null_mut()),
+                mica_core::layout::SplitDir::Horizontal,
+                |_| panic!("无活跃标签时不得触达 pane 创建"),
+            )
+        };
+        assert_eq!(err, None);
+        assert!(TABS.with(|tabs| tabs.borrow().is_empty()));
+        SHARED_HWND.with(|s| *s.borrow_mut() = None);
+    }
+}
+
+#[cfg(test)]
+mod title_pin_tests {
+    use super::*;
+
+    const A: u64 = 0xE110_0001;
+    const B: u64 = 0xE110_0002;
+    const C: u64 = 0xE110_0003;
+
+    /// F10-07 回归:重命名确认即锁定(OSC 0/2 不再覆盖由覆写点守卫
+    /// `is_tab_title_pinned` 承接);锁挂标签全部 pane id(任一命中即
+    /// 同标签),再次改名 = 重锁,关闭 = 按存活集回收、孤儿不泄漏。
+    #[test]
+    fn rename_pin_lives_until_close_or_rename() {
+        gc_title_pins(&[]); // 隔离起点(测试线程独立 TLS,恒空)
+        pin_tab_title(&[A, B], "手动命名");
+        assert_eq!(pinned_title_for_panes(&[A]), Some("手动命名".into()));
+        assert_eq!(pinned_title_for_panes(&[B, C]), Some("手动命名".into()));
+        assert_eq!(pinned_title_for_panes(&[C]), None);
+
+        // 再次改名 = 以新标题重锁
+        pin_tab_title(&[A, B], "改名2");
+        assert_eq!(pinned_title_for_panes(&[B]), Some("改名2".into()));
+
+        // 关闭持有部分 pane 的标签:存活集外条目回收(A 消失,B 仍锁)
+        gc_title_pins(&[B, C]);
+        assert_eq!(pinned_title_for_panes(&[A]), None);
+        assert_eq!(pinned_title_for_panes(&[B]), Some("改名2".into()));
+
+        // 标签彻底关闭:全部解锁
+        gc_title_pins(&[C]);
+        assert_eq!(pinned_title_for_panes(&[B]), None);
+    }
+
+    /// F10-07:标签级查询与 pane id 键解耦——按 tab 下标查询必须经
+    /// TABS 解析(下标随关闭漂移,pane id 才是稳定身份)。空池恒 false。
+    #[test]
+    fn tab_level_pin_query_is_index_backed_and_empty_pool_safe() {
+        TABS.with(|tabs| *tabs.borrow_mut() = Vec::new());
+        assert!(!is_tab_title_pinned(0));
+        assert!(!is_tab_title_pinned(usize::MAX));
     }
 }
