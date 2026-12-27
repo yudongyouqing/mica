@@ -709,3 +709,377 @@ fn multiwindow_save_layout_preserves_both_windows_without_clobbering() {
         let _ = std::fs::remove_dir_all(parent);
     }
 }
+
+// ---------------------------------------------------------------------------
+// F5 (audit 2026-12): GUI 归属状态机 / window_id 仲裁 / 快照回写
+// ---------------------------------------------------------------------------
+
+/// F5-03:两个 GUI "进程"各自从 1 起数 window_id(真实场景:两个 mica.exe
+/// 都注册 window_id=1)。服务端仲裁第二个冲突 id,快照携带服务端分配的
+/// 实际 id;两窗各自 spawn 的 pane 输出仍只路由给自己的窗口。
+#[test]
+fn duplicate_window_ids_are_arbitrated_by_the_server() {
+    let (ep, snap_path) = unique_paths("wid-arbitrate");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        snapshot_path: Some(snap_path.clone()),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+
+    let gui1 = GuiClient::connect(&gui_ep, 7, None, false, None).expect("gui1 connect");
+    assert!(
+        matches!(
+            gui1.recv_timeout(Duration::from_secs(2))
+                .expect("gui1 snapshot"),
+            MuxToGui::Snapshot { window_id: 7, .. }
+        ),
+        "a free window id is honored verbatim"
+    );
+
+    // Second "process" declares the SAME id → server remaps it.
+    let gui2 = GuiClient::connect(&gui_ep, 7, None, true, None).expect("gui2 connect");
+    let assigned = match gui2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui2 snapshot")
+    {
+        MuxToGui::Snapshot {
+            window_id: assigned,
+            panes,
+            layout,
+            ..
+        } => {
+            assert!(panes.is_empty());
+            assert!(layout.is_none());
+            assigned
+        }
+        other => panic!("unexpected snapshot: {other:?}"),
+    };
+    assert_ne!(assigned, 7, "conflicting window id must be remapped");
+    assert_ne!(assigned, 0);
+
+    // Both windows own their own panes; output routes exclusively.
+    let pane_a = spawn_shell_pane(&gui1, 1);
+    let pane_b = spawn_shell_pane(&gui2, 2);
+    wait_output_marker(&gui1, pane_a, "WID_ARB_A");
+    wait_output_marker(&gui2, pane_b, "WID_ARB_B");
+
+    let stray_to_1 = drain_gui(&gui1)
+        .into_iter()
+        .filter(|f| matches!(f, MuxToGui::PaneOutput { pane_id, .. } if *pane_id == pane_b))
+        .count();
+    let stray_to_2 = drain_gui(&gui2)
+        .into_iter()
+        .filter(|f| matches!(f, MuxToGui::PaneOutput { pane_id, .. } if *pane_id == pane_a))
+        .count();
+    assert_eq!(stray_to_1, 0, "gui2's pane output must not leak to gui1");
+    assert_eq!(stray_to_2, 0, "gui1's pane output must not leak to gui2");
+
+    gui2.send(&GuiToMux::ClosePane { pane_id: pane_b })
+        .expect("close pane_b");
+    gui1.send(&GuiToMux::ClosePane { pane_id: pane_a })
+        .expect("close pane_a");
+    drop(gui1);
+    drop(gui2);
+    srv.shutdown();
+    if let Some(parent) = snap_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+/// F5-10(a):首窗以 `create_window=true` 附着(如主窗 attach 失败后的补挂
+/// 路径)不再抢占无主 pane——被抢占却收到空快照会让 pane 永久隐形。pane
+/// 保持无主(输出广播回退),后续 attach-all 窗口正常认领。
+#[test]
+fn first_window_with_create_window_true_never_claims_unowned_panes() {
+    let (ep, snap_path) = unique_paths("cw-first");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        snapshot_path: Some(snap_path.clone()),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+
+    // Control plane spawns a headless pane BEFORE any GUI attaches.
+    let mut ctl = MuxClient::connect(&ep).expect("connect ctl");
+    assert!(ctl.hello("conflux", false).expect("hello").ok);
+    let spawned = ctl
+        .call(
+            "pane.spawn",
+            json!({ "mode": "headless", "argv": interactive_shell_argv() }),
+            Duration::from_secs(5),
+        )
+        .expect("spawn headless pane");
+    assert!(spawned.ok, "spawn failed: {:?}", spawned.error);
+    let pane: MicaPaneInfo = serde_json::from_value(spawned.result.unwrap()).expect("pane info");
+
+    // First GUI window asks for a dedicated empty window slot.
+    let gui1 = GuiClient::connect(&gui_ep, 301, None, true, None).expect("gui1 connect");
+    match gui1
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui1 snapshot")
+    {
+        MuxToGui::Snapshot { panes, layout, .. } => {
+            assert!(panes.is_empty(), "create_window gets an empty snapshot");
+            assert!(layout.is_none());
+        }
+        other => panic!("unexpected snapshot: {other:?}"),
+    }
+
+    // The pane must stay unowned — not silently claimed by a window that
+    // will never display it.
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let mut still_unowned = false;
+    while Instant::now() < deadline {
+        let list = ctl
+            .call("pane.list", json!({}), Duration::from_secs(3))
+            .expect("pane.list");
+        let panes: Vec<MicaPaneInfo> =
+            serde_json::from_value(list.result.unwrap()).expect("panes vec");
+        if let Some(p) = panes.iter().find(|p| p.pane_id == pane.pane_id)
+            && p.window_id.is_none()
+        {
+            still_unowned = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        still_unowned,
+        "create_window=true first window must not claim the unowned pane"
+    );
+
+    // Output still reaches the attached window via the broadcast fallback.
+    wait_output_marker(&gui1, pane.pane_id, "CW_NO_CLAIM");
+
+    // A later attach-all window claims the pane properly.
+    let gui2 = GuiClient::connect(&gui_ep, 302, None, false, None).expect("gui2 connect");
+    match gui2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui2 snapshot")
+    {
+        MuxToGui::Snapshot { panes, .. } => {
+            assert_eq!(panes.len(), 1, "attach-all hydrates the unowned pane");
+            assert_eq!(panes[0].info.pane_id, pane.pane_id);
+        }
+        other => panic!("unexpected snapshot: {other:?}"),
+    }
+
+    gui2.send(&GuiToMux::ClosePane {
+        pane_id: pane.pane_id,
+    })
+    .expect("close pane");
+    drop(gui1);
+    drop(gui2);
+    srv.shutdown();
+    if let Some(parent) = snap_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+/// F5-10(b):Hello 之前到达的 `SpawnPane` 被拒绝并回 `SpawnError`,不再
+/// 落到虚假 `window_id = 0` 且在该连接断开时永不清算。
+#[test]
+fn spawn_pane_before_hello_is_rejected() {
+    use std::io::BufReader;
+
+    let (ep, snap_path) = unique_paths("prehello-spawn");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        snapshot_path: Some(snap_path.clone()),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+
+    // Raw GUI-channel connection that sends SpawnPane WITHOUT Hello first.
+    let (reader, mut writer) = mica_mux::transport::connect(&gui_ep).expect("raw gui connect");
+    mica_mux::gui_proto::write_gui_to_mux(
+        &mut writer,
+        &GuiToMux::SpawnPane(GuiSpawnRequest {
+            request_id: 5,
+            cwd: None,
+            command: None,
+            argv: Some(interactive_shell_argv()),
+            env: Default::default(),
+            cols: 80,
+            rows: 24,
+            domain_id: None,
+            owner: MicaPaneOwner::User,
+            split_from: None,
+            direction: None,
+        }),
+    )
+    .expect("send pre-hello SpawnPane");
+
+    let mut br = BufReader::new(reader);
+    // Read on a helper thread: `read_mux_to_gui` blocks on the pipe, and a
+    // missing reply must fail the test on a deadline instead of hanging it.
+    let frames = std::thread::spawn(move || {
+        let mut frames = Vec::new();
+        while let Ok(Some(frame)) = mica_mux::gui_proto::read_mux_to_gui(&mut br) {
+            let is_spawn_error = matches!(frame, MuxToGui::SpawnError { .. });
+            frames.push(frame);
+            if is_spawn_error {
+                break;
+            }
+        }
+        frames
+    });
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut rejected = false;
+    while Instant::now() < deadline {
+        if frames.is_finished() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    if !frames.is_finished() {
+        panic!("daemon never replied to the pre-Hello SpawnPane within 5s");
+    }
+    for frame in frames.join().expect("reader thread") {
+        if let MuxToGui::SpawnError {
+            request_id,
+            message,
+        } = frame
+        {
+            assert_eq!(request_id, 5);
+            assert!(
+                message.contains("Hello"),
+                "error should name Hello: {message}"
+            );
+            rejected = true;
+        }
+    }
+    assert!(
+        rejected,
+        "pre-Hello SpawnPane must be rejected with SpawnError"
+    );
+
+    // And no pane landed in the server (window_id=0 zombies are gone).
+    let mut ctl = MuxClient::connect(&ep).expect("connect ctl");
+    assert!(ctl.hello("conflux", false).expect("hello").ok);
+    let list = ctl
+        .call("pane.list", json!({}), Duration::from_secs(3))
+        .expect("pane.list");
+    let panes: Vec<MicaPaneInfo> = serde_json::from_value(list.result.unwrap()).expect("panes");
+    assert!(panes.is_empty(), "no pane may exist without a Hello owner");
+
+    srv.shutdown();
+    if let Some(parent) = snap_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}
+
+/// F5-12:attach reconcile 的剪枝回写持久化快照——已消失窗口(无活 pane
+/// 的 WindowSnapshot 条目)从 default.json 中移除,快照不再只增不减。
+#[test]
+fn attach_reconcile_prunes_dead_window_entries_from_persisted_snapshot() {
+    let (ep, snap_path) = unique_paths("reconcile-writeback");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        snapshot_path: Some(snap_path.clone()),
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+
+    let gui1 = GuiClient::connect(&gui_ep, 801, None, false, None).expect("gui1 connect");
+    let _ = gui1
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui1 snapshot");
+    let pane = spawn_shell_pane(&gui1, 1);
+
+    let tab_for = |title: &str, pid: u64| TabSnapshot {
+        title: title.into(),
+        color: None,
+        active_pane_id: pid,
+        layout: TabLayout::leaf(pid),
+        panes: vec![PaneSnapshot {
+            pane_id: pid,
+            cwd: None,
+            title: title.into(),
+            shell: None,
+        }],
+    };
+    // One save carrying BOTH the live window's entry and a dead window's
+    // entry (as left behind by windows that closed without saving since —
+    // merge_window_snapshot upserts without ever removing).
+    gui1.send(&GuiToMux::SaveLayout(SessionSnapshot {
+        version: SNAPSHOT_VERSION,
+        saved_at_ms: 1,
+        active_tab: 0,
+        tabs: Vec::new(),
+        windows: vec![
+            WindowSnapshot {
+                window_id: 801,
+                active_tab: 0,
+                tabs: vec![tab_for("Live Shell", pane)],
+            },
+            WindowSnapshot {
+                window_id: 999,
+                active_tab: 0,
+                tabs: vec![tab_for("Ghost", 4242)],
+            },
+        ],
+    }))
+    .expect("SaveLayout");
+
+    // Both entries persisted at save time.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut saved_both = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(snap)) = mica_mux::snapshot::load(&snap_path) {
+            let has = |wid: u64| snap.windows.iter().any(|w| w.window_id == wid);
+            if has(801) && has(999) {
+                saved_both = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        saved_both,
+        "both window entries should persist after SaveLayout"
+    );
+
+    // Detach, then a fresh attach-all window reconciles → the prune (dead
+    // window 999 entry gone) must be written back to disk.
+    gui1.detach();
+    drop(gui1);
+    let gui2 = GuiClient::connect(&gui_ep, 802, None, false, None).expect("gui2 connect");
+    let _ = gui2
+        .recv_timeout(Duration::from_secs(2))
+        .expect("gui2 snapshot");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut pruned = false;
+    while Instant::now() < deadline {
+        if let Ok(Some(snap)) = mica_mux::snapshot::load(&snap_path) {
+            let has = |wid: u64| snap.windows.iter().any(|w| w.window_id == wid);
+            if !has(999) && has(801) {
+                pruned = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        pruned,
+        "attach reconcile must prune the dead window entry from the persisted snapshot"
+    );
+
+    gui2.send(&GuiToMux::ClosePane { pane_id: pane })
+        .expect("close pane");
+    drop(gui2);
+    srv.shutdown();
+    if let Some(parent) = snap_path.parent() {
+        let _ = std::fs::remove_dir_all(parent);
+    }
+}

@@ -20,6 +20,42 @@ pub const MAX_GUI_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum raw PTY byte replay history retained per pane for instant GUI re-attach (512 KiB).
 pub const PANE_REPLAY_RING_BYTES: usize = 512 * 1024;
 
+/// GUI channel protocol version marker (F11-01). v2 reserves the
+/// seq-bearing output/replay frame tags (`TAG_M2G_OUTPUT_SEQ` /
+/// `TAG_M2G_REPLAY_SEQ`) so a sequence-stamping daemon can upgrade the
+/// output path without breaking older app readers: `read_mux_to_gui`
+/// already tolerates both shapes. Daemon cooperation points (not yet
+/// wired, see audit_reports/f11_fix.md):
+/// - server.rs stamps a per-pane monotone `seq` on `PaneOutput` and emits
+///   the seq tags via [`write_pane_output_seq`] / [`write_pane_replay_seq`];
+/// - the app-side `MuxToGui` enum cannot carry `seq` yet (its variant set
+///   is frozen by server.rs's exhaustive `route_gui_msg` match), so the
+///   seq is consumed at the decode layer until the enum grows the field;
+/// - a dedicated `GuiToMux::RequestReplay` (or Hello version handshake)
+///   needs a new match arm in server.rs's GUI reader loop.
+pub const GUI_CHANNEL_VERSION: u32 = 2;
+
+/// Daemon-side grid clamp lower bound for cols (F11-02). server.rs clamps
+/// every `PaneResize` / `SpawnPane` to `10..=GRID_COLS_MAX`; the app must
+/// pre-clamp with [`clamp_grid`] so its local Surface stays in lockstep —
+/// otherwise an unclamped app grid (ultra-wide / tiny font) diverges from
+/// the daemon-authoritative grid forever (never converges on re-hydrate).
+pub const GRID_COLS_MIN: u16 = 10;
+/// Daemon-side grid clamp upper bound for cols (F11-02). See [`GRID_COLS_MIN`].
+pub const GRID_COLS_MAX: u16 = 500;
+/// Daemon-side grid clamp lower bound for rows (F11-02). See [`GRID_COLS_MIN`].
+pub const GRID_ROWS_MIN: u16 = 4;
+/// Daemon-side grid clamp upper bound for rows (F11-02). See [`GRID_COLS_MIN`].
+pub const GRID_ROWS_MAX: u16 = 200;
+
+/// Clamp a `(cols, rows)` grid to the daemon-side limits (F11-02).
+pub fn clamp_grid(cols: u16, rows: u16) -> (u16, u16) {
+    (
+        cols.clamp(GRID_COLS_MIN, GRID_COLS_MAX),
+        rows.clamp(GRID_ROWS_MIN, GRID_ROWS_MAX),
+    )
+}
+
 /// Bounded FIFO byte ring retaining recent raw PTY output for lossless visual re-attach.
 #[derive(Debug, Clone)]
 pub struct RawOutputRing {
@@ -107,10 +143,14 @@ pub enum GuiToMux {
     /// the server sends an empty Snapshot (no pane duplication) instead of
     /// attaching every existing pane. `false` preserves the legacy attach-all
     /// behavior for single-window / first attach.
+    /// `token` (F5-06) authenticates against the daemon's session token;
+    /// `None` is accepted while the daemon runs in the lenient default mode.
     Hello {
         window_id: u64,
         focus_pane_id: Option<u64>,
         create_window: bool,
+        #[allow(dead_code)]
+        token: Option<String>,
     },
     /// High-frequency keyboard/paste bytes to write directly to a pane's PTY.
     PaneInput { pane_id: u64, bytes: Vec<u8> },
@@ -194,6 +234,12 @@ const TAG_M2G_PANE_CLOSED: u8 = 0x16;
 const TAG_M2G_PANE_META: u8 = 0x17;
 const TAG_M2G_FOCUS_PANE: u8 = 0x18;
 const TAG_M2G_SHUTDOWN: u8 = 0x19;
+/// F11-01 seq-bearing output frame (v2): payload `[u64 pane_id][u64 seq][bytes]`.
+/// Reserved for a daemon that stamps per-pane output sequence numbers so the
+/// app can detect dropped frames (`try_send` overflow) and request resync.
+const TAG_M2G_OUTPUT_SEQ: u8 = 0x1A;
+/// F11-01 seq-bearing replay frame (v2): same payload layout as `TAG_M2G_OUTPUT_SEQ`.
+const TAG_M2G_REPLAY_SEQ: u8 = 0x1B;
 
 fn write_raw_frame<W: Write>(w: &mut W, tag: u8, payload: &[u8]) -> io::Result<()> {
     if payload.len() > MAX_GUI_FRAME_BYTES {
@@ -234,6 +280,68 @@ fn write_pane_bytes_frame<W: Write>(
         w.write_all(bytes)?;
     }
     w.flush()
+}
+
+/// F11-01 seq-frame codec: `[u64 pane_id][u64 seq][raw bytes]`.
+fn write_pane_seq_frame<W: Write>(
+    w: &mut W,
+    tag: u8,
+    pane_id: u64,
+    seq: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    let total = 16usize.saturating_add(bytes.len());
+    if total > MAX_GUI_FRAME_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "GUI binary frame exceeds MAX_GUI_FRAME_BYTES",
+        ));
+    }
+    let mut hdr = [0u8; 21];
+    hdr[0] = tag;
+    hdr[1..5].copy_from_slice(&(total as u32).to_le_bytes());
+    hdr[5..13].copy_from_slice(&pane_id.to_le_bytes());
+    hdr[13..21].copy_from_slice(&seq.to_le_bytes());
+    w.write_all(&hdr)?;
+    if !bytes.is_empty() {
+        w.write_all(bytes)?;
+    }
+    w.flush()
+}
+
+/// Write a seq-bearing `PaneOutput` frame (F11-01). Daemon-side adoption
+/// point: server.rs's output router calls this instead of the plain
+/// `MuxToGui::PaneOutput` encode once it stamps per-pane sequence numbers.
+pub fn write_pane_output_seq<W: Write>(
+    w: &mut W,
+    pane_id: u64,
+    seq: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    write_pane_seq_frame(w, TAG_M2G_OUTPUT_SEQ, pane_id, seq, bytes)
+}
+
+/// Write a seq-bearing `PaneReplay` frame (F11-01). See [`write_pane_output_seq`].
+pub fn write_pane_replay_seq<W: Write>(
+    w: &mut W,
+    pane_id: u64,
+    seq: u64,
+    bytes: &[u8],
+) -> io::Result<()> {
+    write_pane_seq_frame(w, TAG_M2G_REPLAY_SEQ, pane_id, seq, bytes)
+}
+
+/// Decode a seq-frame payload into `(pane_id, seq, bytes)`.
+fn decode_pane_seq_payload(payload: &[u8]) -> io::Result<(u64, u64, &[u8])> {
+    if payload.len() < 16 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "seq pane byte frame shorter than 16 bytes",
+        ));
+    }
+    let pane_id = u64::from_le_bytes(payload[..8].try_into().unwrap());
+    let seq = u64::from_le_bytes(payload[8..16].try_into().unwrap());
+    Ok((pane_id, seq, &payload[16..]))
 }
 
 fn read_raw_frame<R: Read>(r: &mut R) -> io::Result<Option<(u8, Vec<u8>)>> {
@@ -295,6 +403,9 @@ struct HelloWire {
     /// Phase C dedicated-window attach; older clients omit it (`false`).
     #[serde(default)]
     create_window: bool,
+    /// F5-06 session token; older clients omit it (`None` = lenient default).
+    #[serde(default)]
+    token: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -341,11 +452,13 @@ pub fn write_gui_to_mux<W: Write>(w: &mut W, msg: &GuiToMux) -> io::Result<()> {
             window_id,
             focus_pane_id,
             create_window,
+            token,
         } => {
             let p = to_json_bytes(&HelloWire {
                 window_id: *window_id,
                 focus_pane_id: *focus_pane_id,
                 create_window: *create_window,
+                token: token.clone(),
             })?;
             write_raw_frame(w, TAG_G2M_HELLO, &p)
         }
@@ -399,6 +512,7 @@ pub fn read_gui_to_mux<R: Read>(r: &mut R) -> io::Result<Option<GuiToMux>> {
                 window_id: w.window_id,
                 focus_pane_id: w.focus_pane_id,
                 create_window: w.create_window,
+                token: w.token,
             }
         }
         TAG_G2M_INPUT => {
@@ -577,6 +691,25 @@ pub fn read_mux_to_gui<R: Read>(r: &mut R) -> io::Result<Option<MuxToGui>> {
             let (pane_id, bytes) = decode_pane_bytes(payload)?;
             MuxToGui::PaneOutput { pane_id, bytes }
         }
+        TAG_M2G_OUTPUT_SEQ | TAG_M2G_REPLAY_SEQ => {
+            // F11-01 forward-compat: a seq-stamping daemon meets an app whose
+            // `MuxToGui` enum cannot carry `seq` yet (the variant set is frozen
+            // by server.rs's exhaustive `route_gui_msg` match). The bytes are
+            // preserved byte-for-byte; the seq is consumed at this layer until
+            // the enum grows the field and the app can do gap detection.
+            let (pane_id, _seq, bytes) = decode_pane_seq_payload(&payload)?;
+            if tag == TAG_M2G_OUTPUT_SEQ {
+                MuxToGui::PaneOutput {
+                    pane_id,
+                    bytes: bytes.to_vec(),
+                }
+            } else {
+                MuxToGui::PaneReplay {
+                    pane_id,
+                    bytes: bytes.to_vec(),
+                }
+            }
+        }
         TAG_M2G_PANE_CREATED => {
             let w: PaneCreatedWire = from_json_bytes(&payload)?;
             MuxToGui::PaneCreated {
@@ -657,6 +790,7 @@ mod tests {
                 window_id: 7,
                 focus_pane_id: Some(42),
                 create_window: false,
+                token: None,
             },
         )
         .unwrap();
@@ -693,7 +827,8 @@ mod tests {
             Some(GuiToMux::Hello {
                 window_id: 7,
                 focus_pane_id: Some(42),
-                create_window: false
+                create_window: false,
+                token: None,
             })
         ));
         assert!(matches!(
@@ -723,7 +858,8 @@ mod tests {
     }
 
     /// Phase C:Hello 携带 create_window 往返;老客户端 Hello(无该字段)
-    /// 解码兜 false —— 保留 attach-all 语义。
+    /// 解码兜 false —— 保留 attach-all 语义。F5-06:token 字段往返,老帧
+    /// 解码兜 None。
     #[test]
     fn hello_create_window_roundtrips_and_legacy_decodes_false() {
         let mut wire = Vec::new();
@@ -733,6 +869,7 @@ mod tests {
                 window_id: 12,
                 focus_pane_id: None,
                 create_window: true,
+                token: Some("feedface".into()),
             },
         )
         .unwrap();
@@ -742,13 +879,15 @@ mod tests {
             Some(GuiToMux::Hello {
                 window_id: 12,
                 focus_pane_id: None,
-                create_window: true
-            })
+                create_window: true,
+                token: Some(t),
+            }) if t == "feedface"
         ));
 
         let legacy = br#"{"window_id":12,"focus_pane_id":null}"#;
         let w: HelloWire = serde_json::from_slice(legacy).expect("legacy HelloWire");
         assert!(!w.create_window);
+        assert_eq!(w.token, None, "legacy frames carry no token");
     }
 
     #[test]
@@ -864,5 +1003,55 @@ mod tests {
         assert_eq!(snap.len(), 1024);
         assert!(snap.ends_with(&vec![b'b'; 600]));
         assert!(snap.starts_with(&vec![b'a'; 424]));
+    }
+
+    /// F11-01:seq 帧编解码往返;读取层把 seq 帧折叠回既有 PaneOutput /
+    /// PaneReplay 变体(字节原样保留,seq 暂时止步于解码层——枚举形状被
+    /// server.rs 的穷举 match 冻结,见 GUI_CHANNEL_VERSION 文档)。
+    #[test]
+    fn seq_frames_roundtrip_and_decode_into_plain_variants() {
+        let mut wire = Vec::new();
+        write_pane_output_seq(&mut wire, 42, 7, b"\x1b[31mout").unwrap();
+        write_pane_replay_seq(&mut wire, 43, 8, b"replay-bytes").unwrap();
+        // Legacy daemon frames (no seq) must still decode.
+        write_mux_to_gui(
+            &mut wire,
+            &MuxToGui::PaneOutput {
+                pane_id: 44,
+                bytes: b"legacy".to_vec(),
+            },
+        )
+        .unwrap();
+
+        let mut cur = Cursor::new(wire);
+        assert!(matches!(
+            read_mux_to_gui(&mut cur).unwrap(),
+            Some(MuxToGui::PaneOutput { pane_id: 42, bytes }) if bytes == b"\x1b[31mout"
+        ));
+        assert!(matches!(
+            read_mux_to_gui(&mut cur).unwrap(),
+            Some(MuxToGui::PaneReplay { pane_id: 43, bytes }) if bytes == b"replay-bytes"
+        ));
+        assert!(matches!(
+            read_mux_to_gui(&mut cur).unwrap(),
+            Some(MuxToGui::PaneOutput { pane_id: 44, bytes }) if bytes == b"legacy"
+        ));
+        assert!(read_mux_to_gui(&mut cur).unwrap().is_none());
+
+        // Truncated seq payload must be a clean decode error, not a misparse.
+        let mut wire = Vec::new();
+        write_pane_seq_frame(&mut wire, TAG_M2G_OUTPUT_SEQ, 1, 1, b"xy").unwrap();
+        let mut cur = Cursor::new(wire);
+        let (_, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
+        assert!(decode_pane_seq_payload(&payload[..4]).is_err());
+        assert!(decode_pane_seq_payload(&payload).is_ok());
+    }
+
+    /// F11-02:网格钳制与 daemon 侧 server.rs 的 10..500 / 4..200 同界。
+    #[test]
+    fn clamp_grid_matches_daemon_limits() {
+        assert_eq!(clamp_grid(0, 0), (GRID_COLS_MIN, GRID_ROWS_MIN));
+        assert_eq!(clamp_grid(548, 300), (GRID_COLS_MAX, GRID_ROWS_MAX));
+        assert_eq!(clamp_grid(120, 36), (120, 36));
     }
 }

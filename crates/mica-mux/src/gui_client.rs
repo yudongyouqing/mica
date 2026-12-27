@@ -43,6 +43,8 @@ impl GuiClient {
     /// to a Win32 HWND without introducing any Win32 dependency into `mica-mux`).
     /// `create_window = true` (Phase C) requests a dedicated fresh window slot on
     /// the daemon instead of attaching every existing pane.
+    /// F5-06: the daemon's session token is attached automatically when its
+    /// token file is present (lenient daemons accept tokenless hellos too).
     pub fn connect(
         gui_endpoint: &str,
         window_id: u64,
@@ -57,6 +59,7 @@ impl GuiClient {
                 window_id,
                 focus_pane_id,
                 create_window,
+                token: crate::auth::read_session_token(gui_endpoint),
             },
         )?;
         let writer = Arc::new(Mutex::new(writer));
@@ -66,13 +69,27 @@ impl GuiClient {
             .name(format!("mica-mux-gui-r-{window_id}"))
             .spawn(move || {
                 let mut br = BufReader::new(reader);
-                while let Ok(Some(msg)) = read_mux_to_gui(&mut br) {
-                    if tx.send(msg).is_err() {
-                        break;
+                // F11-03 自审移交:EOF/读错误时也要 wake——空闲期 daemon
+                // 死亡没有帧到达,若只在有帧时 wake,app 侧 drain 永不
+                // 运行,断连静默冻结。退出前补一次 wake 让 drain 走到
+                // `TryRecvError::Disconnected` 分支触发 mark_mux_disconnected。
+                loop {
+                    match read_mux_to_gui(&mut br) {
+                        Ok(Some(msg)) => {
+                            if tx.send(msg).is_err() {
+                                break;
+                            }
+                            if let Some(ref wake) = on_frame_wake {
+                                wake();
+                            }
+                        }
+                        Ok(None) => break, // EOF:daemon 关闭或连接断开
+                        Err(_) => break,   // 传输错误:同样视作断连
                     }
-                    if let Some(ref wake) = on_frame_wake {
-                        wake();
-                    }
+                }
+                drop(tx);
+                if let Some(ref wake) = on_frame_wake {
+                    wake();
                 }
             })?;
 
