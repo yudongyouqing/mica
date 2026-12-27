@@ -1,13 +1,21 @@
 use mica_core::ipc::{
-    BadgeState, IpcRequest, IpcResponse, MAX_FRAME_BYTES, PaneBadge, PromptState,
-    READ_TEXT_MAX_BYTES, ReadTextResult, encode_frame,
+    BadgeState, IPC_PROTOCOL_VERSION, IPC_PROTOCOL_VERSION_LEGACY, IpcRequest, IpcResponse,
+    MAX_FRAME_BYTES, PaneBadge, PromptState, READ_TEXT_MAX_BYTES, ReadTextResult, encode_frame,
 };
 use mica_core::surface::{ScreenSize, ScrollCommand, Surface};
 
 #[test]
 fn wire_schema_remains_backward_compatible_and_supports_control_fields() {
+    // F4-01:旧线上形态(无版本字段)解码落 legacy 哨兵;与新客户端构造的
+    // v2 请求是两个不同的线上语义(解码放行,路由按 legacy 语义处理)。
     let old: IpcRequest = serde_json::from_str(r#"{"id":1,"op":"new-tab"}"#).unwrap();
-    assert_eq!(old, IpcRequest::new(1, "new-tab"));
+    assert_eq!(old.v, IPC_PROTOCOL_VERSION_LEGACY);
+    assert_eq!(old.id, 1);
+    assert_eq!(old.op, "new-tab");
+    let current: IpcRequest =
+        serde_json::from_str(&serde_json::to_string(&IpcRequest::new(1, "new-tab")).unwrap())
+            .unwrap();
+    assert_eq!(current.v, IPC_PROTOCOL_VERSION);
     let old_response: IpcResponse = serde_json::from_str(r#"{"id":1,"status":"applied"}"#).unwrap();
     assert!(old_response.data.is_none());
     let request: IpcRequest = serde_json::from_value(serde_json::json!({

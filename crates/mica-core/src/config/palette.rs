@@ -47,13 +47,17 @@ impl Palette {
                 let Some((idx, hex)) = value.split_once('=') else {
                     return Err(format!("palette 值应为 <0-15>=#rrggbb,得 `{value}`"));
                 };
+                // token 两侧空格容忍(F3-02):行级 trim 只发生在 parse.rs,
+                // `palette = 0 = #ff5555` 这类手编直觉形态的值内空格此前
+                // 直接判错,放大为整份用户配置被丢弃
                 let idx: usize = idx
+                    .trim()
                     .parse()
                     .map_err(|_| format!("palette 索引应为 0-15,得 `{idx}`"))?;
                 if idx > 15 {
                     return Err(format!("palette 索引应为 0-15,得 {idx}"));
                 }
-                self.colors[idx] = parse_hex(hex)?;
+                self.colors[idx] = parse_hex(hex.trim())?;
             }
             "foreground" => self.fg = parse_hex(value)?,
             "background" => self.bg = parse_hex(value)?,
@@ -172,6 +176,23 @@ mod tests {
             }
         );
         p.apply_pair("palette", "15=#AB Cd").unwrap_err();
+    }
+
+    /// F3-02:值内部 token 两侧空格容忍(`palette = 0 = #ff5555` 是
+    /// 行格式 ` = ` 惯性带来的手编直觉形态),色值内部空格仍非法
+    #[test]
+    fn palette_pair_tokens_are_trimmed() {
+        let mut p = Palette::DEFAULT;
+        p.apply_pair("palette", "0 = #ff5555").unwrap();
+        assert_eq!(
+            p.colors[0],
+            Rgb {
+                r: 0xff,
+                g: 0x55,
+                b: 0x55
+            }
+        );
+        p.apply_pair("palette", "15=#ab cd").unwrap_err();
     }
 
     #[test]

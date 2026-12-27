@@ -27,6 +27,48 @@ pub const MAX_FRAME_BYTES: usize = 1024 * 1024;
 /// bytes in JSON; 128 KiB leaves ample room for the envelope below 1 MiB.
 pub const READ_TEXT_MAX_BYTES: usize = 128 * 1024;
 
+/// 当前线上协议版本(F4-01)。2 = id + 全部现行 op 字段契约;新客户端经
+/// `IpcRequest::new` 自动携带。版本并存的判定权在服务端:显式携带且不
+/// 被认识的版本在解码层即拒([`IpcError::VersionMismatch`]),不再静默
+/// 忽略新语义字段造成"错路由 + 假 applied"。
+pub const IPC_PROTOCOL_VERSION: u32 = 2;
+
+/// 旧客户端(协议版本化之前)不带 `v` 字段,serde default 落到该哨兵:
+/// 服务端按既有路由语义处理(pane 归属/活跃窗口)并记一条进程级日志。
+pub const IPC_PROTOCOL_VERSION_LEGACY: u32 = 0;
+
+/// 版本拒绝哨兵:反序列化器以它构造 custom serde 错误,解码层按消息前缀
+/// 映射专用错误码(serde_json 保留 custom 消息原文,仅追加行列号)。
+const IPC_VERSION_REJECT_REASON: &str = "unsupported ipc protocol version";
+
+/// 旧客户端(无 `v` 字段)走 legacy 路径;进程内只记一次日志(CLI 轮询
+/// 场景防刷屏),之后静默降级。
+fn legacy_protocol_version_default() -> u32 {
+    static LOGGED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    if LOGGED.set(()).is_ok() {
+        eprintln!(
+            "mica-core: IPC request without protocol version field (legacy client); \
+             applying legacy routing semantics"
+        );
+    }
+    IPC_PROTOCOL_VERSION_LEGACY
+}
+
+/// 显式携带的版本只认当前值;其余一律拒绝——这是"未知版本显式报错而非
+/// 静默忽略"的落点(字段级 `deny_unknown` 语义,仅作用于 `v`)。
+fn deserialize_protocol_version<'de, D>(deserializer: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = u32::deserialize(deserializer)?;
+    if raw == IPC_PROTOCOL_VERSION {
+        return Ok(raw);
+    }
+    Err(serde::de::Error::custom(format_args!(
+        "{IPC_VERSION_REJECT_REASON}: {raw} (server speaks {IPC_PROTOCOL_VERSION})"
+    )))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PromptState {
@@ -154,6 +196,14 @@ impl ReadTextResult {
 pub struct IpcRequest {
     /// 请求标识:响应必须回带同一个 id(客户端校验对应关系)
     pub id: u64,
+    /// 线上协议版本(F4-01):新客户端发 [`IPC_PROTOCOL_VERSION`];缺省
+    /// (legacy 客户端)按既有路由语义处理并记日志;显式携带未知版本在
+    /// 解码层即拒 [`IpcError::VersionMismatch`],不会静默错路由。
+    #[serde(
+        default = "legacy_protocol_version_default",
+        deserialize_with = "deserialize_protocol_version"
+    )]
+    pub v: u32,
     pub op: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile: Option<String>,
@@ -220,6 +270,7 @@ impl IpcRequest {
     pub fn new(id: u64, op: &str) -> Self {
         Self {
             id,
+            v: IPC_PROTOCOL_VERSION,
             op: op.into(),
             profile: None,
             font_size: None,
@@ -288,6 +339,9 @@ pub enum IpcError {
     FrameTooLarge,
     /// 长度前缀后的 JSON 不合法
     BadJson,
+    /// 请求声明的协议版本服务端不支持(F4-01):未来客户端连旧服务端时
+    /// 显式拒绝,而非静默按旧语义解释新字段造成错路由 + 假成功
+    VersionMismatch,
     /// 未知操作
     UnknownOp,
     /// send-text 目标(tab 序号/QT)不存在
@@ -325,6 +379,7 @@ impl IpcError {
         match self {
             IpcError::FrameTooLarge => "frame_too_large",
             IpcError::BadJson => "bad_json",
+            IpcError::VersionMismatch => "version_mismatch",
             IpcError::UnknownOp => "unknown_op",
             IpcError::BadTarget => "bad_target",
             IpcError::BadProfile => "bad_profile",
@@ -349,6 +404,11 @@ impl IpcError {
 pub struct IpcResponse {
     /// 与请求同 id;客户端必须校验
     pub id: u64,
+    /// 响应侧版本:新服务端恒带 [`IPC_PROTOCOL_VERSION`];旧服务端的响应
+    /// 缺该字段,serde default 兜 0(客户端对响应不做版本拒绝——版本
+    /// 判定权在服务端,客户端只汇报)。
+    #[serde(default)]
+    pub v: u32,
     pub status: IpcStatus,
     /// error 时为 IpcError::code;成功时无
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -361,6 +421,7 @@ impl IpcResponse {
     pub fn queued(id: u64) -> Self {
         Self {
             id,
+            v: IPC_PROTOCOL_VERSION,
             status: IpcStatus::Queued,
             detail: None,
             data: None,
@@ -370,8 +431,7 @@ impl IpcResponse {
         Self {
             id,
             status: IpcStatus::Applied,
-            detail: None,
-            data: None,
+            ..Self::queued(id)
         }
     }
     pub fn applied_with_data(id: u64, data: serde_json::Value) -> Self {
@@ -385,7 +445,7 @@ impl IpcResponse {
             id,
             status: IpcStatus::Error,
             detail: Some(e.code().into()),
-            data: None,
+            ..Self::queued(id)
         }
     }
 }
@@ -458,7 +518,16 @@ pub fn decode_frame<T: for<'de> Deserialize<'de>>(buf: &[u8]) -> FrameDecode<T> 
     }
     match serde_json::from_slice(&buf[4..4 + len]) {
         Ok(msg) => FrameDecode::Complete(msg, 4 + len),
-        Err(_) => FrameDecode::Invalid(IpcError::BadJson),
+        Err(err) => {
+            // F4-01:未知协议版本按专用错误码显式拒绝(消息由
+            // deserialize_protocol_version 注入,serde_json 保留原文)。
+            let code = if err.to_string().contains(IPC_VERSION_REJECT_REASON) {
+                IpcError::VersionMismatch
+            } else {
+                IpcError::BadJson
+            };
+            FrameDecode::Invalid(code)
+        }
     }
 }
 
@@ -532,6 +601,61 @@ mod tests {
             decode_frame::<IpcRequest>(&framed),
             FrameDecode::Invalid(IpcError::BadJson)
         ));
+    }
+
+    /// F4-01 回归:线上协议版本三态——新客户端带当前 v 往返保留;旧客户端
+    /// 缺 v 落 legacy 哨兵(解码不拒,服务端按既有语义路由);未来客户端
+    /// 携带未知版本在解码层即拒 version_mismatch,不再静默按旧语义解释
+    /// 新字段造成错路由 + 假 applied。响应侧新服务端恒带 v,旧服务端响应
+    /// 缺 v 兜 0。
+    #[test]
+    fn protocol_version_negotiation_on_wire() {
+        assert_eq!(IpcError::VersionMismatch.code(), "version_mismatch");
+        // 新客户端:IpcRequest::new 携带当前版本,往返保留。
+        let req = IpcRequest::new(9, "new-tab");
+        assert_eq!(req.v, IPC_PROTOCOL_VERSION);
+        match decode_frame::<IpcRequest>(&encode_frame(&req)) {
+            FrameDecode::Complete(got, _) => assert_eq!(got.v, IPC_PROTOCOL_VERSION),
+            other => panic!("{other:?}"),
+        }
+        // 旧客户端:无 v 字段 → legacy(解码放行,兼容路径)。
+        let legacy = br#"{"id":1,"op":"new-tab"}"#;
+        let mut framed = (legacy.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(legacy);
+        match decode_frame::<IpcRequest>(&framed) {
+            FrameDecode::Complete(got, _) => {
+                assert_eq!(got.v, IPC_PROTOCOL_VERSION_LEGACY, "缺 v 落 legacy 哨兵")
+            }
+            other => panic!("{other:?}"),
+        }
+        // 未来客户端:显式未知版本 → 解码层拒绝,专用错误码。
+        for raw in ["3", "0", "999"] {
+            let payload = format!(r#"{{"id":1,"op":"new-tab","v":{raw}}}"#);
+            let mut framed = (payload.len() as u32).to_le_bytes().to_vec();
+            framed.extend_from_slice(payload.as_bytes());
+            assert!(
+                matches!(
+                    decode_frame::<IpcRequest>(&framed),
+                    FrameDecode::Invalid(IpcError::VersionMismatch)
+                ),
+                "v={raw} 必须显式拒绝"
+            );
+        }
+        // 响应:新服务端构造器带当前版本。
+        let resp = IpcResponse::queued(5);
+        assert_eq!(resp.v, IPC_PROTOCOL_VERSION);
+        match decode_frame::<IpcResponse>(&encode_frame(&resp)) {
+            FrameDecode::Complete(got, _) => assert_eq!(got.v, IPC_PROTOCOL_VERSION),
+            other => panic!("{other:?}"),
+        }
+        // 旧服务端响应缺 v:客户端解码兜 0,不做版本拒绝。
+        let old = br#"{"id":5,"status":"queued"}"#;
+        let mut framed = (old.len() as u32).to_le_bytes().to_vec();
+        framed.extend_from_slice(old);
+        match decode_frame::<IpcResponse>(&framed) {
+            FrameDecode::Complete(got, _) => assert_eq!(got.v, IPC_PROTOCOL_VERSION_LEGACY),
+            other => panic!("{other:?}"),
+        }
     }
 
     /// 半帧:NeedMore 且消费 0(继续累积),不误判坏帧。
