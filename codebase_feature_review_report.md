@@ -294,3 +294,46 @@
 
 **残余已知边界（记录在案，不阻塞）**：mux seq v2 tag 需 daemon/app 同版本发布（lockstep，旧发布二进制+新 daemon 会断连——同 MSI 内天然满足）；L4 bind→token 写盘微秒级窗口内连入的客户端被拒一次（重试恢复）；L13 quickterm 侧 IPC 焦点未上报（QT 单 pane，影响面趋零）；MapCharacters 正解待 windows crate implement feature（观感级）。
 
+---
+
+## 第 9 节：残余边界收口与项目结构革新评估（2026-12-28 第三批）
+
+### 9.1 残余边界全部收口（`audit_reports/residual_*.md` 3 份）
+
+| 原边界 | 收口 |
+|---|---|
+| mux seq 需 lockstep 发布 | Hello 增 `proto` 能力字段（serde default 0，wire 双向兼容）：daemon 按连接方言编码（v2 客户端走 seq tag、旧客户端走 legacy tag，同一 out_seq 计数器）；**旧发布二进制 + 新 daemon 混连实测兼容**（混连端到端测试锚定） |
+| bind→token 微秒窗被拒一次 | ctl 通道拒绝带 `unauthorized` 错误码 → 单次 50ms 退避重读重试；GUI 通道以有界活性探测识别"hello 后零帧即断"同款重试；附带修复预存在缺陷：daemon 只写 ctl 端点 token 文件而 GuiClient 读 gui 端点文件（恒错位，GUI hello 从未带过 token）——现镜像双端点，enforced 镜像失败 fail-closed |
+| QT 侧 IPC 焦点未上报 | QT 线程独立焦点上报三件套（去抖哨兵+可注入发送），show/apply_ipc/WM_ACTIVATE 全接线；查明现状 QT pane 恒本地 ConPTY（mux_backed=false），属 mux 化前瞻接线 |
+| MapCharacters 待 implement feature | 落地正解：`FallbackTextSource`（implement IDWriteTextAnalysisSource）+ `GetSystemFontFallback()`（注：任务书两条 API 名在 windows 0.62 不存在，已换真实工厂级 API）+ 字形验证防未分配码位假命中 + L9 三态/TTL 纪律保持；扫描路径保留为兜底。实测 '中' → Microsoft YaHei UI（与 WT 同款回退） |
+
+### 9.2 结构性防护落地：警告弹窗延迟队列（终审人实施，window.rs + quickterm.rs）
+
+本轮审计的 P0 崩溃族（F10-02/03、F11-02 返工）同根：**TABS `borrow_mut` 存活期内弹模态 → 模态泵派发 WM_TIMER/WM_APP_RENDER → 同线程再借 → RefCell 双借 panic → 无 catch_unwind → 进程 abort**。逐点人工挪弹窗治标不治本——本批在两处消息泵（主窗 `message_loop` 与 QT 泵）落地结构性防护：
+
+- `warn_box` 在泵武装期（TLS 标志）一律**入队**，泵在 `DispatchMessageW` 返回后统一弹出——该时刻 wndproc 已返回，**必然处于任何借用之外**；模态内部再派发消息也只是全新借用。
+- 未武装路径（启动期/CLI/后台线程）保持直接弹窗旧行为；crash.rs 致命路径不在此机制内。
+- 效果：该崩溃族从"靠人盯每个弹窗调用点"变为"结构上不可能"。单测锚定武装期入队行为。
+
+### 9.3 项目结构革新评估（实证数据 + 分层结论）
+
+**结论：需要，但分层推进。workspace 的 4-crate 边界（core/render/mux/app）经本轮 75+ 项修复验证是健康的——跨 crate 契约问题（F2-07 渲染消费、F5/F11 mux 两侧协同）都能沿现有边界修复，不建议动。需要革新的是 crate 内部的三个结构性热点：**
+
+**实证数据**（当前工作树）：
+- 巨型文件 6 个超 2.5k 行：frame.rs 6511（用户 WIP 进行中）、server.rs 6086、pipeline.rs 4408、graphics.rs 2873、app.rs 2873、surface.rs 2713
+- `TABS.with` TLS 借用点 **129 处**分散在 11 个文件——跨文件的手工借用纪律，是 9.2 崩溃族的结构土壤
+- mux 协议三线进化（auth/seq/window_id 仲裁）全部发生在 server.rs 单文件内，connection/session/routing/snapshot 混杂
+
+**分层方案**：
+
+| 层 | 内容 | 状态/建议 |
+|---|---|---|
+| ✅ 已落地 | 弹窗延迟队列（9.2）——崩溃族结构性根除 | 本批 |
+| 🔜 近期（独立小 PR） | **PR-S1** app.rs 拆分：wndproc 大 match（~1500 行）抽 `app/wndproc.rs`，鼠标/键盘/粘贴归位 input 模块族，app.rs 保留 TLS 声明与 run 装配（~800 行）；纯搬移零行为变 | 建议下一批 |
+| 🔜 近期 | **PR-S2** server.rs 拆分：GUI 会话处理（~2000 行）抽 connection.rs，routing/GC 归 session.rs；auth.rs/orphan.rs 本批已自然分出，路径已验证 | 建议下一批 |
+| 🔜 近期 | **PR-S3** frame.rs（用户 WIP 合入后）按职责拆：cell 组装/光标/选择高亮/图像合成 | WIP 合入后 |
+| 🔄 长期 | TABS TLS+RefCell → 单线程所有权模型（消息驱动状态机）：彻底消除 129 处借用纪律；触达面大（全部 wndproc 路径），建议 PR-S1 完成后新代码先行、旧路径渐进迁移，季度级 | 不入本分支 |
+| ✅ 已具备 | mux 协议版本化：GUI_CHANNEL_VERSION 能力握手已引入，后续协议演进收敛 gui_proto 单点 | 本批 |
+
+**9.1-9.3 批次后门禁**：fmt/clippy(-D warnings) 全绿；workspace 测试详见最终回复（已知环境红不变）。
+
