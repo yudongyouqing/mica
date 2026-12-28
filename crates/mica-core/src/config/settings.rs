@@ -140,7 +140,8 @@ pub struct Settings {
     pub keymap: Keymap,
     /// #79 修饰键重映射(`key-remap = ctrl=super`,可多条):encode 前
     /// 转换发给 pty 的修饰;keymap 动作判定不受影响。apply 是 swap 运算,
-    /// 同一条交换边只允许声明一次(重复/对偶声明报值错误,否则互相抵消)
+    /// 同一源位只允许声明一条:重复/对偶声明互相抵消,同源异目标构成
+    /// 循环——均报值错误,不再静默失效
     pub key_remap: Vec<KeyRemap>,
     /// 光标闪烁(D20):默认不闪,`cursor-blink = true` 开 500ms 定时器。
     pub cursor_blink: bool,
@@ -665,17 +666,19 @@ fn apply_pairs(
             "key-remap" if value.is_empty() => settings.key_remap.clear(),
             "key-remap" => match KeyRemap::parse_pair(&value) {
                 Some(r) => {
-                    // F3-01:apply 是 swap(对合)运算,重复声明同一条交换边
-                    // 会互相抵消且此前零提示——精确重复(同源位)、对偶镜像
-                    // (`ctrl=super` + `super=ctrl`)均报值错误,不再静默失效;
-                    // 别名(control/super/cmd…)归一化后同样参与判定
+                    // F3-01:apply 是 swap(对合)运算,同一源位的多条声明均
+                    // 病态且此前零提示——精确重复/对偶镜像(`ctrl=super` +
+                    // `super=ctrl`)复合为恒等互相抵消,同源异目标(`ctrl=
+                    // super` + `ctrl=alt`)复合成 3-循环并不抵消,均报值
+                    // 错误,不再静默失效;别名(control/super/cmd…)归一化
+                    // 后同样参与判定
                     let duplicated = settings
                         .key_remap
                         .iter()
                         .any(|old| old.from == r.from || (old.from == r.to && old.to == r.from));
                     if duplicated {
                         err.values.push(format!(
-                            "key-remap 重复声明同一条 swap(重复/对偶会互相抵消),得 `{value}`"
+                            "key-remap 同一源位只能声明一条映射(重复/对偶会互相抵消,同源异目标构成循环),得 `{value}`"
                         ));
                     } else {
                         settings.key_remap.push(r);
@@ -1437,11 +1440,13 @@ strip-new-tab-animation-duration = 250
     }
 
     /// F3-01:key-remap 的 apply 是 swap(对合)运算,同一源修饰位两条
-    /// 互相抵消(精确重复/对偶声明均归零)——报值错误,不再静默失效;
-    /// 别名(control/super/cmd…)归一化后同源位同样算重复
+    /// 声明均病态——精确重复/对偶声明复合为恒等互相抵消;同源异目标
+    /// (ctrl=super + ctrl=alt)复合成 3-循环并不抵消。两类均报值错误,
+    /// 不再静默失效;错误消息覆盖两种形态(抵消/循环)。别名
+    /// (control/super/cmd…)归一化后同源位同样拒绝
     #[test]
     fn key_remap_duplicate_source_mod_is_value_error() {
-        // 单条、不同源位组合照常生效
+        // 单条、不同源位组合照常生效(3-循环组合,非病态)
         let s = resolve("key-remap = ctrl=super\nkey-remap = alt=ctrl\n").unwrap();
         assert_eq!(s.key_remap.len(), 2);
         // 精确重复
@@ -1454,7 +1459,16 @@ strip-new-tab-animation-duration = 250
         );
         // 对偶声明(ctrl=super + super=ctrl)swap 对两位置对称,同样抵消
         assert!(resolve("key-remap = ctrl=super\nkey-remap = super=ctrl\n").is_err());
-        // 别名同源(control → Ctrl)也算重复
+        // 同源异目标(ctrl=super + ctrl=alt):3-循环不抵消,仍拒绝且
+        // 错误消息按"构成循环"归因(而非"同一条 swap 抵消")
+        let err = resolve("key-remap = ctrl=super\nkey-remap = ctrl=alt\n").unwrap_err();
+        assert!(
+            err.values
+                .iter()
+                .any(|v| v.contains("key-remap") && v.contains("循环")),
+            "同源异目标应按循环归因,得 {err:?}"
+        );
+        // 别名同源(control → Ctrl)同样命中同源判定
         assert!(resolve("key-remap = ctrl=super\nkey-remap = control=alt\n").is_err());
         // 空值 clear 清表后重新声明不算重复
         assert!(resolve("key-remap = ctrl=super\nkey-remap =\nkey-remap = ctrl=super\n").is_ok());

@@ -1194,24 +1194,19 @@ fn retirement_sender() -> anyhow::Result<&'static std::sync::mpsc::SyncSender<Pe
                         }
                     }
                     pending.extend(rx.try_iter());
-                    pending.retain(|item| {
-                        let _ = item.device.poll(wgpu::PollType::Poll);
-                        if item.done.load(std::sync::atomic::Ordering::Acquire) {
-                            return false;
-                        }
-                        if item.enqueued_at.elapsed() >= RETIREMENT_GRACE {
-                            // F7-04:设备已丢失,闭包永不再触发。退役槽位随
-                            // 条目 Drop 正常归还(槽位账本未被写销);进程图
-                            // 集账本一次性核销——搁浅在闭包里的租约成为
-                            // no-op,新设备的预约从基线重新记账。
-                            crate::font::atlas::gpu_atlas_budget().write_off_leases();
-                            eprintln!(
-                                "Mica: retirement device stopped completing work; released slot and wrote off in-flight atlas leases"
-                            );
-                            return false;
-                        }
-                        true
-                    });
+                    if settle_retirement_batch(&mut pending) {
+                        // F7-04:设备已丢失,闭包永不再触发。进程图集账本
+                        // 本周期**单次**核销(L11 合并:此前逐条目核销,GPU
+                        // 丢失后连续关闭多窗时两次核销之间窗口线程可插入
+                        // 新预约并被下一次核销归零,漂移按过期条目数叠加;
+                        // 合并后漂移每周期至多一次,与条目数解耦)——搁浅
+                        // 在闭包里的租约成为 no-op,新设备的预约从基线重新
+                        // 记账。
+                        crate::font::atlas::gpu_atlas_budget().write_off_leases();
+                        eprintln!(
+                            "Mica: retirement device stopped completing work; released slot and wrote off in-flight atlas leases"
+                        );
+                    }
                     if !pending.is_empty() {
                         match rx.recv_timeout(std::time::Duration::from_millis(20)) {
                             Ok(item) => pending.push(item),
@@ -1231,6 +1226,27 @@ fn retirement_sender() -> anyhow::Result<&'static std::sync::mpsc::SyncSender<Pe
     })
     .as_ref()
     .ok_or_else(|| anyhow::anyhow!("atlas retirement service unavailable"))
+}
+
+/// L11:退役泵单周期结算。已完成的条目出队;超过 [`RETIREMENT_GRACE`] 仍未
+/// 完成的条目强制出队(退役槽位随条目 Drop 正常归还——槽位账本未被写销)。
+/// 返回本周期是否发生宽限过期,调用方据此做**单次** `write_off_leases`。
+/// 抽成独立函数既是泵的主体,也是"每周期最多一次核销"结构的回归锁:
+/// 核销调用点唯一且在批次结算之后。
+fn settle_retirement_batch(pending: &mut Vec<PendingRetirement>) -> bool {
+    let mut grace_expired = false;
+    pending.retain(|item| {
+        let _ = item.device.poll(wgpu::PollType::Poll);
+        if item.done.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
+        if item.enqueued_at.elapsed() >= RETIREMENT_GRACE {
+            grace_expired = true;
+            return false;
+        }
+        true
+    });
+    grace_expired
 }
 
 fn pump_retirement(item: PendingRetirement) {
@@ -1255,6 +1271,10 @@ fn pump_retirement(item: PendingRetirement) {
 /// 进程级内联图像解码产物缓存上限(F7-03):PNG 在后台线程解码完成后存
 /// RGBA,窗口线程只上传;LRU 上限防止 revision churn 无界增长。
 const MAX_DECODED_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+/// L11:解码条目数上限——`Failed` 条目 0 字节,字节 LRU 永不逐出它们,
+/// 损坏图 revision 键的残条目(每条约百字节)会随图流无界累积;按条目数
+/// 封顶后总量有界。
+const MAX_DECODED_IMAGE_ENTRIES: usize = 256;
 /// 解码任务队列深度:饱和即拒收(下一帧重试入队),为图流提供反压。
 const IMAGE_DECODE_QUEUE: usize = 8;
 
@@ -1337,6 +1357,24 @@ fn insert_decoded_image(key: DecodedKey, decoded: Option<DecodedImage>) {
             .iter()
             .filter(|&(k, _)| *k != key)
             .min_by_key(|(_, (_, touched))| *touched)
+            .map(|(k, _)| *k);
+        let Some(victim) = victim else {
+            break;
+        };
+        if let Some((old, _)) = map.remove(&victim) {
+            *total = total.saturating_sub(decoded_entry_bytes(&old));
+        }
+    }
+    // L11:条目数封顶(Failed 残条目 0 字节,上面的字节 LRU 永不触及)。
+    // 逐出对象优先 Failed(纯垃圾,先清)、同优先级内按 LRU——避免为清
+    // 垃圾牺牲有用的 Ready 产物。
+    while map.len() >= MAX_DECODED_IMAGE_ENTRIES {
+        let victim = map
+            .iter()
+            .filter(|&(k, _)| *k != key)
+            .min_by_key(|(_, (entry, touched))| {
+                (!matches!(&**entry, DecodedEntry::Failed), *touched)
+            })
             .map(|(k, _)| *k);
         let Some(victim) = victim else {
             break;
@@ -2613,6 +2651,11 @@ impl Renderer {
                 self.image_cache_bytes = self.image_cache_bytes.saturating_sub(old.bytes);
             }
             let max_dim = self.device.limits().max_texture_dimension_2d;
+            // L11:解码产物零中间拷贝——Arc 绑定提升到 match 外存活整个上传
+            // 帧,Cow 直接借自持 Arc(上传同帧完成;此前 `to_vec` 把 ≤64 MiB
+            // 整图再拷一份,发生于每次 revision 更新的一次性上传帧)。
+            // Rgba8 路径不解码,绑定保持未初始化。
+            let decoded_hold: Option<std::sync::Arc<[u8]>>;
             let (width, height, rgba_buf): (u32, u32, std::borrow::Cow<'_, [u8]>) =
                 match &stored.payload {
                     mica_core::protocol::graphics::ImagePayload::Rgba8(px) => {
@@ -2624,9 +2667,18 @@ impl Renderer {
                         // 下一帧缓存命中再画;解码失败 → 永久放弃不再重试。
                         let decode_key = (pane_id, stored.id, stored.revision);
                         match self.take_decoded_image(&decode_key) {
-                            Some(Ok(image)) => {
+                            Some(Ok((w, h, rgba))) => {
                                 self.pending_image_decodes.remove(&decode_key);
-                                (image.0, image.1, std::borrow::Cow::Owned(image.2.to_vec()))
+                                decoded_hold = Some(rgba);
+                                (
+                                    w,
+                                    h,
+                                    std::borrow::Cow::Borrowed(
+                                        decoded_hold
+                                            .as_deref()
+                                            .expect("decoded buffer stored above"),
+                                    ),
+                                )
                             }
                             Some(Err(())) => {
                                 self.pending_image_decodes.remove(&decode_key);
@@ -2965,7 +3017,7 @@ mod tests {
     use mica_core::config::palette::Palette;
     use wgpu::TextureFormat;
 
-    /// 背景图进程级缓存的计数断言只在串行下稳定(pipeline_and_atlas 与
+    /// 背景图进程级缓存的计数断言只在串行下稳定(split_batches 与
     /// background_texture_is_shared 两个用例曾并行互踩 left=2/right=1)。
     fn bg_cache_lock() -> std::sync::MutexGuard<'static, ()> {
         static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -4107,7 +4159,7 @@ mod tests {
         while quota.used() != expected_after_retire {
             assert!(
                 spins < 600,
-                "self-retirement did not free the stale plane within 3s \
+                "self-retirement did not free the stale plane (~33s worst case: 600x55ms) \
                  (quota.used() = {})",
                 quota.used()
             );
@@ -4212,6 +4264,77 @@ mod tests {
             _slot: slots.reserve(1).unwrap(),
         });
         wait_quota(&ctx.device, &slots, 0);
+    }
+
+    /// L11 回归锁:同一泵周期内多个 stale 条目只报告一次宽限过期——泵据
+    /// 此对本周期做**单次** `write_off_leases`(此前逐条目核销,GPU 丢失后
+    /// 连续关多窗时两次核销之间窗口线程的新预约会被下一次核销归零,漂移
+    /// 按过期条目数放大);已完成条目同周期出队,槽位随条目 Drop 全数归还。
+    #[test]
+    fn retirement_settle_batch_reports_one_expiry_for_merged_write_off() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(ctx) = pollster::block_on(super::create_context(&instance, None)) else {
+            eprintln!("no GPU adapter; retirement settle-batch regression skipped");
+            return;
+        };
+        let slots = crate::font::atlas::ByteBudget::new(4);
+        let mut pending = Vec::new();
+        // 三个已超宽限期且 done 永假的条目(设备丢失形态)+ 一个已完成条目
+        for _ in 0..3 {
+            pending.push(super::PendingRetirement {
+                device: ctx.device.clone(),
+                done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                enqueued_at: std::time::Instant::now() - super::RETIREMENT_GRACE * 2,
+                _slot: slots.reserve(1).unwrap(),
+            });
+        }
+        pending.push(super::PendingRetirement {
+            device: ctx.device.clone(),
+            done: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            enqueued_at: std::time::Instant::now(),
+            _slot: slots.reserve(1).unwrap(),
+        });
+        assert_eq!(slots.used(), 4);
+        assert!(
+            super::settle_retirement_batch(&mut pending),
+            "batch with expired entries must report exactly one merged grace expiry"
+        );
+        assert!(
+            pending.is_empty(),
+            "expired and completed entries all leave this cycle"
+        );
+        assert_eq!(
+            slots.used(),
+            0,
+            "slots return via permit Drop without any write-off of the slot ledger"
+        );
+    }
+
+    /// L11 回归锁:`Failed` 解码条目(0 字节)按条目数封顶——字节 LRU 永不
+    /// 逐出它们,损坏图 revision 键的残条目不再无界累积;逐出优先 Failed,
+    /// 其他用例的 Ready 产物不受牵连。
+    #[test]
+    fn failed_decoded_image_entries_are_count_bounded() {
+        // 独占 pane 号(u64::MAX),不与真实用例的解码键冲突
+        let pane = u64::MAX;
+        for i in 0..(super::MAX_DECODED_IMAGE_ENTRIES * 2) {
+            super::insert_decoded_image((pane, i as u32, 0), None);
+        }
+        let len = super::decoded_image_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .len();
+        assert!(
+            len < super::MAX_DECODED_IMAGE_ENTRIES * 2,
+            "0-byte Failed entries must be evicted by the count cap (len={len})"
+        );
+        // 少量余量:并行执行下其他用例仍有少数活跃条目共存于进程级缓存
+        assert!(
+            len <= super::MAX_DECODED_IMAGE_ENTRIES + 16,
+            "count cap bounds the decoded cache (len={len}, cap={})",
+            super::MAX_DECODED_IMAGE_ENTRIES
+        );
     }
 
     /// F7-02 回归锁:同一图片跨窗只建一份共享纹理(引用计数复用),第二窗

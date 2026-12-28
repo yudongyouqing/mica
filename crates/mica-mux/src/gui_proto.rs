@@ -20,19 +20,19 @@ pub const MAX_GUI_FRAME_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum raw PTY byte replay history retained per pane for instant GUI re-attach (512 KiB).
 pub const PANE_REPLAY_RING_BYTES: usize = 512 * 1024;
 
-/// GUI channel protocol version marker (F11-01). v2 reserves the
-/// seq-bearing output/replay frame tags (`TAG_M2G_OUTPUT_SEQ` /
-/// `TAG_M2G_REPLAY_SEQ`) so a sequence-stamping daemon can upgrade the
-/// output path without breaking older app readers: `read_mux_to_gui`
-/// already tolerates both shapes. Daemon cooperation points (not yet
-/// wired, see audit_reports/f11_fix.md):
-/// - server.rs stamps a per-pane monotone `seq` on `PaneOutput` and emits
-///   the seq tags via [`write_pane_output_seq`] / [`write_pane_replay_seq`];
-/// - the app-side `MuxToGui` enum cannot carry `seq` yet (its variant set
-///   is frozen by server.rs's exhaustive `route_gui_msg` match), so the
-///   seq is consumed at the decode layer until the enum grows the field;
-/// - a dedicated `GuiToMux::RequestReplay` (or Hello version handshake)
-///   needs a new match arm in server.rs's GUI reader loop.
+/// GUI channel protocol version marker (F11-01). v2 adopts the seq-bearing
+/// output/replay frame tags (`TAG_M2G_OUTPUT_SEQ` / `TAG_M2G_REPLAY_SEQ`):
+/// server.rs stamps a per-pane monotone `seq` on every `PaneOutput` /
+/// `PaneReplay` and the app detects gaps (dropped frames) to trigger its
+/// `TransferPane`-to-self resync. Compatibility rules (both directions):
+/// - new daemon → old app: an old `read_mux_to_gui` that predates the seq
+///   tags cannot decode them — but the daemon only emits seq frames when it
+///   has a real seq (`seq != 0`); frames without one stay on the legacy
+///   tags. In-repo daemon and app ship in lockstep, so the only mixed
+///   deployment is a new daemon against a stale external reader.
+/// - old daemon → new app: legacy plain tags decode with `seq = 0`, and the
+///   app-side gap detector treats `seq == 0` as "no sequence information"
+///   (never triggers gap detection).
 pub const GUI_CHANNEL_VERSION: u32 = 2;
 
 /// Daemon-side grid clamp lower bound for cols (F11-02). server.rs clamps
@@ -165,6 +165,14 @@ pub enum GuiToMux {
     /// Graceful window `×` Detach: NEVER kills panes, emits `gui_attach_changed`.
     Detach { window_id: u64 },
     /// Clear attention badge when user focuses a pane in GUI.
+    ///
+    /// L8 semantic contract: this is also the daemon's **only real focus
+    /// signal** — it drives `MicaPaneInfo.is_focused` / `is_active` (F5-11).
+    /// Send it *unconditionally on every focus change* (pane → pane, in and
+    /// out of the window); do not gate it on the pane carrying an attention
+    /// badge, or most focus events never reach the daemon and the daemon-side
+    /// focus pointer goes stale. The daemon treats the frame as
+    /// "focus + non-sticky badge cleanup".
     ClearAttention { pane_id: u64 },
     /// Move a mux pane's ownership to another GUI window (Phase C tab tear-off /
     /// transfer): the daemon re-points `pane.window_id` so subsequent output,
@@ -182,10 +190,25 @@ pub enum MuxToGui {
         layout: Option<SessionSnapshot>,
         focus_pane_id: Option<u64>,
     },
-    /// Raw VT byte replay for one pane immediately after `Snapshot`.
-    PaneReplay { pane_id: u64, bytes: Vec<u8> },
-    /// High-frequency live raw PTY output chunk for one pane.
-    PaneOutput { pane_id: u64, bytes: Vec<u8> },
+    /// Raw VT byte replay for one pane immediately after `Snapshot` (or after
+    /// a transfer / resync request). `seq` (F11-01) is the pane's monotone
+    /// output sequence stamp; `0` = legacy frame without sequence info.
+    /// Replays are resync boundaries: the app resets its per-pane expectation
+    /// to `seq + 1` instead of gap-detecting against the previous value.
+    PaneReplay {
+        pane_id: u64,
+        seq: u64,
+        bytes: Vec<u8>,
+    },
+    /// High-frequency live raw PTY output chunk for one pane. `seq` (F11-01)
+    /// is per-pane monotone; a jump against the app's expectation means the
+    /// daemon dropped frames (its outbound queue overflowed) and the pane is
+    /// desynced. `0` = legacy frame without sequence info (never detected).
+    PaneOutput {
+        pane_id: u64,
+        seq: u64,
+        bytes: Vec<u8>,
+    },
     /// Response to `GuiToMux::SpawnPane` (or pane created via control plane with GUI mode).
     PaneCreated {
         request_id: Option<u64>,
@@ -605,11 +628,30 @@ pub fn write_mux_to_gui<W: Write>(w: &mut W, msg: &MuxToGui) -> io::Result<()> {
             })?;
             write_raw_frame(w, TAG_M2G_SNAPSHOT, &p)
         }
-        MuxToGui::PaneReplay { pane_id, bytes } => {
-            write_pane_bytes_frame(w, TAG_M2G_REPLAY, *pane_id, bytes)
+        MuxToGui::PaneReplay {
+            pane_id,
+            seq,
+            bytes,
+        } => {
+            // F11-01: seq-bearing frames ride the reserved v2 tags; a frame
+            // without a seq (`0`) stays on the legacy tags so old readers
+            // keep decoding it unchanged.
+            if *seq == 0 {
+                write_pane_bytes_frame(w, TAG_M2G_REPLAY, *pane_id, bytes)
+            } else {
+                write_pane_replay_seq(w, *pane_id, *seq, bytes)
+            }
         }
-        MuxToGui::PaneOutput { pane_id, bytes } => {
-            write_pane_bytes_frame(w, TAG_M2G_OUTPUT, *pane_id, bytes)
+        MuxToGui::PaneOutput {
+            pane_id,
+            seq,
+            bytes,
+        } => {
+            if *seq == 0 {
+                write_pane_bytes_frame(w, TAG_M2G_OUTPUT, *pane_id, bytes)
+            } else {
+                write_pane_output_seq(w, *pane_id, *seq, bytes)
+            }
         }
         MuxToGui::PaneCreated {
             request_id,
@@ -685,27 +727,37 @@ pub fn read_mux_to_gui<R: Read>(r: &mut R) -> io::Result<Option<MuxToGui>> {
         }
         TAG_M2G_REPLAY => {
             let (pane_id, bytes) = decode_pane_bytes(payload)?;
-            MuxToGui::PaneReplay { pane_id, bytes }
+            // Legacy daemon frame (no seq): decode with `seq = 0` so the app's
+            // gap detector treats it as "no sequence information".
+            MuxToGui::PaneReplay {
+                pane_id,
+                seq: 0,
+                bytes,
+            }
         }
         TAG_M2G_OUTPUT => {
             let (pane_id, bytes) = decode_pane_bytes(payload)?;
-            MuxToGui::PaneOutput { pane_id, bytes }
+            MuxToGui::PaneOutput {
+                pane_id,
+                seq: 0,
+                bytes,
+            }
         }
         TAG_M2G_OUTPUT_SEQ | TAG_M2G_REPLAY_SEQ => {
-            // F11-01 forward-compat: a seq-stamping daemon meets an app whose
-            // `MuxToGui` enum cannot carry `seq` yet (the variant set is frozen
-            // by server.rs's exhaustive `route_gui_msg` match). The bytes are
-            // preserved byte-for-byte; the seq is consumed at this layer until
-            // the enum grows the field and the app can do gap detection.
-            let (pane_id, _seq, bytes) = decode_pane_seq_payload(&payload)?;
+            // F11-01: the seq survives the decode layer (kept in the enum
+            // variants) so the app can do per-pane gap detection over the
+            // daemon's monotone output stamps.
+            let (pane_id, seq, bytes) = decode_pane_seq_payload(&payload)?;
             if tag == TAG_M2G_OUTPUT_SEQ {
                 MuxToGui::PaneOutput {
                     pane_id,
+                    seq,
                     bytes: bytes.to_vec(),
                 }
             } else {
                 MuxToGui::PaneReplay {
                     pane_id,
+                    seq,
                     bytes: bytes.to_vec(),
                 }
             }
@@ -1005,9 +1057,8 @@ mod tests {
         assert!(snap.starts_with(&vec![b'a'; 424]));
     }
 
-    /// F11-01:seq 帧编解码往返;读取层把 seq 帧折叠回既有 PaneOutput /
-    /// PaneReplay 变体(字节原样保留,seq 暂时止步于解码层——枚举形状被
-    /// server.rs 的穷举 match 冻结,见 GUI_CHANNEL_VERSION 文档)。
+    /// F11-01:seq 帧编解码往返;seq 在解码层**保留**(枚举携带 seq 字段,
+    /// app 侧据此做缺口检测),legacy 无 seq 帧解码为 seq=0。
     #[test]
     fn seq_frames_roundtrip_and_decode_into_plain_variants() {
         let mut wire = Vec::new();
@@ -1018,6 +1069,7 @@ mod tests {
             &mut wire,
             &MuxToGui::PaneOutput {
                 pane_id: 44,
+                seq: 0,
                 bytes: b"legacy".to_vec(),
             },
         )
@@ -1026,15 +1078,15 @@ mod tests {
         let mut cur = Cursor::new(wire);
         assert!(matches!(
             read_mux_to_gui(&mut cur).unwrap(),
-            Some(MuxToGui::PaneOutput { pane_id: 42, bytes }) if bytes == b"\x1b[31mout"
+            Some(MuxToGui::PaneOutput { pane_id: 42, seq: 7, bytes }) if bytes == b"\x1b[31mout"
         ));
         assert!(matches!(
             read_mux_to_gui(&mut cur).unwrap(),
-            Some(MuxToGui::PaneReplay { pane_id: 43, bytes }) if bytes == b"replay-bytes"
+            Some(MuxToGui::PaneReplay { pane_id: 43, seq: 8, bytes }) if bytes == b"replay-bytes"
         ));
         assert!(matches!(
             read_mux_to_gui(&mut cur).unwrap(),
-            Some(MuxToGui::PaneOutput { pane_id: 44, bytes }) if bytes == b"legacy"
+            Some(MuxToGui::PaneOutput { pane_id: 44, seq: 0, bytes }) if bytes == b"legacy"
         ));
         assert!(read_mux_to_gui(&mut cur).unwrap().is_none());
 
@@ -1045,6 +1097,45 @@ mod tests {
         let (_, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
         assert!(decode_pane_seq_payload(&payload[..4]).is_err());
         assert!(decode_pane_seq_payload(&payload).is_ok());
+    }
+
+    /// F11-01 daemon 侧落地:enum 编码按 seq 选择 tag——seq>0 走 v2 seq tag
+    /// (wire 形状锁定),seq==0 走 legacy tag(旧 reader 可解码);两方向
+    /// 前向兼容都锚定。
+    #[test]
+    fn pane_output_encode_picks_seq_or_legacy_tag_by_seq() {
+        let mut wire = Vec::new();
+        write_mux_to_gui(
+            &mut wire,
+            &MuxToGui::PaneOutput {
+                pane_id: 9,
+                seq: 3,
+                bytes: b"with-seq".to_vec(),
+            },
+        )
+        .unwrap();
+        write_mux_to_gui(
+            &mut wire,
+            &MuxToGui::PaneReplay {
+                pane_id: 9,
+                seq: 0,
+                bytes: b"no-seq".to_vec(),
+            },
+        )
+        .unwrap();
+
+        let mut cur = Cursor::new(wire);
+        let (tag, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(tag, TAG_M2G_OUTPUT_SEQ, "seq>0 must ride the v2 tag");
+        let (pane_id, seq, bytes) = decode_pane_seq_payload(&payload).unwrap();
+        assert_eq!((pane_id, seq), (9, 3));
+        assert_eq!(bytes, b"with-seq");
+
+        let (tag, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(tag, TAG_M2G_REPLAY, "seq==0 must ride the legacy tag");
+        let (pane_id, bytes) = decode_pane_bytes(payload).unwrap();
+        assert_eq!(pane_id, 9);
+        assert_eq!(bytes, b"no-seq");
     }
 
     /// F11-02:网格钳制与 daemon 侧 server.rs 的 10..500 / 4..200 同界。

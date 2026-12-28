@@ -520,6 +520,21 @@ fn send_text_payload(bracketed: bool, text: Option<&str>) -> Vec<u8> {
     }
 }
 pub(super) fn apply(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
+    let response = apply_inner(hwnd, req);
+    // L13 自审残余收口:会改变焦点归属的 IPC 操作在执行完毕(借用已还、
+    // 本函数运行在窗口 UI 线程)后上报 mux 焦点——early-return 的 op
+    // (split/close-pane/focus/zoom/break-pane)此前全靠下一次焦点事件
+    // 自愈,daemon 的 is_focused 会停留旧 pane。
+    if matches!(
+        req.op.as_str(),
+        "close-pane" | "zoom" | "break-pane" | "split" | "focus" | "new-tab"
+    ) {
+        tabs::report_active_pane_focus();
+    }
+    response
+}
+
+fn apply_inner(hwnd: HWND, req: &IpcRequest) -> IpcResponse {
     if req.op == "new-tab" {
         return match unsafe { start_tab_with_options(hwnd, req) } {
             Ok(info) => {

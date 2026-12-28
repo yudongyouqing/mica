@@ -472,6 +472,16 @@ pub fn command_from_str(cmd: &str) -> CommandBuilder {
 /// (CreateProcessW 不执行批处理,直填 lpApplicationName 报
 /// BAD_EXE_FORMAT);.ps1 非可执行映像,经 powershell 交互宿主(保持
 /// profile 语义:脚本跑完后终端驻留)。其余原样直通,行为不变。
+///
+/// 语义声明(审计遗留 L3/F4-05):作为交互式 shell 的 .cmd/.bat 经
+/// `/d /c` 运行,脚本结束即随 cmd 退出——非驻留宿主,与 Rust std 对
+/// 批处理的处理同款;驻留语义只有 .ps1 经 `-NoExit` 保持。
+/// 已知降级面:exe/shim 路径本身由 portable-pty 按 CRT 引号规则交给
+/// cmd.exe,而 cmd 有自有分词器,CRT 引号对它不完全等效——路径含
+/// cmd 元字符(`% " & | < > ^`)时引号保护可能降级(`%` 引号内仍
+/// 展开;无空白路径不会被引号包裹,`&|<>^` 因此暴露)。参数侧由
+/// `cmd_arg_safe` 白名单剔除,路径侧因 `command_from_str` 无 Result
+/// 出口不能整体拒绝,仅在此声明。
 enum ShellKind {
     Plain,
     CmdShim,
@@ -562,9 +572,12 @@ fn build_shell_command(exe: &str, args: &[String]) -> CommandBuilder {
             cmd
         }
         ShellKind::CmdShim => {
+            // /c:脚本结束即退出(非驻留,语义声明见 ShellKind 文档)
             let mut cmd = CommandBuilder::new("cmd.exe");
             cmd.arg("/d"); // 免 AutoRun:shim 启动不引入用户 AutoRun 副作用
             cmd.arg("/c");
+            // 路径侧经 CRT 引号交 cmd 重建;含 cmd 元字符时保护可能降级
+            // (见 ShellKind 文档),参数侧已由 cmd_arg_safe 白名单把关
             cmd.arg(exe);
             for arg in args {
                 if cmd_arg_safe(arg) {

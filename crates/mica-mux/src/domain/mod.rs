@@ -1,9 +1,14 @@
 //! Domain registry for the v2 control plane (#198 Part 1).
 //!
 //! `local` is always present; WSL distros are discovered on Windows and SSH
-//! hosts from `~/.ssh/config` at startup (both bounded, non-fatal) and can be
-//! injected explicitly via `MuxConfig::extra_domains` so cross-platform tests
-//! stay deterministic.
+//! hosts from `~/.ssh/config` at daemon startup (both bounded, non-fatal) and
+//! can be injected explicitly via `MuxConfig::extra_domains` so
+//! cross-platform tests stay deterministic. Since L7 (F6-03), the server
+//! registers `local` + SSH hosts synchronously and lands WSL discovery on a
+//! **background thread** — the ~6s worst-case `wsl.exe` round-trips no longer
+//! delay the accept threads; domains appear in the registry (and emit
+//! `domain_state_changed`) as the discovery completes. `domain.reconnect` on
+//! a WSL domain re-runs its probe on demand.
 
 pub mod ssh;
 pub mod ssh_config;
@@ -26,7 +31,11 @@ impl DomainRegistry {
         Self::new_with_options(discover_wsl, false)
     }
 
-    /// Registry seeded with `local` plus optional WSL / `~/.ssh/config` discovery.
+    /// Registry seeded with `local` plus optional WSL / `~/.ssh/config`
+    /// discovery. Synchronous by design for tests/embedders: the daemon's
+    /// `server::start` passes `discover_wsl = false` here and instead lands
+    /// the (potentially multi-second) WSL discovery on a background thread
+    /// after the listeners are up (L7/F6-03).
     pub fn new_with_options(discover_wsl: bool, discover_ssh: bool) -> Self {
         let mut reg = Self {
             domains: Vec::new(),
@@ -118,7 +127,9 @@ fn ssh_host_domain_info(entry: &ssh_config::SshHostEntry) -> MicaDomainInfo {
 
 /// Build the domain descriptor for one discovered WSL distro. The remote-mux
 /// probe result is supplied by the caller (probes run concurrently; F6-03).
-fn wsl_distro_domain_info(distro: &str, has_remote_mux: bool) -> MicaDomainInfo {
+/// `pub(crate)` so the server can rebuild the descriptor on demand —
+/// background discovery (L7) and `domain.reconnect` re-probes share it.
+pub(crate) fn wsl_distro_domain_info(distro: &str, has_remote_mux: bool) -> MicaDomainInfo {
     MicaDomainInfo {
         domain_id: format!("wsl:{distro}"),
         kind: MicaDomainKind::Wsl,

@@ -92,6 +92,9 @@ thread_local! {
     static MUX_CTRL_TX: RefCell<Option<SyncSender<GuiToMux>>> = const { RefCell::new(None) };
     /// F11-01/F11-09:积压丢弃波及的 pane,待 drain 末尾统一请求 ring 重放重同步。
     static MUX_DESYNC_PANES: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    /// F11-01/L5:每个 pane 的下一期望输出 seq(daemon 侧逐帧盖章;值 = 上一
+    /// 帧的 seq + 1)。缺口 = daemon 侧出队丢弃,触发既有 ring 重放重同步。
+    static MUX_PANE_SEQ: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::new());
 }
 
 /// F11-09:MUX_PENDING 帧数上限(UI 阻塞窗口期的积压不再无界;
@@ -107,6 +110,63 @@ const MUX_CTRL_CHANNEL_CAP: usize = 64;
 static PENDING_DROPPED: AtomicU64 = AtomicU64::new(0);
 /// F11-07:控制帧丢弃累计(通道饱和/断连)。
 static CTRL_SEND_DROPPED: AtomicU64 = AtomicU64::new(0);
+/// F11-01/L5:daemon 侧 seq 缺口累计(输出流被 daemon 丢帧的证据面)。
+static SEQ_GAPS: AtomicU64 = AtomicU64::new(0);
+
+/// F11-01/L5:seq 缺口检测状态机。daemon 从此逐帧盖章 per-pane 单调 seq;
+/// 本函数对照每 pane 的期望值(`MUX_PANE_SEQ`)判缺口,返回 true = 检出缺口。
+/// 规则:
+/// - `seq == 0` = legacy daemon 帧(无 seq),永不判缺口(协议前向兼容);
+/// - 该 pane 首帧(attach 重放或首个输出)只建立期望;
+/// - 重放帧是重同步边界:无条件重锚到 `seq + 1`(重放重建 Surface,旧期望
+///   不再有意义);
+/// - 期望匹配 → 前进;不匹配 → 判缺口,并按本帧重新锚定(已到的字节照喂,
+///   缺口段由末尾的 ring 重放覆盖)。
+fn note_pane_seq(pane_id: u64, seq: u64, is_replay: bool) -> bool {
+    if seq == 0 {
+        return false;
+    }
+    MUX_PANE_SEQ.with(|m| {
+        let mut m = m.borrow_mut();
+        let expected = m.get_mut(&pane_id);
+        match expected {
+            None => {
+                m.insert(pane_id, seq.wrapping_add(1));
+                false
+            }
+            Some(exp) if is_replay => {
+                *exp = seq.wrapping_add(1);
+                false
+            }
+            Some(exp) if seq == *exp => {
+                *exp = seq.wrapping_add(1);
+                false
+            }
+            Some(_) => {
+                m.insert(pane_id, seq.wrapping_add(1));
+                true
+            }
+        }
+    })
+}
+
+/// F11-01/L5:seq 缺口记账——计数 + 打入重同步待办(drain 末尾既有
+/// `flush_desync_requests` 统一发 TransferPane-to-self 请求 daemon ring 重放)。
+fn note_seq_gap(pane_id: u64) {
+    let n = SEQ_GAPS.fetch_add(1, Ordering::Relaxed);
+    if n == 0 || n.is_multiple_of(64) {
+        eprintln!(
+            "[mux] pane {pane_id} 输出流 seq 缺口(daemon 侧丢帧,累计 {} 次),请求 ring 重放重同步",
+            n + 1
+        );
+    }
+    MUX_DESYNC_PANES.with(|v| {
+        let mut v = v.borrow_mut();
+        if !v.contains(&pane_id) {
+            v.push(pane_id);
+        }
+    });
+}
 
 struct MuxByteSink {
     pane_id: u64,
@@ -235,12 +295,15 @@ fn note_pending_drop(pane_id: Option<u64>) {
     }
 }
 
-/// F11-01:请求 daemon 对 pane 做一次 ring 重放重同步。当前协议的枚举
-/// 形状被 server.rs 的穷举 match 冻结,无法新增 `RequestReplay` 变体——
-/// 借用 `TransferPane`-to-self:daemon(server.rs:1688-1716)收到后把
-/// pane 所有权重指回本窗并路由一次 `PaneReplay`(ring 尾流),app 侧
-/// 重放分支重建 Surface,即"清屏重拉快照"的轻量等价。daemon 侧原生
-/// 协同点( seq 逐帧缺口检测)见 audit_reports/f11_fix.md。
+/// F11-01:请求 daemon 对 pane 做一次 ring 重放重同步。协议没有专用
+/// `RequestReplay` 变体,借用 `TransferPane`-to-self:daemon 收到后把
+/// pane 所有权重指回本窗并路由一次 `PaneReplay`(ring 尾流,带**新鲜
+/// seq**——F11-01/L5 daemon 侧已落地逐帧盖章),app 侧重放分支重建
+/// Surface,即"清屏重拉快照"的轻量等价。触发源有三:
+/// 1. 本地 MUX_PENDING 溢出丢帧(F11-09);
+/// 2. daemon 侧输出 seq 缺口(L5 新增:`note_pane_seq` 判定 daemon 出队
+///    丢弃);
+/// 3. (未来)任何其它检出失配的路径。
 fn flush_desync_requests() {
     let panes = MUX_DESYNC_PANES.with(|v| std::mem::take(&mut *v.borrow_mut()));
     if panes.is_empty() {
@@ -820,6 +883,7 @@ pub(super) fn detach() {
     MUX_CTRL_TX.with(|slot| *slot.borrow_mut() = None);
     MUX_PENDING.with(|q| q.borrow_mut().clear());
     MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
+    MUX_PANE_SEQ.with(|m| m.borrow_mut().clear());
 }
 
 /// Drain queued & incoming `MuxToGui` frames on `WM_APP_MUX` (UI thread).
@@ -864,9 +928,24 @@ pub(super) unsafe fn drain(hwnd: HWND) {
 
     for msg in frames {
         match msg {
-            MuxToGui::PaneReplay { pane_id, ref bytes }
-            | MuxToGui::PaneOutput { pane_id, ref bytes } => {
+            MuxToGui::PaneReplay {
+                pane_id,
+                seq,
+                ref bytes,
+            }
+            | MuxToGui::PaneOutput {
+                pane_id,
+                seq,
+                ref bytes,
+            } => {
                 let is_replay = matches!(msg, MuxToGui::PaneReplay { .. });
+                // F11-01/L5:daemon 逐帧盖章的单调 seq 缺口 = daemon 侧丢帧
+                // (其出队队列溢出)。字节照喂(部分数据好过没有),pane 打入
+                // 待办,drain 末尾统一请求 ring 重放覆盖缺口段。seq=0(旧
+                // daemon)跳过检测。
+                if note_pane_seq(pane_id, seq, is_replay) {
+                    note_seq_gap(pane_id);
+                }
                 if bytes.is_empty() {
                     continue;
                 }
@@ -937,6 +1016,13 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                                     tab.title = pinned_title_of_tab(tab)
                                         .unwrap_or_else(|| pretty_title(&title));
                                 }
+                            } else {
+                                // 自审 P3 残余收口:重放喂入的历史 OSC 52/9 会
+                                // 落进新 Surface 的待消费队列,若不排空会被下一
+                                // 个正常输出帧延迟消费(陈旧剪贴板覆盖/stale
+                                // badge 推迟一帧而非消除)——就地排空丢弃。
+                                let _ = t.term.take_clipboard_out();
+                                let _ = t.term.take_notifications();
                             }
                             if ti != ACTIVE.get() {
                                 tab.dirty = true;
@@ -1036,6 +1122,10 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                 });
             }
             MuxToGui::PaneClosed { pane_id, .. } => {
+                // F11-01/L5:pane 消亡,清其 seq 期望(防历史值污染重挂场景)。
+                MUX_PANE_SEQ.with(|m| {
+                    m.borrow_mut().remove(&pane_id);
+                });
                 TABS.with(|tabs| {
                     let mut guard = tabs.borrow_mut();
                     let mut empty_tab_idx = None;
@@ -1142,6 +1232,7 @@ pub(super) unsafe fn drain(hwnd: HWND) {
                     drop(c);
                 }
                 MUX_CTRL_TX.with(|slot| *slot.borrow_mut() = None);
+                MUX_PANE_SEQ.with(|m| m.borrow_mut().clear());
                 should_close_window = true;
             }
             MuxToGui::Snapshot { .. }
@@ -1192,6 +1283,7 @@ fn mark_mux_disconnected() {
     MUX_CTRL_TX.with(|slot| *slot.borrow_mut() = None);
     MUX_PENDING.with(|q| q.borrow_mut().clear());
     MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
+    MUX_PANE_SEQ.with(|m| m.borrow_mut().clear());
     let notice = "\r\n\u{1b}[31m[mica] 与 mica-mux 守护进程的连接已断开,此窗格画面冻结、输入停用;请关闭标签或重启应用。\u{1b}[0m\r\n";
     TABS.with(|tabs| {
         let mut dirty = false;
@@ -1337,6 +1429,7 @@ mod tests {
 
         let output = || MuxToGui::PaneOutput {
             pane_id: 1,
+            seq: 1,
             bytes: vec![b'x'; 8],
         };
         for _ in 0..MUX_PENDING_CAP {
@@ -1373,5 +1466,55 @@ mod tests {
 
         MUX_PENDING.with(|q| q.borrow_mut().clear());
         MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
+    }
+
+    // ---- F11-01/L5:daemon 侧 seq 缺口检测 ----
+
+    /// 状态机:首帧建期望、连续前进、跳跃判缺口、重放帧无条件重锚、
+    /// `seq == 0`(legacy daemon)永不判缺口、各 pane 独立。
+    #[test]
+    fn pane_seq_gap_detector_flags_jumps_and_reanchors_on_replay() {
+        MUX_PANE_SEQ.with(|m| m.borrow_mut().clear());
+        // legacy 帧(seq=0):无 seq 信息,永不判缺口、不建期望。
+        assert!(!note_pane_seq(1, 0, false));
+        // 首帧只建立期望。
+        assert!(!note_pane_seq(1, 4, false));
+        // 期望命中 → 前进。
+        assert!(!note_pane_seq(1, 5, false));
+        // 跳跃 → 缺口(并按 8 重新锚定)。
+        assert!(note_pane_seq(1, 8, false), "seq 跳跃必须判缺口");
+        assert!(!note_pane_seq(1, 9, false), "缺口后按新帧重锚");
+        // 重放帧是重同步边界:任意 seq 都无条件重锚(旧期望不再有意义)。
+        assert!(!note_pane_seq(1, 2, true));
+        assert!(!note_pane_seq(1, 3, false));
+        assert!(note_pane_seq(1, 9, false), "重锚后旧 seq 视为缺口");
+        // 重放帧同样不产生缺口判定本身。
+        assert!(!note_pane_seq(2, 100, true), "重放帧永不判缺口");
+        // 各 pane 独立计数。
+        assert!(!note_pane_seq(2, 101, false));
+        assert!(note_pane_seq(2, 200, false));
+        MUX_PANE_SEQ.with(|m| m.borrow_mut().clear());
+    }
+
+    /// 缺口必须记账(SEQ_GAPS)并打入 MUX_DESYNC_PANES 待办,由 drain 末尾
+    /// 的既有 flush_desync_requests 走 TransferPane-to-self 重放覆盖。
+    #[test]
+    fn seq_gap_marks_pane_for_desync_resync() {
+        MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
+        MUX_PANE_SEQ.with(|m| m.borrow_mut().clear());
+        let before = SEQ_GAPS.load(Ordering::Relaxed);
+
+        assert!(!note_pane_seq(7, 1, false));
+        assert!(note_pane_seq(7, 4, false), "1→4 缺口");
+        note_seq_gap(7);
+
+        assert!(SEQ_GAPS.load(Ordering::Relaxed) > before, "缺口必须记账");
+        assert!(
+            MUX_DESYNC_PANES.with(|v| v.borrow().contains(&7)),
+            "缺 pane 必须进重同步待办"
+        );
+
+        MUX_DESYNC_PANES.with(|v| v.borrow_mut().clear());
+        MUX_PANE_SEQ.with(|m| m.borrow_mut().clear());
     }
 }

@@ -1113,6 +1113,41 @@ fn exited_headless_pane_is_garbage_collected_and_zero_pane_idle_exits() {
     );
 }
 
+/// L4/F5-06: token 文件在 **bind 成功后** 写入——同端点二次启动(bind
+/// 失败)绝不能覆盖运行中 daemon 的 token。修前 write_session_token 先于
+/// bind,抢绑失败进程会用新 token 覆盖运行中 daemon 的 token 文件,
+/// enforced 模式下合法客户端将读到错 token 被拒直到 daemon 重启。
+#[test]
+fn failed_start_does_not_clobber_running_daemon_session_token() {
+    let ep = unique_endpoint("token-clobber");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start first daemon");
+    let before = mica_mux::auth::read_session_token(&ep).expect("token persisted after bind");
+    assert!(!before.is_empty());
+
+    // Same endpoint, second daemon: bind fails, token file untouched.
+    let second = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    });
+    assert!(second.is_err(), "second bind on a live endpoint must fail");
+    let after = mica_mux::auth::read_session_token(&ep).expect("token still present");
+    assert_eq!(
+        after, before,
+        "a failed start must not overwrite the running daemon's session token"
+    );
+    srv.shutdown();
+}
+
 /// F5-06: 会话令牌鉴权框架。强制模式:无/错 token 的 hello 拒绝
 /// (`unauthorized`),未授权客户端的非 hello RPC 也被拒,自动携带 token 的
 /// `MuxClient::hello` 照常工作。宽松默认(默认值):缺 token 放行(不破坏

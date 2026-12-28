@@ -118,6 +118,7 @@ fn gui_detach_preserves_panes_and_conflux_stream_then_reattach_replays_vt_and_la
     while Instant::now() < deadline {
         if let Ok(MuxToGui::PaneOutput {
             pane_id: pid,
+            seq: _,
             bytes,
         }) = gui1.recv_timeout(Duration::from_millis(200))
             && pid == pane_id
@@ -251,15 +252,18 @@ fn gui_detach_preserves_panes_and_conflux_stream_then_reattach_replays_vt_and_la
     }
 
     let mut replayed = Vec::new();
+    let mut replay_seq = 0u64;
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         if let Ok(MuxToGui::PaneReplay {
             pane_id: pid,
+            seq,
             bytes,
         }) = gui2.recv_timeout(Duration::from_millis(200))
             && pid == pane_id
         {
             replayed.extend_from_slice(&bytes);
+            replay_seq = seq;
             break;
         }
     }
@@ -268,6 +272,9 @@ fn gui_detach_preserves_panes_and_conflux_stream_then_reattach_replays_vt_and_la
         replay_str.contains("SURVIVES_DETACH_77") && replay_str.contains("WHILE_DETACHED_88"),
         "expected PaneReplay to restore pre-detach and post-detach output, got: {replay_str}"
     );
+    // F11-01/L5: attach replays carry a fresh per-pane seq stamp (> 0) so the
+    // app's gap detector re-anchors on the resync boundary.
+    assert!(replay_seq > 0, "attach replay must carry a seq stamp");
     assert!(
         snap_path.is_file(),
         "layout snapshot must be persisted to disk"
@@ -433,8 +440,11 @@ fn wait_output_marker(gui: &GuiClient, pane: u64, marker: &str) {
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::new();
     while Instant::now() < deadline {
-        if let Ok(MuxToGui::PaneOutput { pane_id, bytes }) =
-            gui.recv_timeout(Duration::from_millis(100))
+        if let Ok(MuxToGui::PaneOutput {
+            pane_id,
+            seq: _,
+            bytes,
+        }) = gui.recv_timeout(Duration::from_millis(100))
             && pane_id == pane
         {
             buf.extend_from_slice(&bytes);
@@ -511,8 +521,11 @@ fn create_window_secondary_gets_empty_snapshot_and_output_routes_only_to_owner()
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::new();
     while Instant::now() < deadline {
-        if let Ok(MuxToGui::PaneOutput { pane_id, bytes }) =
-            gui1.recv_timeout(Duration::from_millis(100))
+        if let Ok(MuxToGui::PaneOutput {
+            pane_id,
+            seq: _,
+            bytes,
+        }) = gui1.recv_timeout(Duration::from_millis(100))
             && pane_id == pane_a
         {
             buf.extend_from_slice(&bytes);
@@ -1082,4 +1095,72 @@ fn attach_reconcile_prunes_dead_window_entries_from_persisted_snapshot() {
     if let Some(parent) = snap_path.parent() {
         let _ = std::fs::remove_dir_all(parent);
     }
+}
+
+/// F11-01/L5: live `PaneOutput` frames carry strictly monotone per-pane seq
+/// stamps (daemons bump the counter on every emission), and `seq == 0` never
+/// appears on a live output frame — the app's gap detector keys off exactly
+/// this contract to trigger its ring-replay resync.
+#[test]
+fn pane_output_frames_carry_monotone_per_pane_seq() {
+    let (ep, _snap) = unique_paths("seq");
+    let mut srv = server::start(MuxConfig {
+        endpoint: ep.clone(),
+        discover_wsl: false,
+        discover_ssh: false,
+        idle_grace: Duration::from_secs(30),
+        ..MuxConfig::default()
+    })
+    .expect("start mux server");
+    let gui_ep = srv.gui_endpoint().to_owned();
+    let gui = GuiClient::connect(&gui_ep, 701, None, false, None).expect("gui connect");
+    // Consume the initial Snapshot so the loop below sees pure output frames.
+    let _ = gui.recv_timeout(Duration::from_secs(2)).expect("snapshot");
+
+    let pane = spawn_shell_pane(&gui, 1);
+    gui.send(&GuiToMux::PaneInput {
+        pane_id: pane,
+        bytes: b"echo SEQ_A; echo SEQ_B; echo SEQ_C\r".to_vec(),
+    })
+    .expect("send input");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut seqs: Vec<u64> = Vec::new();
+    let mut buf = Vec::new();
+    while Instant::now() < deadline {
+        match gui.recv_timeout(Duration::from_millis(200)) {
+            Ok(MuxToGui::PaneOutput {
+                pane_id: pid,
+                seq,
+                ref bytes,
+            }) if pid == pane => {
+                seqs.push(seq);
+                buf.extend_from_slice(bytes);
+                if String::from_utf8_lossy(&buf).contains("SEQ_C") {
+                    break;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {}
+        }
+    }
+    assert!(
+        String::from_utf8_lossy(&buf).contains("SEQ_C"),
+        "expected output to arrive"
+    );
+    assert!(!seqs.is_empty(), "expected at least one stamped frame");
+    for s in &seqs {
+        assert!(*s > 0, "live output frames are always stamped, got {s}");
+    }
+    for w in seqs.windows(2) {
+        assert!(
+            w[1] > w[0],
+            "per-pane seq must be strictly monotone, got {w:?}"
+        );
+    }
+
+    gui.send(&GuiToMux::ClosePane { pane_id: pane })
+        .expect("close");
+    drop(gui);
+    srv.shutdown();
 }
