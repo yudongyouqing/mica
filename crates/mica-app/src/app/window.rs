@@ -1173,20 +1173,64 @@ pub(super) unsafe fn deferred_init(hwnd: HWND) {
     }
 }
 
-/// 警告框:不挂窗口(启动期 hwnd 尚未创建),自带消息泵,OK 后继续初始化。
+// 结构性防护(终审第三批):警告弹窗延迟队列。窗口消息循环存活期间,
+// `warn_box` 一律入队,由消息泵在 `DispatchMessageW` 返回后统一弹出——
+// 该时刻必然处于任何 TABS/RefCell 借用之外(wndproc 已返回),模态内部
+// 的消息泵再派发 WM_TIMER/WM_APP_RENDER 也只是全新借用。根除
+// "borrow_mut 存活期内弹模态 → 泵重入 → 双借 panic → 进程 abort"
+// 崩溃族(修前靠逐点人工把弹窗挪出借用域,F10-02/03/F11-02 三例教训)。
+thread_local! {
+    static DIALOG_QUEUE: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// 本线程消息泵已武装(窗口线程在泵入口置位、出口复位;后台/CLI
+    /// 线程恒 false → 走直接弹窗的旧路径)。
+    static DIALOG_PUMP_ARMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// 警告框:窗口线程在泵存活期入队延后;其余(启动期 hwnd 尚未创建、
+/// CLI、后台线程)保持直接弹窗,自带消息泵,OK 后继续。
 pub(super) fn warn_box(text: &str) {
-    unsafe {
-        let _ = MessageBoxW(
-            None,
-            &HSTRING::from(text),
-            w!("Mica"),
-            MB_OK | MB_ICONWARNING,
-        );
+    if DIALOG_PUMP_ARMED.with(std::cell::Cell::get) {
+        DIALOG_QUEUE.with(|q| q.borrow_mut().push(text.to_string()));
+        return;
+    }
+    unsafe { show_modal_dialog(text) };
+}
+
+unsafe fn show_modal_dialog(text: &str) {
+    let _ = MessageBoxW(
+        None,
+        &HSTRING::from(text),
+        w!("Mica"),
+        MB_OK | MB_ICONWARNING,
+    );
+}
+
+/// 泵武装(窗口线程泵入口调用)。
+pub(super) fn arm_dialog_pump() {
+    DIALOG_PUMP_ARMED.with(|f| f.set(true));
+}
+
+/// 泵解除武装并弹尽队列残留(泵出口调用——退出序前不丢用户警告)。
+pub(super) fn disarm_dialog_pump_and_drain() {
+    DIALOG_PUMP_ARMED.with(|f| f.set(false));
+    pump_deferred_dialogs();
+}
+
+/// 消息泵每轮分派后调用:此刻无任何借用存活。
+pub(super) fn pump_deferred_dialogs() {
+    loop {
+        let next = DIALOG_QUEUE.with(|q| q.borrow_mut().pop());
+        match next {
+            Some(text) => unsafe { show_modal_dialog(&text) },
+            None => break,
+        }
     }
 }
 
 unsafe fn message_loop(hwnd_slot: SharedHwnd) {
     let mut msg = MSG::default();
+    arm_dialog_pump();
     loop {
         let ret = GetMessageW(&mut msg, None, 0, 0);
         if ret.0 == -1 {
@@ -1199,7 +1243,11 @@ unsafe fn message_loop(hwnd_slot: SharedHwnd) {
         }
         let _ = TranslateMessage(&msg);
         DispatchMessageW(&msg);
+        // 分派间隙:wndproc 已返回,任何 TABS 借用都已释放——延后的
+        // 警告弹窗在此安全弹出。
+        pump_deferred_dialogs();
     }
+    disarm_dialog_pump_and_drain();
 
     // 退出序 = T5 序的推广(哨兵 → 断源 → join):
     // #124 诊断:退出序分相计时(单调毫秒,自 WM_QUIT 起)。close_terminal
@@ -1320,6 +1368,23 @@ pub(super) fn spawn_controlled_window(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 弹窗延迟队列(结构性防护):泵武装期 warn_box 只入队不弹模态——
+    /// 测试线程清空队列后再解除武装,避免 drain 弹出真实对话框。
+    /// 未武装路径(直接弹窗)依赖 Win32 模态,不在单测覆盖内。
+    #[test]
+    fn warn_box_defers_to_queue_while_pump_is_armed() {
+        arm_dialog_pump();
+        warn_box("结构防护测试:不应弹出");
+        let queued = DIALOG_QUEUE.with(|q| q.borrow().len());
+        assert_eq!(queued, 1, "武装期 warn_box 必须入队而非直接弹模态");
+        DIALOG_QUEUE.with(|q| q.borrow_mut().clear());
+        disarm_dialog_pump_and_drain(); // 队列已清,drain 无模态
+        assert!(
+            !DIALOG_PUMP_ARMED.with(std::cell::Cell::get),
+            "解除武装后回到直接弹窗路径"
+        );
+    }
 
     /// B2 级联落位:每窗 +28px;越界取模回卷,坐标始终留在工作区内
     /// (锚点起、右侧/下侧留 60px 边裕)。
