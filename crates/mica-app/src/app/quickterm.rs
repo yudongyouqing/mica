@@ -35,6 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{HSTRING, w};
 
 use crate::app::Terminal;
+use crate::app::window;
 
 /// QT 独立状态(单 pane)。
 struct QtState {
@@ -64,6 +65,11 @@ thread_local! {
     /// B1(2026-12):本线程是否为 QT 专属 UI 线程——仅它可在 WM_DESTROY
     /// PostQuitMessage 结束自己的消息循环(窗口线程持 QT 时代的禁令解除)
     static OWNS_QT_LOOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// L13 残余(审计 8.6):上次已上报给 daemon 的焦点 pane
+    /// (u64::MAX = 未上报/已复位;pane id 自 1 递增,永不与之相撞)。
+    /// 语义同 tabs.rs 的 FOCUS_REPORTED_PANE,但活在 QT 线程自己的 TLS
+    /// 上——QT 有独立线程与状态(不走主窗 TABS),与主窗哨兵互不可见。
+    static QT_FOCUS_REPORTED_PANE: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
 /// B1:QT 专属线程只起一次(进程级 guard;句柄留待最终退出 join)。
@@ -340,6 +346,9 @@ fn qt_thread_body(settings: Settings, anchor_raw: usize) {
         return;
     }
     let mut msg = MSG::default();
+    // 结构性防护:QT 线程泵同样武装弹窗延迟队列(与主窗 message_loop 同款,
+    // warn_box 在分派间隙弹出,任何借用之外)。
+    window::arm_dialog_pump();
     loop {
         let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if ret.0 == -1 {
@@ -353,7 +362,9 @@ fn qt_thread_body(settings: Settings, anchor_raw: usize) {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+        window::pump_deferred_dialogs();
     }
+    window::disarm_dialog_pump_and_drain();
 }
 
 /// B1:把 Quick Terminal 挪到专属 `mica-quickterm` UI 线程(每进程一次)。
@@ -479,6 +490,7 @@ unsafe fn qt_respawn(t: &mut crate::app::Terminal, hwnd: HWND) {
 pub fn forget_state() {
     QT_DRAW_PENDING.with(|p| p.set(false));
     QT_LAST_FRAME.with(|f| f.set(None));
+    reset_focus_report();
     if let Some(st) = QT.with(|q| q.borrow_mut().take()) {
         // Secondary window threads also run this cleanup, but do not own QT.
         // Only the thread holding its state can remove the global route.
@@ -613,6 +625,73 @@ pub(crate) fn backlog_for_test() -> Option<Arc<crate::app::pty_bridge::PtyBacklo
     })
 }
 
+// ── L13 残余(审计 8.6):QT 侧 IPC/呼出焦点上报 ─────────────────────
+// daemon 把 `GuiToMux::ClearAttention` 当唯一真实焦点信号(F5-11:单焦点
+// 槽 set_focused_pane + 非 sticky attention badge 清理,驱动
+// MicaPaneInfo.is_focused/is_active)。主窗/副窗由 tabs.rs 的
+// `report_active_pane_focus` 在标签焦点转移点上报;QT 不走主窗 TABS,
+// 故在本线程 TLS(QT_FOCUS_REPORTED_PANE)单独去抖,接线点:
+// - `show()`(热键 toggle / IPC focus 呼出);
+// - `apply_ipc` 触达 pane 的 op(send-text / read-text / set-badge);
+// - WM_ACTIVATE 激活分支(Alt+Tab 切入可见 QT,与主窗 app.rs 的
+//   WM_ACTIVATE 接线同语义)。
+// 隐藏/失焦**不显式取消上报**:daemon 单焦点槽,QT 隐藏后主窗聚焦时主窗
+// 自会重报覆盖;QT 侧只在隐藏/销毁时复位哨兵,保证下次呼出/触达必重报
+// (隐藏期间 daemon 的焦点指针可能已被改写,回切重报才正确)。
+// 如实申报:QT pane 目前恒为本地 PTY(`mux_backed: false`,见 init,无
+// mux 附着路径),上报判定被 mux_backed 门禁为 no-op——本节是为 QT 未来
+// mux 化预留的权威接线,并非现存行为缺陷。且 QT 专属线程未 bootstrap
+// mux 客户端(MUX_CTRL_TX 仅窗口线程持有),mux_backed 真打开时还需先
+// 给 QT 线程接控制通道;届时 send_ctrl 的饱和/断开丢弃计数会如实暴露。
+/// 去抖判定(纯函数,单测锚;与 tabs.rs 的 focus_report_pending 同语义):
+/// Some(pane_id) = 本轮应对该 pane 上报。
+fn focus_report_pending(last_reported: u64, active_mux_pane: Option<u64>) -> Option<u64> {
+    match active_mux_pane {
+        Some(id) if id != last_reported => Some(id),
+        _ => None,
+    }
+}
+
+/// 焦点上报核心(发送可注入,单测锚):去抖判定 + 哨兵推进,返回新哨兵
+/// 值。`send` 注入后整段判定无需真实 Terminal/窗口即可锁定。
+fn report_pane_focus_with_send(
+    last_reported: u64,
+    active_mux_pane: Option<u64>,
+    mut send: impl FnMut(u64),
+) -> u64 {
+    match focus_report_pending(last_reported, active_mux_pane) {
+        Some(pane_id) => {
+            send(pane_id);
+            pane_id
+        }
+        // 非 mux pane(本地 pty):复位哨兵,回切同 pane 时重报——中间
+        // daemon 的焦点指针可能已被改写,重报才正确
+        None if active_mux_pane.is_none() => u64::MAX,
+        None => last_reported,
+    }
+}
+
+/// 把 QT pane 的焦点上报给 daemon(show / apply_ipc / WM_ACTIVATE 激活
+/// 共用)。调用点多持 `QT.borrow_mut()`:本函数只碰自己的哨兵 TLS 与
+/// mux_bridge 的控制通道 TLS,不再进 QT 的 RefCell 状态,无重入双借
+/// 风险(同 tabs.rs:发送无条件、与 badge 状态解耦;badge 的本地清理仍
+/// 由既有 `window_ipc::clear_attention` 路径负责,两者互补)。
+fn report_pane_focus(t: &Terminal) {
+    let active_mux_pane = t.mux_backed.then_some(t.pane_id);
+    QT_FOCUS_REPORTED_PANE.with(|last| {
+        let next = report_pane_focus_with_send(last.get(), active_mux_pane, |pane_id| {
+            super::mux_bridge::clear_attention(pane_id);
+        });
+        last.set(next);
+    });
+}
+
+/// 焦点离开 QT(隐藏/状态销毁)即复位哨兵:下次呼出/触达必重报。
+/// daemon 侧无需 QT 显式"取消上报"(单焦点槽,后续聚焦方自会覆盖)。
+fn reset_focus_report() {
+    QT_FOCUS_REPORTED_PANE.with(|last| last.set(u64::MAX));
+}
+
 pub unsafe fn toggle() {
     let raw = QT_HWND.with(|c| c.get());
     if raw == 0 {
@@ -621,6 +700,7 @@ pub unsafe fn toggle() {
     let hwnd = HWND(raw as *mut std::ffi::c_void);
     if IsWindowVisible(hwnd).as_bool() {
         let _ = ShowWindow(hwnd, SW_HIDE);
+        reset_focus_report();
     } else {
         show();
     }
@@ -691,6 +771,7 @@ pub(super) unsafe fn show() -> bool {
             qt_respawn(&mut st.terminal, hwnd);
         }
         super::window_ipc::clear_attention(&mut st.terminal);
+        report_pane_focus(&st.terminal);
         true
     });
     if !exists {
@@ -769,13 +850,18 @@ unsafe extern "system" fn qt_wndproc(
             LRESULT(0)
         }
         WM_ACTIVATE => {
-            // WA_INACTIVE(0)=失焦 → 收起(spec §6)
+            // WA_INACTIVE(0)=失焦 → 收起(spec §6);哨兵复位,下次呼出重报
             if wparam.0 & 0xffff == 0 {
                 let _ = ShowWindow(hwnd, SW_HIDE);
+                reset_focus_report();
             } else {
                 QT.with(|q| {
                     if let Some(st) = q.borrow_mut().as_mut() {
                         super::window_ipc::clear_attention(&mut st.terminal);
+                        // 激活即用户焦点切入(Alt+Tab 到可见 QT),同主窗
+                        // WM_ACTIVATE 接线语义;与 show() 双报到同 pane 被
+                        // 去抖吸收
+                        report_pane_focus(&st.terminal);
                     }
                 });
             }
@@ -1313,9 +1399,21 @@ pub(super) fn apply_ipc(
                     }
                 }
                 super::window_ipc::observe_output(t);
-                super::window_ipc::read_terminal(req, t)
+                let response = super::window_ipc::read_terminal(req, t);
+                // 触达 pane 的 IPC = QT 是当前关注目标,上报焦点(去抖见
+                // 上方 L13 残余说明;read-text 轮询器同 pane 只首报一帧)
+                report_pane_focus(t);
+                response
             }
-            "set-badge" => super::window_ipc::badge_terminal(req, t),
+            "set-badge" => {
+                let response = super::window_ipc::badge_terminal(req, t);
+                // 语义取舍(如实记录):set-badge 是"授予关注"而非"夺焦",
+                // 上报携带的 ClearAttention 会顺带清 daemon 侧非 sticky
+                // attention——本路径当前被 mux_backed 门禁为 no-op,QT 真正
+                // mux 化时若 badge 语义冲突,可改为只上报 set_focused_pane
+                report_pane_focus(t);
+                response
+            }
             // Quick Terminal 是覆盖层不是普通标签:控制面关闭一律安全
             // 拒绝(隐藏走系统快捷键/失焦),绝不误杀主窗
             "close-pane" => {
@@ -1335,7 +1433,12 @@ pub(super) fn apply_ipc(
                 } else {
                     text.as_bytes().to_vec()
                 };
-                super::window_ipc::flow_response(req.id, accept_qt_input(t, &payload))
+                let response =
+                    super::window_ipc::flow_response(req.id, accept_qt_input(t, &payload));
+                // 触达 pane 的 IPC(send-text `--qt`)= QT 是当前关注目标,
+                // 上报焦点(去抖同上)
+                report_pane_focus(t);
+                response
             }
             _ => IpcResponse::error(req.id, IpcError::UnknownOp),
         }
@@ -1938,6 +2041,154 @@ mod tests {
         assert_eq!(
             pending, b"\x1b[200~a\r\nb\x1b[201~",
             "孤立 \n 必须先消毒成 \r\n 再包 bracketed paste(旧行为原样直发 \n)"
+        );
+    }
+
+    /// L13 残余(审计 8.6):QT 侧焦点上报去抖判定——纯函数五分支锚
+    /// (与 tabs.rs 的 focus_report_debounce_only_skips_consecutive_duplicates
+    /// 同矩阵),外加发送可注入的整段判定(首报/同 pane 去抖/换 pane 重报/
+    /// 离开复位/回切重报),无需真实 Terminal/窗口/会话即可锁定发送次数。
+    #[test]
+    fn qt_focus_report_debounce_matrix_and_injectable_send() {
+        assert_eq!(focus_report_pending(u64::MAX, Some(7)), Some(7));
+        assert_eq!(focus_report_pending(7, Some(7)), None);
+        assert_eq!(focus_report_pending(7, Some(9)), Some(9));
+        assert_eq!(focus_report_pending(9, None), None);
+        assert_eq!(focus_report_pending(u64::MAX, Some(9)), Some(9));
+        let mut sent = Vec::new();
+        let mut send = |pane_id: u64| sent.push(pane_id);
+        assert_eq!(
+            report_pane_focus_with_send(u64::MAX, Some(7), &mut send),
+            7,
+            "首报"
+        );
+        assert_eq!(
+            report_pane_focus_with_send(7, Some(7), &mut send),
+            7,
+            "同 pane 连续触达去抖"
+        );
+        assert_eq!(
+            report_pane_focus_with_send(7, Some(9), &mut send),
+            9,
+            "换 pane 重报"
+        );
+        assert_eq!(
+            report_pane_focus_with_send(9, None, &mut send),
+            u64::MAX,
+            "离开 mux pane 复位哨兵且不发送"
+        );
+        assert_eq!(
+            report_pane_focus_with_send(u64::MAX, Some(9), &mut send),
+            9,
+            "复位后回切同 pane 必须重报"
+        );
+        assert_eq!(
+            sent,
+            vec![7, 9, 9],
+            "仅首报/换 pane/回切各发一帧,去抖与复位段零发送"
+        );
+    }
+
+    /// L13 残余(审计 8.6):QT 侧焦点上报的真实接线——show(热键/IPC
+    /// focus)、apply_ipc 触达 pane 的 op(send-text/read-text/set-badge)、
+    /// WM_ACTIVATE 激活上报与失焦隐藏复位回切重报。生产 QT pane 恒为本地
+    /// PTY(非 mux),测试中瞬时翻转 mux_backed 仅为让哨兵状态可观测
+    /// (收尾复原,不影响 close_terminal 的本地回收);发送走无 mux 客户端
+    /// 线程的 send_ctrl 丢弃路径,不产生真实控制帧(发送次数语义由上面的
+    /// 注入测试锁定)。
+    #[test]
+    fn qt_focus_report_wiring_covers_show_ipc_and_hide() {
+        let _lock = QT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let settings = mica_core::config::settings::resolve(
+            "command = cmd.exe /D /Q /K\nquick-terminal-key = none\n",
+        )
+        .unwrap();
+        crate::app::seed_tls_for_tests(&settings);
+        // SAFETY: 本线程创建并拥有测试 QT(anchor null → 默认显示器)
+        unsafe { init(HWND(std::ptr::null_mut())) }.expect("QT init");
+        let hwnd = HWND(QT_HWND.with(|c| c.get()) as _);
+        let pane_id = QT.with(|q| q.borrow().as_ref().unwrap().terminal.pane_id);
+        assert!(
+            !QT.with(|q| q.borrow().as_ref().unwrap().terminal.mux_backed),
+            "前置:生产 QT pane 恒为本地 PTY,上报判定被 mux_backed 门禁"
+        );
+        // 呼出(非 mux):上报判定复位哨兵,保持 u64::MAX
+        unsafe { toggle() };
+        assert_eq!(
+            QT_FOCUS_REPORTED_PANE.with(|l| l.get()),
+            u64::MAX,
+            "非 mux pane 呼出不得上报"
+        );
+        // 瞬时翻转 mux_backed(测试观测哨兵;收尾复原)
+        QT.with(|q| q.borrow_mut().as_mut().unwrap().terminal.mux_backed = true);
+        // IPC focus → show():首报
+        let response = apply_ipc(hwnd, &mica_core::ipc::IpcRequest::new(60, "focus"));
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Applied);
+        assert_eq!(
+            QT_FOCUS_REPORTED_PANE.with(|l| l.get()),
+            pane_id,
+            "呼出首报"
+        );
+        // 触达 pane 的 IPC op:同 pane 去抖(哨兵不变)
+        let mut send_text = mica_core::ipc::IpcRequest::new(61, "send-text");
+        send_text.text = Some("x".to_string());
+        let response = apply_ipc(hwnd, &send_text);
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Applied);
+        assert_eq!(
+            QT_FOCUS_REPORTED_PANE.with(|l| l.get()),
+            pane_id,
+            "同 pane IPC 触达不重报"
+        );
+        // 失焦隐藏:哨兵复位(daemon 单焦点槽,主窗聚焦自会覆盖——QT 不显式取消)
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert!(!unsafe { IsWindowVisible(hwnd).as_bool() });
+        assert_eq!(QT_FOCUS_REPORTED_PANE.with(|l| l.get()), u64::MAX);
+        // 隐藏期间后台触达(自动化/badge):重报成立
+        let response = apply_ipc(hwnd, &send_text);
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Applied);
+        assert_eq!(QT_FOCUS_REPORTED_PANE.with(|l| l.get()), pane_id);
+        // 激活分支(Alt+Tab 切入可见 QT 的同款消息):失焦复位 → 激活即上报
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(QT_FOCUS_REPORTED_PANE.with(|l| l.get()), u64::MAX);
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(1)), Some(LPARAM(0))) };
+        assert_eq!(QT_FOCUS_REPORTED_PANE.with(|l| l.get()), pane_id);
+        // set-badge / read-text 接线:每次先失焦复位,再验证触达即上报
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        let mut badge = mica_core::ipc::IpcRequest::new(62, "set-badge");
+        badge.badge_state = Some(mica_core::ipc::BadgeState::None);
+        let response = apply_ipc(hwnd, &badge);
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Applied);
+        assert_eq!(
+            QT_FOCUS_REPORTED_PANE.with(|l| l.get()),
+            pane_id,
+            "set-badge 触达上报"
+        );
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        let response = apply_ipc(hwnd, &mica_core::ipc::IpcRequest::new(63, "read-text"));
+        assert_eq!(response.status, mica_core::ipc::IpcStatus::Applied);
+        assert_eq!(
+            QT_FOCUS_REPORTED_PANE.with(|l| l.get()),
+            pane_id,
+            "read-text 触达上报"
+        );
+        // 隐藏态下热键再呼出:回切同 pane 必重报(daemon 焦点指针在隐藏期
+        // 可能已被改写——本测试路径的回归锚)
+        unsafe { SendMessageW(hwnd, WM_ACTIVATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        assert_eq!(QT_FOCUS_REPORTED_PANE.with(|l| l.get()), u64::MAX);
+        unsafe { toggle() };
+        assert_eq!(
+            QT_FOCUS_REPORTED_PANE.with(|l| l.get()),
+            pane_id,
+            "复位后呼出回切同 pane 必须重报"
+        );
+        // 复原 mux_backed,收尾(同既有测试:WM_CLOSE → forget_state)
+        QT.with(|q| q.borrow_mut().as_mut().unwrap().terminal.mux_backed = false);
+        unsafe { SendMessageW(hwnd, WM_CLOSE, Some(WPARAM(0)), Some(LPARAM(0))) };
+        forget_state();
+        assert_eq!(
+            QT_FOCUS_REPORTED_PANE.with(|l| l.get()),
+            u64::MAX,
+            "状态销毁复位哨兵,线程复用从零开始"
         );
     }
 }

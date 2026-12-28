@@ -13,6 +13,18 @@
 //! 期不再每帧重做整链 COM 探测(F8-05 审计点名的未闭合层)。
 //! F8-06:配置链存在缺失家族时,受控刷新系统字体集合(checkForUpdates=true)
 //! 后重试——运行期新装字体不再对热重载不可见;全命中路径零额外开销。
+//! L10 正解(leftover_render.md L10 迁移前提解除):配置链 miss 后首选
+//! DirectWrite 官方回退链 `IDWriteFontFallback::MapCharacters`(DWrite 内部
+//! 按脚本的回退优先表,非"名字排序")——本 crate 以 `windows::core::implement`
+//! 提供 `IDWriteTextAnalysisSource` 最小 COM 实现(单码位 UTF-16 文本 +
+//! 用户默认 locale + 无数字替换);工厂层回退对象取 `IDWriteFactory2::
+//! GetSystemFontFallback`(任务原记 Factory2::GetFontFallback 属
+//! IDWriteTextFormat1、Factory3::CreateFontFallback 属 FontFallbackBuilder,
+//! 工厂层系统回退唯一入口即此 API)。
+//! 映射命中家族按显示名去重挂既有回退池、按码位入 fallback_map 缓存;
+//! 映射未命中(无字体/无字形,系统回退对未分配码位常回默认字体)或回退
+//! 对象缺失时退回既有"系统集合逐家族扫描"兜底,行为不回归。L9 三态与
+//! TTL 纪律保持:COM 失败 = Unknown,不落任何负缓存。
 //! 空白字符路由到空白 GlyphInfo,不占图集。
 //! 光栅化约定:NATURAL_SYMMETRIC + CLEARTYPE_3x1 纹理(每像素 3 字节),
 //! 取 R 通道作 8 位灰度 coverage(合 R8 图集);基线原点取 (0,0),
@@ -22,19 +34,23 @@
 use std::mem::ManuallyDrop;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use windows::Win32::Globalization::GetUserDefaultLocaleName;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_FEATURE, DWRITE_FONT_FEATURE_TAG_CONTEXTUAL_ALTERNATES,
     DWRITE_FONT_FEATURE_TAG_STANDARD_LIGATURES, DWRITE_FONT_METRICS, DWRITE_FONT_STRETCH_NORMAL,
     DWRITE_FONT_STYLE, DWRITE_FONT_STYLE_ITALIC, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_WEIGHT,
     DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_GLYPH_IMAGE_FORMATS,
     DWRITE_GLYPH_IMAGE_FORMATS_COLR, DWRITE_GLYPH_METRICS, DWRITE_GLYPH_OFFSET, DWRITE_GLYPH_RUN,
-    DWRITE_MEASURING_MODE_NATURAL, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC, DWRITE_SCRIPT_ANALYSIS,
-    DWRITE_SCRIPT_SHAPES, DWRITE_SHAPING_GLYPH_PROPERTIES, DWRITE_SHAPING_TEXT_PROPERTIES,
-    DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_TYPOGRAPHIC_FEATURES, DWriteCreateFactory, IDWriteFactory,
-    IDWriteFactory4, IDWriteFont, IDWriteFontCollection, IDWriteFontFace, IDWriteFontFamily,
+    DWRITE_MEASURING_MODE_NATURAL, DWRITE_READING_DIRECTION,
+    DWRITE_READING_DIRECTION_LEFT_TO_RIGHT, DWRITE_RENDERING_MODE_NATURAL_SYMMETRIC,
+    DWRITE_SCRIPT_ANALYSIS, DWRITE_SCRIPT_SHAPES, DWRITE_SHAPING_GLYPH_PROPERTIES,
+    DWRITE_SHAPING_TEXT_PROPERTIES, DWRITE_TEXTURE_CLEARTYPE_3x1, DWRITE_TYPOGRAPHIC_FEATURES,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFactory2, IDWriteFactory4, IDWriteFont,
+    IDWriteFontCollection, IDWriteFontFace, IDWriteFontFallback, IDWriteFontFamily,
+    IDWriteNumberSubstitution, IDWriteTextAnalysisSource, IDWriteTextAnalysisSource_Impl,
     IDWriteTextAnalyzer,
 };
-use windows::core::{BOOL, HSTRING, Interface};
+use windows::core::{BOOL, HSTRING, Interface, PCWSTR};
 use windows_numerics::Vector2;
 
 use super::GlyphStyle;
@@ -124,6 +140,11 @@ pub struct DwriteRouter {
     fallback_collection: IDWriteFontCollection,
     fallback_pool: Vec<std::sync::Arc<FamilyFaces>>,
     fallback_map: BoundedCache<char, Option<u16>>,
+    /// L10 正解:DirectWrite 官方回退链对象(`IDWriteFactory2::
+    /// GetSystemFontFallback` 取的系统回退配置,即 DWrite 内置按脚本回退
+    /// 优先表)。None(接口缺失/创建失败,如 Win8.1 前)时整体退回既有
+    /// 集合扫描路径。
+    font_fallback: Option<IDWriteFontFallback>,
     /// F8-05:光栅化瞬时失败日志节流标记(5s 窗口)。
     last_raster_failure_log: Option<std::time::Instant>,
     /// L9:深层光栅 Failed 的短 TTL 负缓存(键 = (char, style_bits),值 =
@@ -254,6 +275,146 @@ fn refresh_collection_if_missed(
     let refreshed = collection?;
     eprintln!("Mica: system font collection refreshed (missed families: {misses:?})");
     Some(refreshed)
+}
+
+/// 用户默认 locale(null 终止 UTF-16,含终止符);取不到退 "en-US"。
+/// 进程级 OnceLock:kernel32 调用一次,MapCharacters 冷路径不再重复系统调用。
+fn user_locale_utf16() -> Vec<u16> {
+    static LOCALE: std::sync::OnceLock<Vec<u16>> = std::sync::OnceLock::new();
+    LOCALE
+        .get_or_init(|| {
+            let mut buf = [0u16; 128]; // LOCALE_NAME_MAX_LENGTH = 85,留余量
+            // SAFETY: 缓冲按容量传入;返回值 = 含 null 终止符的拷贝长度,0 = 失败
+            let len = unsafe { GetUserDefaultLocaleName(&mut buf) };
+            if len > 0 && (len as usize) <= buf.len() {
+                buf[..len as usize].to_vec()
+            } else {
+                "en-US\0".encode_utf16().collect()
+            }
+        })
+        .clone()
+}
+
+/// L10 正解:`IDWriteTextAnalysisSource` 最小 COM 实现(`windows::core::
+/// implement` 生成 vtable),只服务 `MapCharacters` 的单码位查询——
+/// 文本即该码位的 UTF-16 编码,locale 取用户默认区域(退 en-US),
+/// 数字替换恒无(码位回退不涉数字整形)。文本方法全按 MSDN 语义:
+/// 越界位置返回 NULL/0,越界前位置同;reading direction 恒 LTR(终端)。
+#[windows::core::implement(IDWriteTextAnalysisSource)]
+struct FallbackTextSource {
+    text: Vec<u16>,
+    /// null 终止的 UTF-16 locale(textLength 出参按不含终止符计)
+    locale: Vec<u16>,
+}
+
+impl FallbackTextSource {
+    /// 构造查询单个码位的 COM 分析源(接口句柄)。
+    fn for_char(ch: char) -> IDWriteTextAnalysisSource {
+        let mut buf = [0u16; 2];
+        Self {
+            text: ch.encode_utf16(&mut buf).to_vec(),
+            locale: user_locale_utf16(),
+        }
+        .into()
+    }
+}
+
+impl IDWriteTextAnalysisSource_Impl for FallbackTextSource_Impl {
+    fn GetTextAtPosition(
+        &self,
+        textposition: u32,
+        textstring: *mut *mut u16,
+        textlength: *mut u32,
+    ) -> windows::core::Result<()> {
+        let start = textposition as usize;
+        let (ptr, len) = if start < self.text.len() {
+            let slice = &self.text[start..];
+            (slice.as_ptr(), slice.len())
+        } else {
+            (std::ptr::null(), 0)
+        };
+        // SAFETY: 两个出参由调用方(DWrite)持有;ptr 指向存活缓冲
+        unsafe {
+            *textstring = ptr.cast_mut();
+            *textlength = len as u32;
+        }
+        Ok(())
+    }
+
+    fn GetTextBeforePosition(
+        &self,
+        textposition: u32,
+        textstring: *mut *mut u16,
+        textlength: *mut u32,
+    ) -> windows::core::Result<()> {
+        let end = (textposition as usize).min(self.text.len());
+        let (ptr, len) = if end == 0 {
+            (std::ptr::null(), 0)
+        } else {
+            let slice = &self.text[..end];
+            (slice.as_ptr(), slice.len())
+        };
+        // SAFETY: 两个出参由调用方(DWrite)持有;ptr 指向存活缓冲
+        unsafe {
+            *textstring = ptr.cast_mut();
+            *textlength = len as u32;
+        }
+        Ok(())
+    }
+
+    fn GetParagraphReadingDirection(&self) -> DWRITE_READING_DIRECTION {
+        DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+    }
+
+    fn GetLocaleName(
+        &self,
+        _textposition: u32,
+        textlength: *mut u32,
+        localename: *mut *mut u16,
+    ) -> windows::core::Result<()> {
+        // SAFETY: 出参由 DWrite 持有;locale 为 null 终止存活缓冲,
+        // textLength 不含终止符(MSDN 语义)
+        unsafe {
+            *localename = self.locale.as_ptr().cast_mut();
+            *textlength = self.locale.len().saturating_sub(1) as u32;
+        }
+        Ok(())
+    }
+
+    fn GetNumberSubstitution(
+        &self,
+        _textposition: u32,
+        _textlength: *mut u32,
+        numbersubstitution: windows::core::OutRef<IDWriteNumberSubstitution>,
+    ) -> windows::core::Result<()> {
+        numbersubstitution.write(None)
+    }
+}
+
+/// 从映射家族取显示名(en-US 优先,无则首个本地化名)——回退池去重键。
+/// COM 失败/空列表返回 None(调用方按 Unknown 处理,不落任何缓存)。
+fn fallback_family_name(family: &IDWriteFontFamily) -> Option<String> {
+    // SAFETY: 常规 COM 查询
+    let names = unsafe { family.GetFamilyNames() }.ok()?;
+    let count = unsafe { names.GetCount() };
+    if count == 0 {
+        return None;
+    }
+    let mut index = 0u32;
+    let mut exists = BOOL::default();
+    // SAFETY: 出参本侧持有;失败即用 index 0
+    let _ = unsafe { names.FindLocaleName(&HSTRING::from("en-US"), &mut index, &mut exists) };
+    let index = if exists.as_bool() && index < count {
+        index
+    } else {
+        0
+    };
+    // SAFETY: index < count 已保证
+    let len = unsafe { names.GetStringLength(index) }.ok()? as usize;
+    let mut buf = vec![0u16; len + 1]; // MSDN:缓冲须含终止符空间
+    // SAFETY: 缓冲恰好 len+1
+    unsafe { names.GetString(index, &mut buf) }.ok()?;
+    Some(String::from_utf16_lossy(&buf[..len]))
 }
 
 /// 从集合中的家族解析四态面(plain/bold/italic/bold_italic)与家族度量。
@@ -428,6 +589,17 @@ impl DwriteRouter {
         // SAFETY: 工厂创建,T 由 turbofish 指定
         let factory = unsafe { DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)? };
         let factory4 = factory.cast::<IDWriteFactory4>().ok();
+        // L10 正解:工厂级系统回退链(IDWriteFactory2::GetSystemFontFallback——
+        // 即 DWrite 内置的按脚本回退优先表;任务原记 "Factory2::GetFontFallback/
+        // Factory3::CreateFontFallback" 两名均不见于 windows 0.62 绑定与真实
+        // COM 表:前者属 IDWriteTextFormat1,后者属 IDWriteFontFallbackBuilder
+        // (自建空映射链),工厂层系统回退唯一入口即 GetSystemFontFallback)。
+        // 拿不到(接口缺失/COM 失败)置 None,MapCharacters 首选失效时
+        // 整体退回既有集合扫描兜底。
+        let font_fallback = factory
+            .cast::<IDWriteFactory2>()
+            .ok()
+            .and_then(|f2| unsafe { f2.GetSystemFontFallback().ok() });
         let text_analyzer = unsafe { factory.CreateTextAnalyzer().ok() };
         let mut collection: Option<IDWriteFontCollection> = None;
         // SAFETY: 出参由本侧 Option 承接;checkForUpdates=false 免每次新建标签/分屏重扫系统字体注册表
@@ -513,6 +685,7 @@ impl DwriteRouter {
             fallback_collection: collection,
             fallback_pool: Vec::new(),
             fallback_map: BoundedCache::new(64 * 1024, 2048, super::atlas::character_budget()),
+            font_fallback,
             last_raster_failure_log: None,
             failed_retry: BoundedCache::new(16 * 1024, 512, super::atlas::character_budget()),
             raster_retry_ttl: RASTER_RETRY_TTL,
@@ -639,16 +812,30 @@ impl DwriteRouter {
         true
     }
 
-    /// F8-01 系统级字形回退解析:配置链全 miss 的码位,先查池/负结果缓存,
-    /// 未命中才在系统字体集合上按序扫第一个含字家族。L9:负结果仅在全序
-    /// 零 COM 失败(`Absent`)时落缓存;探测途中任何"未知"不落缓存
-    /// (route 不缓存、TTL 过期后重试),此前"未知"会被永久缓存成 Missing。
+    /// F8-01 系统级字形回退解析:配置链全 miss 的码位,先查码位映射缓存,
+    /// 未命中首选 L10 正解 `MapCharacters`(DWrite 按脚本回退优先表),
+    /// 映射未命中或回退链对象缺失才落回"池探 + 系统集合全序扫描"兜底。
+    /// L9 纪律保持:负结果仅在全序零 COM 失败(`Absent`)时落缓存;探测
+    /// 途中任何"未知"不落缓存(route 不缓存、TTL 过期后重试),此前
+    /// "未知"会被永久缓存成 Missing。
     fn resolve_system_fallback(&mut self, ch: char) -> FallbackOutcome {
         if let Some(hit) = self.fallback_map.get(&ch) {
             return match *hit {
                 Some(idx) => FallbackOutcome::Found(idx),
                 None => FallbackOutcome::Absent,
             };
+        }
+        // L10 正解首选:官方回退链按脚本优先序映射。命中(字形已验证非
+        // .notdef)按码位缓存;COM 失败 = Unknown 不落任何缓存;映射未命中
+        // (无映射字体/映射字体无此字形)或对象缺失落回扫描定夺。
+        match self.map_characters_fallback(ch) {
+            None => {} // 回退链对象缺失:走既有扫描
+            Some(FallbackOutcome::Unknown) => return FallbackOutcome::Unknown,
+            Some(FallbackOutcome::Found(idx)) => {
+                self.fallback_map.insert(ch, Some(idx), 8);
+                return FallbackOutcome::Found(idx);
+            }
+            Some(FallbackOutcome::Absent) => {} // 映射未命中:扫描定夺
         }
         // 池内已有含此字的家族(同脚本连发)直接复用,免整表重扫;池探失败
         // 记为"未知"(池家族也来自系统集合,失败即不能断定无字)
@@ -683,20 +870,89 @@ impl DwriteRouter {
         }
     }
 
-    /// 系统集合全序扫描:第一个含字家族解析四态面挂池。冷路径每码位只
+    /// L10 正解首选:DirectWrite 官方回退链 `IDWriteFontFallback::
+    /// MapCharacters` 查单码位——DWrite 内部按脚本的回退优先表(阿拉伯文
+    /// 优选 Segoe UI/Tahoma/Arial、各区 CJK 默认面等),非"名字排序"。
+    /// 返回:
+    /// - `None` = 回退链对象缺失(`font_fallback` 为 None,Win8.1 前接口
+    ///   缺失/创建失败):调用方走既有池探/集合扫描路径;
+    /// - `Found` = 映射字体所属家族已按显示名去重挂池,且其 plain 面经
+    ///   glyph index 验证真的有此字形(非 .notdef);
+    /// - `Absent` = 映射未命中(mappedLength=0/无映射字体/映射字体缺此
+    ///   字形):系统回退对未分配码位常返回默认字体,**必须字形验证才算
+    ///   真命中**,miss 交回调用方走扫描定夺;
+    /// - `Unknown` = 途中任何 COM 瞬时失败:不落任何缓存(下次重试)。
+    fn map_characters_fallback(&mut self, ch: char) -> Option<FallbackOutcome> {
+        let fallback = self.font_fallback.as_ref()?;
+        let source = FallbackTextSource::for_char(ch);
+        let mut mapped_length = 0u32;
+        let mut mapped_font: Option<IDWriteFont> = None;
+        let mut scale = 1.0f32;
+        // SAFETY: 分析源为本 crate 的 COM 实现,存活至调用返回;出参均本侧
+        // 承接;基座家族名传 null = 无基座家族,由系统回退链独立定字体
+        let result = unsafe {
+            fallback.MapCharacters(
+                &source,
+                0,
+                ch.len_utf16() as u32,
+                &self.fallback_collection,
+                PCWSTR::null(),
+                DWRITE_FONT_WEIGHT_NORMAL,
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                &mut mapped_length,
+                &mut mapped_font,
+                &mut scale,
+            )
+        };
+        if result.is_err() {
+            return Some(FallbackOutcome::Unknown);
+        }
+        let Some(font) = mapped_font else {
+            return Some(FallbackOutcome::Absent);
+        };
+        if mapped_length == 0 {
+            return Some(FallbackOutcome::Absent);
+        }
+        // SAFETY: 常规 COM 查询,映射字体必有所属家族
+        let Ok(family) = (unsafe { font.GetFontFamily() }) else {
+            return Some(FallbackOutcome::Unknown);
+        };
+        let Some(name) = fallback_family_name(&family) else {
+            return Some(FallbackOutcome::Unknown);
+        };
+        // 家族按显示名去重挂池(同家族连发/多脚本混排不重复建四态面)
+        let idx = match self.fallback_pool.iter().position(|f| f.name == name) {
+            Some(i) => i as u16,
+            None => {
+                let Ok((faces, _)) =
+                    family_faces_from(&family, name, DWRITE_FONT_WEIGHT_NORMAL, false)
+                else {
+                    // 四态面解析 COM 失败:未知,不落缓存(L9 纪律)
+                    return Some(FallbackOutcome::Unknown);
+                };
+                let idx = self.fallback_pool.len() as u16;
+                self.fallback_pool.push(std::sync::Arc::new(faces));
+                idx
+            }
+        };
+        // 字形验证:映射家族的 plain 面必须真有此字形(.notdef=0 视为未命中)
+        match glyph_index_for(&self.fallback_pool[idx as usize].plain_face, ch) {
+            Ok(0) => Some(FallbackOutcome::Absent),
+            Ok(_) => Some(FallbackOutcome::Found(idx)),
+            Err(_) => Some(FallbackOutcome::Unknown),
+        }
+    }
+
+    /// 系统集合全序扫描(F8-01 兜底,保留):回退链对象缺失或 MapCharacters
+    /// 未命中时的既有路径——第一个含字家族解析四态面挂池。冷路径每码位只
     /// 整扫一次;`Absent` 仅在全序零 COM 失败时给出(L9),否则 `Unknown`。
     ///
-    /// L10 观感级限制(如实记录,不硬改):本扫描取**集合枚举序**第一个
-    /// 含字家族。系统集合的枚举序是字体缓存按家族名的排序,不是 DWrite
-    /// 的按脚本回退优先表——覆盖同一码位时,一枚名字靠前的装饰字体可能
-    /// 抢在 Segoe UI/Arial/各区 CJK 默认面之前,字形正确但字体样式观感
-    /// 可能非 WT(MapCharacters)同款。正解 = `IDWriteFontFallback::
-    /// MapCharacters`(DWrite 内部优先表),但其 `analyzersource` 入参要求
-    /// 应用侧提供 `IDWriteTextAnalysisSource` COM 实现——windows crate 须
-    /// 启用 `implement` feature 才能生成实现宏,本 crate 仅开
-    /// `Win32_Graphics_DirectWrite`,且既有 shaping 路径刻意以零值
-    /// script analysis 直调 GetGlyphs、全程零 COM 回调接口实现,引入
-    /// `implement` 超出本块允许范围,留待后续切片迁移。
+    /// L10 已迁移(原观感级限制解除):首选路径是 [`Self::map_characters_
+    /// fallback`] 的官方回退链,本扫描只在"回退链对象缺失/映射未命中"的
+    /// 降级场景生效;该场景下仍取**集合枚举序**(字体缓存按家族名的排序)
+    /// 首个含字家族——非 DWrite 优先表,字形正确但样式观感可能非 WT 同款,
+    /// 作为兜底的已知限制如实保留。
     fn scan_system_collection(&mut self, ch: char) -> FallbackOutcome {
         // SAFETY: 常规集合枚举,count 为当前集合家族数
         let count = unsafe { self.fallback_collection.GetFontFamilyCount() };
@@ -2081,5 +2337,121 @@ mod tests {
             vec!["Consolas".to_string(), "Microsoft YaHei".to_string()],
             "缺失家族跳过,已装家族全解析"
         );
+    }
+
+    /// L10 正解回归锁:配置链 miss 的 CJK 码位走 DirectWrite 官方回退链
+    /// (MapCharacters),命中家族为真实回退面(非扫描兜底的 "system#i"
+    /// 占位名),字形非可见 "?" 且按码位缓存,重复路由同值(缓存契约)。
+    #[test]
+    fn cjk_fallback_maps_via_directwrite_font_fallback() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        assert!(
+            r.font_fallback.is_some(),
+            "Win8.1+ 必能取到系统回退链对象(工厂级 GetSystemFontFallback)"
+        );
+        let g = r.route('中', GlyphStyle::PLAIN);
+        assert!(
+            g.size_px[0] > 0.0 && g.size_px[1] > 0.0,
+            "CJK 字形必须有尺寸(blank 兜底泄漏)"
+        );
+        assert!(
+            g.uv != [0.0, 0.0, 3.0, 5.0],
+            "CJK 不得落可见 '?' 兜底(回退链未生效)"
+        );
+        assert_eq!(r.fallback_pool.len(), 1, "映射家族恰一个");
+        assert!(
+            !r.fallback_pool[0].name.starts_with("system#"),
+            "MapCharacters 命中的家族应为真实显示名,得到 {:?}",
+            r.fallback_pool[0].name
+        );
+        assert_eq!(
+            r.fallback_map.get(&'中'),
+            Some(&Some(0)),
+            "映射命中必须按码位入缓存(池下标)"
+        );
+        assert_eq!(r.route('中', GlyphStyle::PLAIN), g, "重复路由必须同值");
+    }
+
+    /// L10 兜底回归锁:回退链对象缺失(font_fallback = None)时整体退回
+    /// 既有集合扫描——链外文字照常有字形(带 "system#" 占位名)、未分配
+    /// 码位照常"可见 ? + 确定性负缓存",扫描兜底不回归。
+    #[test]
+    fn scan_path_still_serves_when_font_fallback_object_is_absent() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        r.font_fallback = None;
+        let g = r.route('ا', GlyphStyle::PLAIN);
+        assert!(
+            g.size_px[0] > 0.0 && g.size_px[1] > 0.0,
+            "扫描兜底须仍有字形(F8-01 回归)"
+        );
+        assert!(g.uv != [0.0, 0.0, 3.0, 5.0], "扫描兜底不得落可见 '?'");
+        assert!(
+            r.fallback_pool
+                .iter()
+                .any(|f| f.name.starts_with("system#")),
+            "扫描路径命中家族带 system# 占位名"
+        );
+        // 未分配码位:回退链缺失 + 扫描全序零失败 → 确定 Absent → 负缓存
+        let g2 = r.route('\u{0378}', GlyphStyle::PLAIN);
+        assert_eq!(g2.uv, [0.0, 0.0, 3.0, 5.0], "未分配码位仍可见 '?' 兜底");
+        assert_eq!(
+            r.fallback_map.get(&'\u{0378}'),
+            Some(&None),
+            "扫描定夺的确定无字仍落负缓存"
+        );
+    }
+
+    /// L10 分析源行为级测试(经生成的 COM 接口调用):单码位 UTF-16 文本
+    /// 的位置语义(At/Before、BMP 单元与代理对双元)、越界 NULL/0、locale
+    /// null 终止、数字替换恒无。
+    #[test]
+    fn fallback_text_source_reports_char_utf16_and_locale() {
+        let source = FallbackTextSource::for_char('中'); // U+4E2D:单 u16
+        // SAFETY: COM 对象由接口句柄持有存活,缓冲指针在调用后立读
+        unsafe {
+            let mut ptr: *mut u16 = std::ptr::null_mut();
+            let mut len = 0u32;
+            source.GetTextAtPosition(0, &mut ptr, &mut len).unwrap();
+            assert_eq!(len, 1);
+            assert_eq!(*ptr, 0x4E2D);
+            source.GetTextAtPosition(1, &mut ptr, &mut len).unwrap();
+            assert!(ptr.is_null() && len == 0, "At 越界必须 NULL/0");
+            source.GetTextBeforePosition(0, &mut ptr, &mut len).unwrap();
+            assert!(ptr.is_null() && len == 0, "Before 0 必须NULL/0");
+            source.GetTextBeforePosition(1, &mut ptr, &mut len).unwrap();
+            assert_eq!(len, 1);
+            assert_eq!(*ptr, 0x4E2D);
+            let mut loc: *mut u16 = std::ptr::null_mut();
+            let mut loclen = 0u32;
+            source.GetLocaleName(0, &mut loclen, &mut loc).unwrap();
+            assert!(loclen > 0 && !loc.is_null(), "locale 必须非空");
+            assert_eq!(*loc.add(loclen as usize), 0, "locale 必须 null 终止");
+        }
+        // SAFETY: 常规接口方法,对象由句柄持有存活
+        assert_eq!(
+            unsafe { source.GetParagraphReadingDirection() },
+            DWRITE_READING_DIRECTION_LEFT_TO_RIGHT
+        );
+        let mut sub: Option<IDWriteNumberSubstitution> = None;
+        let mut sublen = 0u32;
+        // SAFETY: 出参本侧承接(接口级签名取裸指针)
+        unsafe {
+            source
+                .GetNumberSubstitution(0, &mut sublen, &mut sub)
+                .unwrap()
+        };
+        assert!(sub.is_none(), "数字替换必须为 None");
+
+        // 代理对(增补区码位):UTF-16 双元如实上报
+        let source = FallbackTextSource::for_char('𝕏'); // U+1D54F
+        // SAFETY: 同上,接口句柄持有存活
+        unsafe {
+            let mut ptr: *mut u16 = std::ptr::null_mut();
+            let mut len = 0u32;
+            source.GetTextAtPosition(0, &mut ptr, &mut len).unwrap();
+            assert_eq!(len, 2, "增补区码位必须报双 u16");
+            assert_eq!(*ptr, 0xD835);
+            assert_eq!(*ptr.add(1), 0xDD4F);
+        }
     }
 }
