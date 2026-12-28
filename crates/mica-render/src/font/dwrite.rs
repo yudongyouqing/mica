@@ -7,6 +7,10 @@
 //! 链外文字(阿拉伯/希伯来/泰/谚文)不再渲染为不可见空白。
 //! F8-05:光栅化瞬时 COM 失败与"确定无字"拆分——失败不入缓存、下次查询
 //! 重试(自愈窗口),并以 5s 节流日志告警一次。
+//! L9:HasCharacter 层(家族能力查询)COM 失败也归"未知"——不落任何负
+//! 缓存,仅"配置链 + 系统集合全序零失败确认无字"才落 Missing→"?" 永久
+//! 缓存;深层光栅 Failed 重试加 500ms 短 TTL 负缓存,系统性 DWrite 故障
+//! 期不再每帧重做整链 COM 探测(F8-05 审计点名的未闭合层)。
 //! F8-06:配置链存在缺失家族时,受控刷新系统字体集合(checkForUpdates=true)
 //! 后重试——运行期新装字体不再对热重载不可见;全命中路径零额外开销。
 //! 空白字符路由到空白 GlyphInfo,不占图集。
@@ -66,18 +70,6 @@ struct ShapeScratch {
     char_at: Vec<usize>,
 }
 
-impl FamilyFaces {
-    /// 该家族 plain 面是否含此字符(回退链探测;COM 失败按不含处理)。
-    fn has_character(&self, ch: char) -> bool {
-        // SAFETY: 常规 COM 调用,无指针出参
-        unsafe {
-            self.plain
-                .HasCharacter(ch as u32)
-                .is_ok_and(|b| b.as_bool())
-        }
-    }
-}
-
 /// Collapse the three horizontally offset ClearType samples symmetrically into `out`.
 fn grayscale_coverage_into(raw: &[u8], out: &mut Vec<u8>) {
     out.clear();
@@ -134,6 +126,17 @@ pub struct DwriteRouter {
     fallback_map: BoundedCache<char, Option<u16>>,
     /// F8-05:光栅化瞬时失败日志节流标记(5s 窗口)。
     last_raster_failure_log: Option<std::time::Instant>,
+    /// L9:深层光栅 Failed 的短 TTL 负缓存(键 = (char, style_bits),值 =
+    /// 上次失败时刻)。系统性 DWrite 故障期,失败字符至多每 TTL 重做一次
+    /// 整链 COM 探测;过期恢复重试自愈,再失败则刷新时刻。不持图集数据,
+    /// 换代无需清空。
+    failed_retry: BoundedCache<(char, u8), std::time::Instant>,
+    /// L9:失败重试 TTL 时长(测试可注入 0 = 恢复"下次查询即重试"语义)。
+    raster_retry_ttl: std::time::Duration,
+    /// L9 行为锁注入点(仅测试构建):HasCharacter 层剩余注入"未知"次数。
+    /// F8-05 的 `test_fail_next_rasterize` 在深层光栅顶部,盖不住能力查询层。
+    #[cfg(test)]
+    test_fail_has_character: std::cell::Cell<u32>,
     /// F8-05 行为锁注入点(仅测试构建):置 true 时下一次 rasterize 返回 Failed。
     #[cfg(test)]
     test_fail_next_rasterize: bool,
@@ -158,12 +161,29 @@ fn blank_glyph() -> GlyphInfo {
 /// - `Glyph`:成功(含空白字符/空墨字形 → blank,均语义正确,可缓存)
 /// - `Missing`:配置链 + 系统集合均无此字(确定事实)→ route 以可见
 ///   "?"(replacement)缓存兜底,不再静默空白
-/// - `Failed`:COM 瞬时失败 → route 不缓存、下次查询重试,本帧 "?" 可见兜底
+/// - `Failed`:COM 瞬时失败 → route 不缓存、短 TTL 内 "?" 兜底(L9),
+///   过期重试自愈
 enum RasterOutcome {
     Glyph(GlyphInfo),
     Missing,
     Failed,
 }
+
+/// F8-01 系统回退解析三态(L9 拆分"确定无字"与"探测失败"):
+/// - `Found(idx)`:池/系统集合命中(池下标)
+/// - `Absent`:全序扫描零 COM 失败确认无字——确定事实,可落负缓存
+/// - `Unknown`:探测途中遇 COM 瞬时失败——未知,不落任何缓存(下次重试)
+enum FallbackOutcome {
+    Found(u16),
+    Absent,
+    Unknown,
+}
+
+/// L9:深层光栅失败的重试节流窗。系统性 DWrite 故障(服务重启/内存压力)
+/// 期间,整屏失败字符若每帧重做"链扫描(≤8 次 HasCharacter COM)+
+/// glyph index + 一次失败 COM 调用",即每帧数百次 COM 往返;TTL 窗内直接
+/// 以可见 "?" 兜底,过期后恢复重试自愈窗口。
+const RASTER_RETRY_TTL: std::time::Duration = std::time::Duration::from_millis(500);
 
 /// 码点 → glyph index(0 = .notdef)。原始指针形签名(0.62 无 GetGlyphIndicesW)。
 fn glyph_index_for(face: &IDWriteFontFace, ch: char) -> anyhow::Result<u16> {
@@ -494,6 +514,10 @@ impl DwriteRouter {
             fallback_pool: Vec::new(),
             fallback_map: BoundedCache::new(64 * 1024, 2048, super::atlas::character_budget()),
             last_raster_failure_log: None,
+            failed_retry: BoundedCache::new(16 * 1024, 512, super::atlas::character_budget()),
+            raster_retry_ttl: RASTER_RETRY_TTL,
+            #[cfg(test)]
+            test_fail_has_character: std::cell::Cell::new(0),
             #[cfg(test)]
             test_fail_next_rasterize: false,
         })
@@ -535,6 +559,12 @@ impl DwriteRouter {
     #[cfg(test)]
     pub(crate) fn enable_ligatures_for_test(&mut self) {
         self.ligatures = true;
+    }
+    /// L9 测试注入:覆盖失败重试 TTL(0 = 恢复"失败后下次查询即重试"
+    /// 的 F8-05 语义,便于自愈断言不必等待真实 500ms 窗口)。
+    #[cfg(test)]
+    fn set_raster_retry_ttl_for_test(&mut self, ttl: std::time::Duration) {
+        self.raster_retry_ttl = ttl;
     }
     /// Must precede building grid, strip and overlay for this atlas.
     pub fn prepare_frame(&mut self, fingerprint: u64, max_dimension: u32) -> bool {
@@ -578,45 +608,127 @@ impl DwriteRouter {
     }
 
     fn family_for(&self, ch: char) -> Option<&FamilyFaces> {
-        self.families.iter().find(|f| f.has_character(ch))
+        self.families
+            .iter()
+            .find(|f| self.has_character(&f.plain, ch) == Some(true))
+    }
+
+    /// L9:家族能力查询三态——`Some(true/false)` = 确定含/不含,`None` =
+    /// COM 瞬时失败("未知")。此前失败按 false(不含)处理:链探测 +
+    /// 系统扫描双双瞬时失败会把"未知"永久缓存成 Missing→"?"(F8-05
+    /// 审计点名的未闭合层);现在未知向上传播,route 不落任何缓存。
+    fn has_character(&self, font: &IDWriteFont, ch: char) -> Option<bool> {
+        #[cfg(test)]
+        if self.injected_has_character_failure() {
+            return None;
+        }
+        // SAFETY: 常规 COM 调用,无指针出参
+        unsafe { font.HasCharacter(ch as u32) }
+            .ok()
+            .map(|b| b.as_bool())
+    }
+
+    /// L9 测试注入消费:返回 true 表示本次 HasCharacter 探测注入 COM 失败。
+    #[cfg(test)]
+    fn injected_has_character_failure(&self) -> bool {
+        let left = self.test_fail_has_character.get();
+        if left == 0 {
+            return false;
+        }
+        self.test_fail_has_character.set(left - 1);
+        true
     }
 
     /// F8-01 系统级字形回退解析:配置链全 miss 的码位,先查池/负结果缓存,
-    /// 未命中才在系统字体集合上按序扫第一个含字家族。返回池下标。
-    fn resolve_system_fallback(&mut self, ch: char) -> Option<u16> {
+    /// 未命中才在系统字体集合上按序扫第一个含字家族。L9:负结果仅在全序
+    /// 零 COM 失败(`Absent`)时落缓存;探测途中任何"未知"不落缓存
+    /// (route 不缓存、TTL 过期后重试),此前"未知"会被永久缓存成 Missing。
+    fn resolve_system_fallback(&mut self, ch: char) -> FallbackOutcome {
         if let Some(hit) = self.fallback_map.get(&ch) {
-            return *hit;
+            return match *hit {
+                Some(idx) => FallbackOutcome::Found(idx),
+                None => FallbackOutcome::Absent,
+            };
         }
-        // 池内已有含此字的家族(同脚本连发)直接复用,免整表重扫
-        let pooled = self
-            .fallback_pool
-            .iter()
-            .position(|f| f.has_character(ch))
-            .map(|i| i as u16);
-        let resolved = pooled.or_else(|| self.scan_system_collection(ch));
-        self.fallback_map.insert(ch, resolved, 8);
-        resolved
+        // 池内已有含此字的家族(同脚本连发)直接复用,免整表重扫;池探失败
+        // 记为"未知"(池家族也来自系统集合,失败即不能断定无字)
+        let mut pooled_unknown = false;
+        let pooled =
+            self.fallback_pool
+                .iter()
+                .position(|f| match self.has_character(&f.plain, ch) {
+                    Some(has) => has,
+                    None => {
+                        pooled_unknown = true;
+                        false
+                    }
+                });
+        if let Some(i) = pooled {
+            self.fallback_map.insert(ch, Some(i as u16), 8);
+            return FallbackOutcome::Found(i as u16);
+        }
+        match self.scan_system_collection(ch) {
+            FallbackOutcome::Found(idx) => {
+                self.fallback_map.insert(ch, Some(idx), 8);
+                FallbackOutcome::Found(idx)
+            }
+            // L9:扫描遇 COM 失败 = 未知;池探失败 + 扫描无字 = 同样未知
+            // (池家族的 HasCharacter 尚未确认)——两者都不落负缓存
+            FallbackOutcome::Unknown => FallbackOutcome::Unknown,
+            FallbackOutcome::Absent if pooled_unknown => FallbackOutcome::Unknown,
+            FallbackOutcome::Absent => {
+                self.fallback_map.insert(ch, None, 8);
+                FallbackOutcome::Absent
+            }
+        }
     }
 
-    /// 系统集合全序扫描:第一个含字家族解析四态面挂池(解析失败跳过续扫)。
-    /// 冷路径每码位只整扫一次(负结果同样进 fallback_map 缓存)。
-    fn scan_system_collection(&mut self, ch: char) -> Option<u16> {
+    /// 系统集合全序扫描:第一个含字家族解析四态面挂池。冷路径每码位只
+    /// 整扫一次;`Absent` 仅在全序零 COM 失败时给出(L9),否则 `Unknown`。
+    ///
+    /// L10 观感级限制(如实记录,不硬改):本扫描取**集合枚举序**第一个
+    /// 含字家族。系统集合的枚举序是字体缓存按家族名的排序,不是 DWrite
+    /// 的按脚本回退优先表——覆盖同一码位时,一枚名字靠前的装饰字体可能
+    /// 抢在 Segoe UI/Arial/各区 CJK 默认面之前,字形正确但字体样式观感
+    /// 可能非 WT(MapCharacters)同款。正解 = `IDWriteFontFallback::
+    /// MapCharacters`(DWrite 内部优先表),但其 `analyzersource` 入参要求
+    /// 应用侧提供 `IDWriteTextAnalysisSource` COM 实现——windows crate 须
+    /// 启用 `implement` feature 才能生成实现宏,本 crate 仅开
+    /// `Win32_Graphics_DirectWrite`,且既有 shaping 路径刻意以零值
+    /// script analysis 直调 GetGlyphs、全程零 COM 回调接口实现,引入
+    /// `implement` 超出本块允许范围,留待后续切片迁移。
+    fn scan_system_collection(&mut self, ch: char) -> FallbackOutcome {
         // SAFETY: 常规集合枚举,count 为当前集合家族数
         let count = unsafe { self.fallback_collection.GetFontFamilyCount() };
+        let mut had_failure = false;
         for i in 0..count {
             // SAFETY: 常规集合枚举;i < count
-            let family = unsafe { self.fallback_collection.GetFontFamily(i) };
-            let Ok(family) = family else { continue };
+            let family = match unsafe { self.fallback_collection.GetFontFamily(i) } {
+                Ok(family) => family,
+                Err(_) => {
+                    had_failure = true; // 枚举失败:该家族未知,不能断定无字
+                    continue;
+                }
+            };
             // SAFETY: 常规字体选择探测
-            let font = unsafe {
+            let font = match unsafe {
                 family.GetFirstMatchingFont(
                     DWRITE_FONT_WEIGHT_NORMAL,
                     DWRITE_FONT_STRETCH_NORMAL,
                     DWRITE_FONT_STYLE_NORMAL,
                 )
+            } {
+                Ok(font) => font,
+                Err(_) => {
+                    had_failure = true;
+                    continue;
+                }
             };
-            let Ok(font) = font else { continue };
-            let has = unsafe { font.HasCharacter(ch as u32) }.is_ok_and(|b| b.as_bool());
+            // L9:HasCharacter COM 失败 = 未知,不再按"不含"跳过
+            let Some(has) = self.has_character(&font, ch) else {
+                had_failure = true;
+                continue;
+            };
             if !has {
                 continue;
             }
@@ -627,12 +739,17 @@ impl DwriteRouter {
                 DWRITE_FONT_WEIGHT_NORMAL,
                 false,
             ) else {
+                had_failure = true; // 四态面解析失败:同样不能断定其余家族无字
                 continue;
             };
             self.fallback_pool.push(std::sync::Arc::new(faces));
-            return Some(idx);
+            return FallbackOutcome::Found(idx);
         }
-        None
+        if had_failure {
+            FallbackOutcome::Unknown
+        } else {
+            FallbackOutcome::Absent
+        }
     }
 
     /// F8-05:瞬时 COM 失败节流日志(与图集限额日志同款 5s 窗口)。
@@ -660,16 +777,30 @@ impl DwriteRouter {
             return RasterOutcome::Failed;
         }
         // 配置链(F8-01)→ 系统集合回退:链外文字(阿拉伯/希伯来/泰/谚文)
-        // 不再不可见。系统集合也无非空字形才是 Missing。
-        let chain = self.families.iter().position(|f| f.has_character(ch));
+        // 不再不可见。系统集合也无非空字形才是 Missing。L9:链探测的
+        // HasCharacter COM 失败记为"未知"——若最终结论是"无字",存在未知
+        // 层即升级 Failed(不落缓存),不断定 Missing 永久吞字。
+        let mut chain_unknown = false;
+        let chain = self
+            .families
+            .iter()
+            .position(|f| match self.has_character(&f.plain, ch) {
+                Some(has) => has,
+                None => {
+                    chain_unknown = true;
+                    false
+                }
+            });
         let family: &FamilyFaces = match chain {
             Some(i) => &self.families[i],
-            None => {
-                let Some(idx) = self.resolve_system_fallback(ch) else {
-                    return RasterOutcome::Missing;
-                };
-                &self.fallback_pool[idx as usize]
-            }
+            None => match self.resolve_system_fallback(ch) {
+                FallbackOutcome::Found(idx) => &self.fallback_pool[idx as usize],
+                // L9:链探测或系统扫描遇 COM 失败 = 未知 → Failed(route
+                // 短 TTL 内 "?" 兜底、过期重试),不落任何负缓存
+                FallbackOutcome::Unknown => return RasterOutcome::Failed,
+                FallbackOutcome::Absent if chain_unknown => return RasterOutcome::Failed,
+                FallbackOutcome::Absent => return RasterOutcome::Missing,
+            },
         };
         // 样式面候选级联(T7):bold+italic 先专面,miss 降级保样式优先级
         // italic > bold(斜体信息比粗细更难从字形回推);再 miss 回退 plain
@@ -1254,6 +1385,14 @@ impl GlyphRouter for DwriteRouter {
             }
             return info;
         }
+        // L9:深层光栅失败的短 TTL 负缓存——TTL 内同键直接以可见 "?" 兜底,
+        // 不再重做整链 COM 探测(系统性 DWrite 故障期每帧数百次 COM 往返
+        // 的风暴阀);过期恢复重试自愈窗口。
+        if let Some(failed_at) = self.failed_retry.get(&key)
+            && failed_at.elapsed() < self.raster_retry_ttl
+        {
+            return self.replacement();
+        }
         // sprite face(2026-10-07):制表符/方块/几何/盲文/Powerline 程序化
         // 绘制——精确几何天然无缝,优先于字体(字体墨迹与格子差几像素,
         // 曾致 TUI 边框"一块一块")。不在精灵范围 → 字体路径
@@ -1290,9 +1429,11 @@ impl GlyphRouter for DwriteRouter {
             // F8-01:全链 + 系统集合均无此字(确定事实)→ 可见 "?" 兜底并
             // 缓存,不再静默空白;replacement 不触碰图集(F8-03),缓存安全。
             RasterOutcome::Missing => self.replacement(),
-            // F8-05:瞬时 COM 失败不入缓存——下次查询重试自愈;本帧以
-            // 可见 "?" 兜底,并打节流日志告警一次。
+            // F8-05:瞬时 COM 失败不入字符缓存;L9:记入短 TTL 负缓存——
+            // TTL 内同键直接 "?" 兜底(过期重试再失败则刷新时刻;成功后该
+            // 条目不再被查,自然失效),并打节流日志告警一次。
             RasterOutcome::Failed => {
+                self.failed_retry.insert(key, std::time::Instant::now(), 16);
                 self.log_raster_failure(ch);
                 return self.replacement();
             }
@@ -1816,9 +1957,11 @@ mod tests {
 
     /// F8-05:光栅化瞬时 COM 失败不得永久缓存为空白——失败帧以可见 "?"
     /// 兜底但不入缓存(含 ascii 直映快表),下次查询重试(自愈窗口)。
+    /// L9:重试节流 TTL 注入 0,保持本测试"下次查询即重试"的断言形态。
     #[test]
     fn transient_raster_failure_is_not_cached() {
         let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        r.set_raster_retry_ttl_for_test(std::time::Duration::ZERO);
         r.test_fail_next_rasterize = true;
         let g1 = r.route('X', GlyphStyle::PLAIN);
         assert_eq!(g1.uv, [0.0, 0.0, 3.0, 5.0], "失败帧必须可见兜底");
@@ -1833,6 +1976,91 @@ mod tests {
         assert_eq!(r.cache.len(), 1);
         let g3 = r.route('X', GlyphStyle::PLAIN);
         assert_eq!(g2, g3);
+    }
+
+    /// L9:深层光栅 Failed 的短 TTL 负缓存——TTL 内重复路由不再重做深层
+    /// 光栅(注入点证明未触达 rasterize),TTL 过期恢复重试(自愈窗口)。
+    #[test]
+    fn failed_raster_retry_is_throttled_by_short_ttl() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        r.test_fail_next_rasterize = true;
+        let g1 = r.route('X', GlyphStyle::PLAIN);
+        assert_eq!(g1.uv, [0.0, 0.0, 3.0, 5.0], "失败帧必须可见兜底");
+        // TTL 内:直接 "?" 兜底,不触达 rasterize(注入保持未消费)
+        r.test_fail_next_rasterize = true;
+        let g2 = r.route('X', GlyphStyle::PLAIN);
+        assert_eq!(g2.uv, [0.0, 0.0, 3.0, 5.0], "TTL 内仍须可见 '?' 兜底");
+        assert!(
+            r.test_fail_next_rasterize,
+            "TTL 内不得重做深层光栅(节流阀未生效)"
+        );
+        assert_eq!(r.cache.len(), 0, "TTL 负缓存不是字符缓存");
+        assert_eq!(
+            r.ascii_cache[0]['X' as usize], None,
+            "TTL 负缓存不得入 ascii 直映快表"
+        );
+        // TTL 归零(=过期):恢复重试,注入被消费,仍以 "?" 兜底
+        r.set_raster_retry_ttl_for_test(std::time::Duration::ZERO);
+        let g3 = r.route('X', GlyphStyle::PLAIN);
+        assert!(
+            !r.test_fail_next_rasterize,
+            "TTL 过期后必须恢复重试(注入被消费)"
+        );
+        assert_eq!(g3.uv, [0.0, 0.0, 3.0, 5.0]);
+        assert_eq!(r.cache.len(), 0, "再次失败仍不得入字符缓存");
+    }
+
+    /// L9(F8-05 审计点名层):HasCharacter 层 COM 失败 = "未知",不再按
+    /// "不含"处理。注入两次(链探测消费第 1 次、扫描首个家族消费第 2 次)
+    /// → 系统扫描结论 = Unknown → 整体 Failed,**任何一层都不落缓存**;
+    /// 注入耗尽后重试,全序零 COM 失败才落负缓存。
+    #[test]
+    fn has_character_com_failure_is_unknown_not_missing() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        r.set_raster_retry_ttl_for_test(std::time::Duration::ZERO);
+        // '\u{0378}' 未分配码位:链与系统集合确定无字——注入期间结论必须
+        // 是 Failed(未知)而非 Missing。
+        r.test_fail_has_character.set(2);
+        let g = r.route('\u{0378}', GlyphStyle::PLAIN);
+        assert_eq!(g.uv, [0.0, 0.0, 3.0, 5.0], "未知帧必须可见 '?' 兜底");
+        assert_eq!(r.cache.len(), 0, "未知不得入字符缓存");
+        assert_eq!(
+            r.fallback_map.len(),
+            0,
+            "扫描未知不得落系统回退负缓存(下次查询必须重试)"
+        );
+        // 注入耗尽后重试:全序零 COM 失败 → 确定 Missing → 才落负缓存
+        let g2 = r.route('\u{0378}', GlyphStyle::PLAIN);
+        assert_eq!(g.uv, g2.uv, "确定无字后同为可见 '?' 兜底");
+        assert_eq!(r.fallback_map.len(), 1, "仅确定无字才落负缓存");
+        assert_eq!(
+            r.fallback_map.get(&'\u{0378}'),
+            Some(&None),
+            "负缓存值为 None(确定无字)"
+        );
+        assert_eq!(r.cache.len(), 1, "可见 '?' 缓存照常");
+    }
+
+    /// L9 补充:链探测未知 + 系统扫描确定无字——系统层的确定结论(零失败
+    /// 扫描)可以落负缓存(fallback_map 只代表系统集合事实),但整体结论仍
+    /// 须 Failed(链层未知,不能断定 Missing 永久吞字);下次查询重试链层。
+    #[test]
+    fn chain_probe_failure_keeps_retry_window_even_when_scan_is_definitive() {
+        let mut r = DwriteRouter::new(12.0, &["Consolas"]).unwrap();
+        r.set_raster_retry_ttl_for_test(std::time::Duration::ZERO);
+        r.test_fail_has_character.set(1); // 只注入链探测
+        let g = r.route('\u{0378}', GlyphStyle::PLAIN);
+        assert_eq!(g.uv, [0.0, 0.0, 3.0, 5.0], "未知帧可见 '?' 兜底");
+        assert_eq!(r.cache.len(), 0, "链层未知不得入字符缓存");
+        assert_eq!(
+            r.fallback_map.len(),
+            1,
+            "系统集合的确定结论可以落负缓存(与链层未知无关)"
+        );
+        // 重试:链探测确定无字 + 系统层负缓存命中 → 全部层确定 → Missing
+        let g2 = r.route('\u{0378}', GlyphStyle::PLAIN);
+        assert_eq!(g.uv, g2.uv);
+        assert_eq!(r.cache.len(), 1, "全部层确定后照常缓存可见 '?'");
     }
 
     /// F8-06:配置链含未安装家族时,受控刷新系统集合后重试——已装家族

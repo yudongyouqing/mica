@@ -303,7 +303,8 @@ enum ScanState {
 /// - ESC D(IND)/ ESC E(NEL)→ `linefeed`(1 行,2 字节)
 /// - CSI S(SU):`min(首参数, 屏高)` 行(scroll_up_relative 钳到 region 高)
 /// - CSI M(DL):光标在滚动区顶时同样经 `scroll_up_relative` 推历史
-/// - CSI b(REP):重复打印首参数个字符,折行 ≤ 参数/列数 + 1 行
+/// - CSI b(REP):重复打印首参数个字符;preceding_char 可能是宽字符
+///   (2 列/次),折行上界按 ≤ 2×参数/列数 + 1 保守放大
 ///
 /// 其余机制(IL/RI/SD/CR/HT/CUP 等只挪光标不推历史)不计数。带前缀
 /// (`CSI ? 1 S`)或中间字节的序列在上游要求空 intermediates 才触发滚动,
@@ -388,9 +389,15 @@ impl ScrollScan {
                                     pushed +=
                                         ((self.csi_param.max(1) as usize).min(screen_lines)) as u64;
                                 }
-                                // REP:重复打印 N 字符,折行 ≤ N/cols + 1
+                                // REP:重复打印 N 字符。按宽字符保守放大
+                                // (2 列/次):vte 的 REP 是对 preceding_char
+                                // 逐次 handler.input,宽字符实占 2 列 + 可能
+                                // 换行,折行可达 ~2N/cols;按 1 列/次计在
+                                // 窄屏 + 大参数 + 宽字符前趋时低估 ≤2×。
+                                // param 已饱和于 u16::MAX,×2 无溢出。
                                 b'b' => {
-                                    pushed += (self.csi_param.max(1) as usize / cols + 1) as u64;
+                                    pushed +=
+                                        (self.csi_param.max(1) as usize * 2 / cols + 1) as u64;
                                 }
                                 _ => {}
                             }
@@ -406,6 +413,14 @@ impl ScrollScan {
                     0x07 => self.state = ScanState::Ground,
                     0x1B => self.state = ScanState::Esc,
                     0x18 | 0x1A => self.state = ScanState::Ground,
+                    // 0x9C(ST 的 C1 字节):vte 的 DcsPassthrough 态在此退出
+                    // 到 Ground(vte-0.15 lib.rs advance_dcs_passthrough)。
+                    // 扫描器把 OSC/DCS/SOS/PM/APC 合并进同一 Str 态,而上游
+                    // 只有 DCS passthrough 对 0x9C 退出(OSC 等态将其当作
+                    // 普通体内字节原地停留)——提前落回 Ground 对那些形态
+                    // 只会多计后续 LF,保守方向安全;对 DCS 体裸 0x9C 则是
+                    // 精确对齐(否则其后 LF 不被计数,快路径低估通道)。
+                    0x9C => self.state = ScanState::Ground,
                     _ => {}
                 },
             }
@@ -2449,15 +2464,24 @@ mod tests {
         // DL(CSI M):光标在滚动区顶时同样推历史,上界同 SU
         let mut sc = ScrollScan::default();
         assert_eq!(sc.push(b"\x1b[7M", 24, 80), 7);
-        // REP:重复打印 N 字符,折行上界 N/cols + 1
+        // REP:重复打印 N 字符,按宽字符 2 列/次保守放大 → 2N/cols + 1
         let mut sc = ScrollScan::default();
-        assert_eq!(sc.push(b"\x1b[163b", 24, 80), 163 / 80 + 1);
+        assert_eq!(sc.push(b"\x1b[163b", 24, 80), 163 * 2 / 80 + 1);
         // 带前缀(< = > ?)/中间字节的 final 要求空 intermediates 才滚动
         let mut sc = ScrollScan::default();
         assert_eq!(sc.push(b"\x1b[?2026S\x1b[>1S\x1b[!p", 24, 80), 0);
         // OSC 字符串体内 LF 不执行;BEL 终止后恢复计数
         let mut sc = ScrollScan::default();
         assert_eq!(sc.push(b"\x1b]0;title\n\x07\n", 24, 80), 1);
+        // F1-02 残余(a):DCS passthrough 体裸 0x9C(ST 的 C1 字节)——
+        // vte 在此退回 Ground,其后 LF 恢复计数;体内 LF 是 put 不计数
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1bP1;2|body\x9C\n\n\n", 24, 80), 3);
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1bP$q\ncounted-not\x9C\n", 24, 80), 1);
+        // 合法 DCS 仍以 ESC \ (ST) 结尾:ESC 路径终止后 LF 照常计数
+        let mut sc = ScrollScan::default();
+        assert_eq!(sc.push(b"\x1bP1$qbody\x1b\\\n", 24, 80), 1);
         // ESC 后中间字节:ESC ( D 是字符集切换,不是 IND
         let mut sc = ScrollScan::default();
         assert_eq!(sc.push(b"\x1b(D", 24, 80), 0);
@@ -2506,6 +2530,52 @@ mod tests {
         }
         assert_eq!(s.grid().history_size(), SCROLLBACK_LIMIT);
         assert_eq!(s.monotonic_epoch(), 10_500);
+    }
+
+    /// F1-02 残余(a)回归:REP(CSI b)重复宽字符。宽字符实占 2 列,
+    /// 窄屏(20 列)+ 大参数(9,000)下每 feed 折行 900 次(9000 个
+    /// 重复字符每 10 个触发一次底部换行推 1 行);按 1 列/次的旧上界
+    /// 估 451 行 → 快路径放行至静默钳位,epoch 停滞在 10,456 附近。
+    /// 按 2 列/次放大后上界 901 ≥ 实际,淘汰记账精确:12 feeds × 900
+    /// = 10,800 行推送 → evicted 800,epoch 必须等于 10,800。
+    #[test]
+    fn rep_wide_char_scrolls_keep_monotonic_epoch_exact() {
+        let mut s = Surface::new(ScreenSize::new(20, 10));
+        // 标记在册 → 启用淘汰追踪;光标落底,此后换行即推历史
+        s.feed(b"\x1b]133;A\x07");
+        s.feed(&b"\n".repeat(9));
+        // \r 归零列 + 宽字符前趋 + REP 大参数:每 feed 精确 900 行
+        let mut rep = Vec::new();
+        rep.extend_from_slice(b"\r");
+        rep.extend_from_slice("汉".as_bytes());
+        rep.extend_from_slice(b"\x1b[9000b");
+        for _ in 0..12 {
+            s.feed(&rep);
+        }
+        assert_eq!(s.grid().history_size(), SCROLLBACK_LIMIT);
+        assert_eq!(s.monotonic_epoch(), 10_800);
+    }
+
+    /// F1-02 残余(b)回归:DCS passthrough 体裸 0x9C(ST 的 C1 字节)。
+    /// vte 在 0x9C 退回 Ground,其后 LF 照常推行;扫描器 Str 态若停留
+    /// (旧行为),其后 LF 洪流上界计 0 → 快路径放行至静默钳位,epoch
+    /// 停滞(30 feeds × 400 行只记账到 ~10,075)。对齐后每 feed 上界
+    /// 400 与实际一致:12,000 行推送 → evicted 2,000,epoch = 12,000。
+    #[test]
+    fn dcs_bare_st_then_lf_flood_keeps_monotonic_epoch_exact() {
+        let mut s = Surface::new(ScreenSize::new(40, 10));
+        s.feed(b"\x1b]133;A\x07");
+        s.feed(&b"\n".repeat(9));
+        // DCS 体(`1;1|q`)以裸 0x9C 结束(合法流不会出现,仅对抗性
+        // 构造),随后 400 个 LF 全部在 Ground 态推行
+        let mut feed = Vec::new();
+        feed.extend_from_slice(b"\x1bP1;1|q\x9C");
+        feed.extend_from_slice(&b"\n".repeat(400));
+        for _ in 0..30 {
+            s.feed(&feed);
+        }
+        assert_eq!(s.grid().history_size(), SCROLLBACK_LIMIT);
+        assert_eq!(s.monotonic_epoch(), 12_000);
     }
 
     /// F1-02 回归(消费者症状):历史上限临近时 SU 洪流触顶,标记行换算

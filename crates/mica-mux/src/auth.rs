@@ -22,6 +22,38 @@
 //! so the in-repo client is covered; any GUI stack that frames `Hello`
 //! manually would need the same one-line change (app-side coordination,
 //! tracked with the GUI workstream).
+//!
+//! Enforcement switch (L4): the daemon enables enforced mode via
+//! [`auth_enforced_from_env`] — set `MICA_MUX_AUTH=enforced` in the daemon's
+//! environment. Default stays lenient so existing token-less clients keep
+//! working.
+//!
+//! ## Why the client cannot verify the *server* (honest conclusion, L4)
+//!
+//! A caller connecting to the pipe name wants proof that the answering
+//! process is the real daemon, not a same-user squatter that grabbed the name
+//! while the daemon was down. Under this deployment's threat model that proof
+//! is **not achievable with the session token**, because the token's only
+//! storage is a file readable by every process of the same user — the exact
+//! population the squatter belongs to. Any challenge-response built on the
+//! token (server proves knowledge of it to the client) is equally computable
+//! by the squatter, so client-side server authentication degenerates to
+//! verifying "some same-user process answered". Sending the token first only
+//! hands it to the squatter — no privilege escalation today (the squatter
+//! could read the file anyway) but zero verification gain either.
+//!
+//! Closing this needs a secret the squatter cannot read, which means one of:
+//! - a per-logon-session secret (e.g. `LSA`-protected or generated at logon)
+//!   with a daemon-exclusive ACL, or
+//! - transport-level access control (the named pipe's DACL restricting who
+//!   may open the server end / client end), or
+//! - an OS-provided channel-binding identity (process signature check).
+//!
+//! None exist in `mica-mux` today; until one lands, the honest security
+//! statement is: the token closes the *accidental* cross-session
+//! client/daemon mismatch, and the file ACL remains the real boundary against
+//! a same-user attacker. This module deliberately does not fake stronger
+//! guarantees.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -67,6 +99,22 @@ fn random_token() -> String {
     let a = h ^ h2.rotate_left(31);
     let b = h2 ^ a.rotate_left(17);
     format!("{a:016x}{b:016x}")
+}
+
+/// L4: whether the daemon should enforce the token handshake. Enabled by
+/// setting `MICA_MUX_AUTH=enforced` (case-insensitive) in the environment;
+/// any other value (including unset) keeps the lenient default so existing
+/// token-less clients keep working. The value is parsed case-insensitively;
+/// `MuxConfig::default()` consults this, so the shipped daemon binary picks
+/// the switch up without any CLI surface.
+pub fn auth_enforced_from_env() -> bool {
+    enforced_from_env_value(std::env::var("MICA_MUX_AUTH").ok().as_deref())
+}
+
+/// Pure parser behind [`auth_enforced_from_env`] (unit-testable without
+/// mutating process environment).
+pub fn enforced_from_env_value(value: Option<&str>) -> bool {
+    value.is_some_and(|v| v.trim().eq_ignore_ascii_case("enforced"))
 }
 
 /// Token file path for a control-plane endpoint: `<state-dir>/mica/run/<fnv(endpoint)>.token`.
@@ -206,5 +254,20 @@ mod tests {
         assert_eq!(p1, p2);
         assert_ne!(p1, p3);
         assert!(p1.extension().is_some_and(|e| e == "token"));
+    }
+
+    /// L4: `MICA_MUX_AUTH=enforced` (any case / surrounding blanks) enables
+    /// enforcement; everything else — unset, empty, other values — stays
+    /// lenient so existing token-less clients keep working.
+    #[test]
+    fn enforced_env_parsing_is_strict_and_lenient_by_default() {
+        assert!(enforced_from_env_value(Some("enforced")));
+        assert!(enforced_from_env_value(Some("ENFORCED")));
+        assert!(enforced_from_env_value(Some(" Enforced ")));
+        assert!(!enforced_from_env_value(None));
+        assert!(!enforced_from_env_value(Some("")));
+        assert!(!enforced_from_env_value(Some("lenient")));
+        assert!(!enforced_from_env_value(Some("enforced=1")));
+        assert!(!enforced_from_env_value(Some("true")));
     }
 }

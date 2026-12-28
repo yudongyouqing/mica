@@ -1,6 +1,6 @@
 //! Cross-platform `mica-mux` v2 control-plane server (#194 / #209).
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{self, BufReader};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -113,10 +113,14 @@ pub struct MuxConfig {
     /// handle (default 30s). Panes still owned by a connected GUI window are
     /// left for the GUI to close explicitly.
     pub exited_pane_gc: Duration,
-    /// F5-06: enforce the session-token handshake (a `hello` without the
+    /// F5-06/L4: enforce the session-token handshake (a `hello` without the
     /// daemon's token is rejected, and non-hello RPCs from unauthorized
-    /// clients are refused). Default `false` = lenient framework: a supplied
-    /// but wrong token is always rejected, a missing token still accepted.
+    /// clients are refused). Default = lenient framework: a supplied but
+    /// wrong token is always rejected, a missing token still accepted.
+    /// Enforcement is opt-in: `MICA_MUX_AUTH=enforced` in the daemon's
+    /// environment (see [`crate::auth::auth_enforced_from_env`]) or an
+    /// explicit `true` here. Existing token-less clients keep working under
+    /// the default.
     pub auth_enforced: bool,
 }
 
@@ -153,7 +157,10 @@ impl Default for MuxConfig {
             ssh_transport: None,
             ssh: SshConfig::default(),
             exited_pane_gc: Duration::from_secs(30),
-            auth_enforced: false,
+            // L4: the shipped daemon binary builds its config from
+            // `MuxConfig::default()` — this is the production switch for
+            // `MICA_MUX_AUTH=enforced` (default stays lenient).
+            auth_enforced: crate::auth::auth_enforced_from_env(),
         }
     }
 }
@@ -260,6 +267,22 @@ impl PaneBackend {
             PaneBackend::TunneledPty { .. } | PaneBackend::RemoteMux { .. } => None,
         }
     }
+
+    /// L6/F5-13: host-side child PID for the orphan registry. Tunneled PTY
+    /// panes (WSL / `ssh_raw`) run a **host-side relay** (`wsl.exe` /
+    /// `ssh -tt`) that would survive a daemon crash — it belongs in the
+    /// registry exactly like a local shell. Unlike [`PaneBackend::child_pid`]
+    /// (pane-info exposure, where WSL panes must not leak a host PID), this
+    /// is crash-cleanup bookkeeping only and never reaches `MicaPaneInfo`.
+    /// `RemoteMux` panes have no local child at all.
+    fn orphan_child_pid(&self) -> Option<u32> {
+        match self {
+            PaneBackend::Local { session, .. } | PaneBackend::TunneledPty { session, .. } => {
+                session.child_pid()
+            }
+            PaneBackend::RemoteMux { .. } => None,
+        }
+    }
 }
 
 /// Clonable write endpoint extracted from a [`PaneBackend`] under the
@@ -311,10 +334,12 @@ fn retire_pane(pane: ManagedPane) {
             .spawn(move || {
                 for mut pane in rx {
                     pane.backend.kill();
-                    // F5-13: the orphan registration outlives the pane — drop
+                    // F5-13/L6: the orphan registration outlives the pane — drop
                     // the record once the child was killed so a clean pane
-                    // lifecycle never leaves registry entries behind.
-                    if let Some(child_pid) = pane.backend.child_pid() {
+                    // lifecycle never leaves registry entries behind. Uses the
+                    // registry identity (`orphan_child_pid`, includes WSL/ssh
+                    // relays), not the info-exposure `child_pid`.
+                    if let Some(child_pid) = pane.backend.orphan_child_pid() {
                         crate::orphan::remove_child(child_pid);
                     }
                     drop(pane);
@@ -360,7 +385,68 @@ struct ManagedPane {
     rows: u16,
     replay: RawOutputRing,
     screen_rev: u64,
+    /// F11-01: per-pane monotone sequence stamp for `PaneOutput` /
+    /// `PaneReplay` frames (bumped on every emission). The app detects a
+    /// skipped value as a dropped frame (daemon-side queue overflow) and
+    /// triggers its ring-replay resync.
+    out_seq: u64,
     backend: PaneBackend,
+}
+
+/// L5/F11-01: GUI-channel drop accounting. Every `try_send` failure into a
+/// GUI client's outbound queue is counted; pane-scoped *output stream* drops
+/// additionally record the pane as desynced (the app cannot have those bytes
+/// until the next attach / transfer ring-replay covers them — the app's own
+/// seq-gap detection triggers that replay). Bookkeeping only: never blocks,
+/// the lock is touched on the rare failure path.
+#[derive(Default)]
+struct GuiDropStats {
+    dropped: u64,
+    desynced: BTreeSet<u64>,
+}
+
+impl GuiDropStats {
+    fn note_drop(&mut self, pane: Option<u64>) {
+        self.dropped += 1;
+        if self.dropped == 1 || self.dropped.is_multiple_of(4096) {
+            eprintln!(
+                "[mica-mux] gui channel saturated: {} outbound frame(s) dropped so far (pane-scoped drops are desynced until the next ring replay)",
+                self.dropped
+            );
+        }
+        if let Some(pane_id) = pane {
+            self.desynced.insert(pane_id);
+        }
+    }
+
+    fn note_replayed(&mut self, pane_id: u64) {
+        self.desynced.remove(&pane_id);
+    }
+}
+
+/// Which pane a GUI-channel frame belongs to (`None` = global / lifecycle).
+fn gui_msg_pane_of(msg: &MuxToGui) -> Option<u64> {
+    match msg {
+        MuxToGui::PaneOutput { pane_id, .. }
+        | MuxToGui::PaneReplay { pane_id, .. }
+        | MuxToGui::PaneExited { pane_id, .. }
+        | MuxToGui::PaneClosed { pane_id, .. }
+        | MuxToGui::PaneMetaUpdated { pane_id, .. }
+        | MuxToGui::FocusPane { pane_id } => Some(*pane_id),
+        MuxToGui::Snapshot { .. }
+        | MuxToGui::PaneCreated { .. }
+        | MuxToGui::SpawnError { .. }
+        | MuxToGui::ServerShutdown => None,
+    }
+}
+
+/// True for frames whose loss leaves a visible hole in a pane's byte stream
+/// (the app's seq-gap detector can resync exactly these).
+fn gui_msg_is_output_stream(msg: &MuxToGui) -> bool {
+    matches!(
+        msg,
+        MuxToGui::PaneOutput { .. } | MuxToGui::PaneReplay { .. }
+    )
 }
 
 impl ManagedPane {
@@ -609,6 +695,9 @@ struct ServerState {
     ssh_env: Arc<SshEnv>,
     /// Live per-domain tunnel state (`ssh:<alias>` → runtime).
     ssh_runtimes: HashMap<String, SshRuntime>,
+    /// L5/F11-01: outbound GUI-channel drop accounting (interior mutability
+    /// so `&self` routers can record failures).
+    gui_drops: Mutex<GuiDropStats>,
 }
 
 /// Window ids at/after this base belong to synthetic SSH-tunnel windows
@@ -646,6 +735,7 @@ impl ServerState {
             auth_enforced,
             ssh_env,
             ssh_runtimes: HashMap::new(),
+            gui_drops: Mutex::new(GuiDropStats::default()),
         }
     }
 
@@ -655,9 +745,38 @@ impl ServerState {
             .or_insert_with(SshRuntime::new)
     }
 
+    /// L5: queue one frame to one GUI client, accounting drops. `try_send`
+    /// never blocks, so this is safe under the state lock; a failed pane
+    /// output stream marks the pane desynced (the app's seq-gap detection
+    /// will request the ring-replay resync).
+    fn gui_send(&self, gui: &GuiClientState, msg: &MuxToGui) -> bool {
+        if gui.tx.try_send(msg.clone()).is_ok() {
+            if gui_msg_is_output_stream(msg)
+                && let MuxToGui::PaneReplay { pane_id, .. } = msg
+            {
+                // A delivered replay is the resync itself: clear the mark.
+                self.note_pane_replayed(*pane_id);
+            }
+            return true;
+        }
+        let pane = gui_msg_pane_of(msg).filter(|_| gui_msg_is_output_stream(msg));
+        self.note_gui_output_drop(pane);
+        false
+    }
+
+    fn note_gui_output_drop(&self, pane: Option<u64>) {
+        let mut stats = self.gui_drops.lock().unwrap_or_else(|e| e.into_inner());
+        stats.note_drop(pane);
+    }
+
+    fn note_pane_replayed(&self, pane_id: u64) {
+        let mut stats = self.gui_drops.lock().unwrap_or_else(|e| e.into_inner());
+        stats.note_replayed(pane_id);
+    }
+
     fn broadcast_gui(&self, msg: MuxToGui) {
         for gui in self.gui_clients.values() {
-            let _ = gui.tx.try_send(msg.clone());
+            self.gui_send(gui, &msg);
         }
     }
 
@@ -678,7 +797,7 @@ impl ServerState {
         if let Some(wid) = owner
             && let Some(gui) = self.gui_clients.values().find(|g| g.window_id == wid)
         {
-            let _ = gui.tx.try_send(msg);
+            self.gui_send(gui, &msg);
         } else {
             self.broadcast_gui(msg);
         }
@@ -954,15 +1073,36 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
     let snapshot_path = config
         .snapshot_path
         .unwrap_or_else(snapshot::default_snapshot_path);
-    // F5-06: generate + persist this daemon session's token (best-effort; on
-    // failure the auth framework stays inert and the server runs lenient).
-    let auth_token = crate::auth::write_session_token(&config.endpoint).ok();
-    if auth_token.is_none() {
-        eprintln!("[mica-mux] session token could not be persisted; running without token auth");
-    }
+    // F5-06/L4: the token is generated + persisted **after** both listeners
+    // are bound. Writing it before `bind` let a second daemon whose `bind`
+    // failed (one already running) silently overwrite the running daemon's
+    // token file — enforced-mode clients would then read the wrong token and
+    // be rejected until restart. Bind failure aborts before any token write,
+    // so the file always belongs to the daemon that actually owns the
+    // endpoint. Residual window: a client connecting in the microseconds
+    // between `bind` and the token write reads the previous session's stale
+    // token and is rejected once (wrong-supplied-token always rejects);
+    // retrying attach recovers.
     let mut listener = transport::bind(&config.endpoint, Arc::clone(&stop))?;
     let mut gui_listener = transport::bind(&gui_ep, Arc::clone(&stop))?;
-    let mut domains = DomainRegistry::new_with_options(config.discover_wsl, config.discover_ssh);
+    let auth_token = crate::auth::write_session_token(&config.endpoint).ok();
+    if auth_token.is_none() {
+        // L4 自审 P3 收口:enforced 模式下 token 持久化失败必须 fail-closed
+        // ——静默降级为无鉴权(fail-open)与 enforced 语义矛盾。
+        if crate::auth::auth_enforced_from_env() {
+            return Err(std::io::Error::other(
+                "MICA_MUX_AUTH=enforced but the session token could not be persisted",
+            ));
+        }
+        eprintln!("[mica-mux] session token could not be persisted; running without token auth");
+    }
+    // L7/F6-03: WSL discovery + per-distro remote-mux probing runs on a
+    // background thread and registers results as they land. It used to run
+    // here, before the accept threads — a cold start could block the whole
+    // daemon for ~6s (2 × `wsl.exe` timeout), blowing the GUI attach's 3s
+    // Snapshot budget. SSH-host discovery stays synchronous: it is pure
+    // config-file parsing with no subprocess.
+    let mut domains = DomainRegistry::new_with_options(false, config.discover_ssh);
     for info in config.extra_domains {
         domains.register(info);
     }
@@ -984,6 +1124,18 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
     let next_pane_id = Arc::new(AtomicU64::new(1));
     let next_client_id = Arc::new(AtomicU64::new(1));
     let next_gui_id = Arc::new(AtomicU64::new(1));
+
+    // L7/F6-03: accept threads are already runnable — WSL domains appear in
+    // `domain.list` once the background discovery lands (pane spawns naming a
+    // not-yet-registered `wsl:` domain fail with `domain_unsupported` until
+    // then; `domain.reconnect` also re-probes on demand).
+    if config.discover_wsl {
+        spawn_wsl_discovery(
+            Arc::clone(&state),
+            Arc::clone(&stop),
+            wsl::discover_wsl_distros_probed,
+        );
+    }
 
     let accept_state = Arc::clone(&state);
     let accept_stop = Arc::clone(&stop);
@@ -1070,6 +1222,47 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
         gui_accept_thread: Some(gui_accept_thread),
         ticker_thread: Some(ticker_thread),
     })
+}
+
+/// L7/F6-03: run WSL distro discovery + remote-mux probes on a background
+/// thread and register the results into the live registry as they land.
+/// `discover` is injectable so tests never invoke the real `wsl.exe`.
+fn spawn_wsl_discovery(
+    state: Arc<Mutex<ServerState>>,
+    stop: Arc<AtomicBool>,
+    discover: impl FnOnce() -> Vec<(String, bool)> + Send + 'static,
+) {
+    let _ = std::thread::Builder::new()
+        .name("mica-mux-wsl-discover".into())
+        .spawn(move || {
+            // Bounded: one `wsl -l -q` + one parallel probe round (≤2×3s).
+            let found = discover();
+            if stop.load(Ordering::Acquire) {
+                return;
+            }
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            register_discovered_wsl_domains(&mut guard, found);
+        });
+}
+
+/// Register freshly discovered `wsl:<distro>` domains and announce each one,
+/// mirroring the per-domain event shape of `domain.reconnect`.
+fn register_discovered_wsl_domains(guard: &mut ServerState, found: Vec<(String, bool)>) {
+    for (distro, has_remote_mux) in found {
+        let info = crate::domain::wsl_distro_domain_info(&distro, has_remote_mux);
+        if guard.domains.get(&info.domain_id).is_some() {
+            continue;
+        }
+        guard.domains.register(info.clone());
+        guard.emit(
+            "domain_state_changed",
+            serde_json::json!({
+                "domain_id": info.domain_id,
+                "state": "connected",
+                "affected_pane_ids": [],
+            }),
+        );
+    }
 }
 
 fn tick_once(
@@ -1552,12 +1745,19 @@ fn spawn_gui_session(
                                 .collect();
                             replays = guard
                                 .panes
-                                .values()
+                                .values_mut()
                                 .filter(|p| {
                                     p.window_id.is_none() || p.window_id == Some(assigned)
                                 })
-                                .map(|p| (p.id, p.replay.snapshot()))
-                                .filter(|(_, b)| !b.is_empty())
+                                // F11-01/L5: attach replays are resync
+                                // boundaries — stamp each with a fresh
+                                // per-pane seq (above every prior output) so
+                                // the app's gap detector re-anchors here.
+                                .map(|p| {
+                                    p.out_seq = p.out_seq.wrapping_add(1);
+                                    (p.id, p.out_seq, p.replay.snapshot())
+                                })
+                                .filter(|(_, _, b)| !b.is_empty())
                                 .collect();
                             snapshot_msg = MuxToGui::Snapshot {
                                 window_id: assigned,
@@ -1570,9 +1770,32 @@ fn spawn_gui_session(
                         if let Some((snap, path)) = pending_save {
                             let _ = snapshot::save_atomic(&path, &snap);
                         }
-                        let _ = tx.try_send(snapshot_msg);
-                        for (pane_id, bytes) in replays {
-                            let _ = tx.try_send(MuxToGui::PaneReplay { pane_id, bytes });
+                        // L5: `try_send` never blocks, so these are safe after
+                        // the lock was released; failures are accounted (a
+                        // dropped attach replay leaves that pane unhydrated on
+                        // the fresh window — the next attach covers it).
+                        let mut dropped_replays: Vec<u64> = Vec::new();
+                        let snapshot_ok = tx.try_send(snapshot_msg).is_ok();
+                        for (pane_id, seq, bytes) in replays {
+                            if tx
+                                .try_send(MuxToGui::PaneReplay {
+                                    pane_id,
+                                    seq,
+                                    bytes,
+                                })
+                                .is_err()
+                            {
+                                dropped_replays.push(pane_id);
+                            }
+                        }
+                        if !snapshot_ok || !dropped_replays.is_empty() {
+                            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                            if !snapshot_ok {
+                                guard.note_gui_output_drop(None);
+                            }
+                            for pane_id in dropped_replays {
+                                guard.note_gui_output_drop(Some(pane_id));
+                            }
                         }
                     }
                     GuiToMux::PaneInput { pane_id, bytes } => {
@@ -1667,9 +1890,16 @@ fn spawn_gui_session(
                     }
                     GuiToMux::ClearAttention { pane_id } => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-                        // F5-11: GUI sends ClearAttention when the user
-                        // focuses a pane — the daemon's only real focus
-                        // signal, so record it for `MicaPaneInfo.is_focused`.
+                        // F5-11/L8 semantic contract: `ClearAttention` is the
+                        // daemon's **authoritative focus signal + badge
+                        // cleanup**. The GUI must send it *unconditionally on
+                        // every focus change* (not only when the newly focused
+                        // pane carries an attention badge) so
+                        // `MicaPaneInfo.is_focused` / `is_active` stay
+                        // accurate; the daemon additionally clears a non-sticky
+                        // attention badge on the focused pane below. Gate on a
+                        // badge and most focus events never reach the daemon,
+                        // leaving the focus pointer stale (F5-11 audit gap).
                         guard.set_focused_pane(pane_id);
                         if let Some(pane) = guard.panes.get_mut(&pane_id)
                             && pane
@@ -1697,20 +1927,30 @@ fn spawn_gui_session(
                             pane.window_id = Some(target_window_id);
                             pane.gui_attached = target_connected;
                             if target_connected {
+                                // F11-01/L5: transfer replays are the app's
+                                // resync boundary — stamp a fresh seq (above
+                                // every prior output) so the destination
+                                // window's gap detector re-anchors here.
+                                pane.out_seq = pane.out_seq.wrapping_add(1);
+                                let seq = pane.out_seq;
                                 let snap = pane.replay.snapshot();
-                                (!snap.is_empty()).then_some(snap)
+                                (!snap.is_empty()).then_some((seq, snap))
                             } else {
                                 None
                             }
                         } else {
                             None
                         };
-                        if let Some(bytes) = replay_bytes {
+                        if let Some((seq, bytes)) = replay_bytes {
                             // Re-sync the moved pane on the destination window so any bytes
                             // emitted mid-transfer never split an escape sequence.
                             guard.route_gui_msg(
                                 Some(target_window_id),
-                                MuxToGui::PaneReplay { pane_id, bytes },
+                                MuxToGui::PaneReplay {
+                                    pane_id,
+                                    seq,
+                                    bytes,
+                                },
                             );
                         }
                     }
@@ -1933,7 +2173,13 @@ fn handle_gui_spawn(
             return;
         }
     };
-    let pid = session.child_pid();
+    // 自审预存在项收口:WSL 面板不暴露宿主 wsl.exe relay PID——与
+    // handle_pane_spawn 的约定一致(修前直接 child_pid 把 relay 宿主
+    // PID 当会话 PID 报给 GUI)。
+    let pid = match &route {
+        GuiRoute::Wsl(_) => None,
+        _ => session.child_pid(),
+    };
     let backend = match &route {
         GuiRoute::Local => PaneBackend::Local {
             writer: session.writer_handle(),
@@ -1945,6 +2191,9 @@ fn handle_gui_spawn(
             session,
         },
     };
+    // L6/F5-13: registry identity includes the host-side relay (`wsl.exe`) of
+    // tunneled panes — a daemon crash must not orphan it either.
+    let orphan_child = backend.orphan_child_pid();
     let pane = ManagedPane {
         id: pane_id,
         domain_id,
@@ -1976,13 +2225,11 @@ fn handle_gui_spawn(
         rows,
         replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
         screen_rev: 1,
+        out_seq: 0,
         backend,
     };
     let info = pane.info();
     let attached = pane.attached_state();
-    // F5-13: register the local PTY child with the orphan registry before it
-    // can outlive a daemon crash.
-    let orphan_child = pane.backend.child_pid();
 
     let inserted = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
@@ -1998,13 +2245,16 @@ fn handle_gui_spawn(
             guard.panes.insert(pane_id, pane);
             guard.update_idle_tracker();
             guard.emit("pane_created", serde_json::json!({ "pane": info }));
-            if let Some(child_pid) = orphan_child {
-                crate::orphan::track_child(child_pid);
-            }
             true
         }
     };
     if inserted {
+        // L6/F5-13: register the PTY child (or WSL/ssh relay) with the orphan
+        // registry on this thread — file + cross-process-mutex IO must run
+        // **outside** the global lock (F5-08 direction).
+        if let Some(child_pid) = orphan_child {
+            crate::orphan::track_child(child_pid);
+        }
         let _ = reply_tx.try_send(MuxToGui::PaneCreated {
             request_id: Some(req.request_id),
             pane: Box::new(attached),
@@ -2209,7 +2459,9 @@ fn handle_hello(client_id: u64, req: RpcRequest, state: &Arc<Mutex<ServerState>>
 /// `domain.reconnect` (#198 Part 1 / P1-3A): refresh a registered domain to
 /// `connected`, flip every pane on it, and broadcast `domain_state_changed`.
 /// `ssh:<alias>` domains actively probe/reconnect through their transport and
-/// answer `domain_disconnected` when unreachable.
+/// answer `domain_disconnected` when unreachable. `wsl:<distro>` domains
+/// (L7/F6-03) re-run the remote-mux probe and re-register the descriptor from
+/// its honest result instead of only flipping the state flag.
 fn handle_domain_reconnect(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
     let params: DomainReconnectParams = match serde_json::from_value(req.params) {
         Ok(p) => p,
@@ -2247,6 +2499,18 @@ fn handle_domain_reconnect(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> 
             Err(msg) => RpcResponse::err(req.id, err_code::DOMAIN_DISCONNECTED, msg),
         };
     }
+    if let Some(distro) = DomainRegistry::wsl_distro_of(&params.domain_id) {
+        let distro = distro.to_string();
+        return match reconnect_wsl_domain(
+            state,
+            &params.domain_id,
+            &distro,
+            wsl::probe_wsl_remote_mux,
+        ) {
+            Ok(info) => RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default()),
+            Err((code, msg)) => RpcResponse::err(req.id, code, msg),
+        };
+    }
     let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
     let Some(info) = guard
         .domains
@@ -2278,6 +2542,61 @@ fn handle_domain_reconnect(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> 
         }),
     );
     RpcResponse::ok(req.id, serde_json::to_value(info).unwrap_or_default())
+}
+
+/// L7/F6-03: WSL `domain.reconnect` re-runs the remote-mux probe and
+/// re-registers the domain descriptor from the honest result. The startup
+/// probe could previously be killed by its timeout (`lossless_reconnect`
+/// permanently downgraded) or the whole `wsl -l -q` discovery could be lost —
+/// only a daemon restart healed either. The probe (bounded `wsl.exe`
+/// subprocess) runs **outside** the state lock; `probe` is injectable so
+/// tests never launch a real `wsl.exe`.
+fn reconnect_wsl_domain(
+    state: &Arc<Mutex<ServerState>>,
+    domain_id: &str,
+    distro: &str,
+    probe: impl Fn(&str) -> bool,
+) -> Result<MicaDomainInfo, (&'static str, String)> {
+    {
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.domains.get(domain_id).is_none() {
+            return Err((
+                err_code::BAD_TARGET,
+                format!("unknown domain `{domain_id}`"),
+            ));
+        }
+    }
+    let has_remote_mux = probe(distro);
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    // The reconnect request raced a registry change; re-validate.
+    if guard.domains.get(domain_id).is_none() {
+        return Err((
+            err_code::BAD_TARGET,
+            format!("unknown domain `{domain_id}`"),
+        ));
+    }
+    let info = crate::domain::wsl_distro_domain_info(distro, has_remote_mux);
+    guard.domains.register(info.clone());
+    let affected_pane_ids: Vec<u64> = guard
+        .panes
+        .iter()
+        .filter(|(_, p)| p.domain_id == domain_id)
+        .map(|(&id, _)| id)
+        .collect();
+    for pane in guard.panes.values_mut() {
+        if pane.domain_id == domain_id {
+            pane.domain_state = MicaDomainState::Connected;
+        }
+    }
+    guard.emit(
+        "domain_state_changed",
+        serde_json::json!({
+            "domain_id": domain_id,
+            "state": "connected",
+            "affected_pane_ids": affected_pane_ids,
+        }),
+    );
+    Ok(info)
 }
 
 fn handle_pane_list(req: RpcRequest, state: &Arc<Mutex<ServerState>>) -> RpcResponse {
@@ -2529,10 +2848,11 @@ fn handle_pane_spawn(
         rows,
         replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
         screen_rev: 1,
+        out_seq: 0,
         backend,
     };
 
-    let info = {
+    let (info, orphan_child) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         insert_pane_and_announce(
             &mut guard,
@@ -2551,6 +2871,10 @@ fn handle_pane_spawn(
             "mica-mux is shutting down; pane spawn refused",
         );
     };
+    // L6/F5-13: registry write on the RPC thread, outside the global lock.
+    if let Some(child_pid) = orphan_child {
+        crate::orphan::track_child(child_pid);
+    }
 
     spawn_pty_reader_thread(pane_id, reader, Arc::clone(state));
 
@@ -2559,22 +2883,27 @@ fn handle_pane_spawn(
 
 /// Insert a fully built pane, emit `pane_created`, and attach the GUI when the
 /// spawn mode asks for it (shared by local / WSL / ssh_raw / ssh_mux spawns).
-/// Returns `None` (and retires the pane) when the server began shutting down
-/// between the spawn's request gate and this insertion (F5-02 TOCTOU) — the
-/// pane must never land in an already-cleared map as an unkillable orphan.
+/// Returns `(None, _)` (and retires the pane) when the server began shutting
+/// down between the spawn's request gate and this insertion (F5-02 TOCTOU) —
+/// the pane must never land in an already-cleared map as an unkillable orphan.
+/// The second element is the orphan-registry child identity (L6/F5-13): the
+/// caller must run `orphan::track_child` for it **after releasing the state
+/// lock** — the registry write does file + cross-process-mutex IO and must
+/// never run under the global lock.
 fn insert_pane_and_announce(
     guard: &mut ServerState,
     mut pane: ManagedPane,
     mode: SpawnMode,
     split_from: Option<u64>,
     direction: Option<mica_core::ipc::SplitDirection>,
-) -> Option<MicaPaneInfo> {
-    // F5-13: local children are registered with the orphan registry so a
-    // daemon crash can never silently orphan them.
-    let orphan_child = pane.backend.child_pid();
+) -> (Option<MicaPaneInfo>, Option<u32>) {
+    // F5-13/L6: local + relay children are registered with the orphan
+    // registry so a daemon crash can never silently orphan them (registry
+    // write happens at the call site, outside the lock).
+    let orphan_child = pane.backend.orphan_child_pid();
     if guard.shutting_down {
         retire_pane(pane);
-        return None;
+        return (None, None);
     }
     let attach_to_gui = mode != SpawnMode::Headless && !guard.gui_clients.is_empty();
     let mut owner = pane.window_id;
@@ -2590,9 +2919,6 @@ fn insert_pane_and_announce(
     guard.panes.insert(pane.id, pane);
     guard.update_idle_tracker();
     guard.emit("pane_created", serde_json::json!({ "pane": info }));
-    if let Some(child_pid) = orphan_child {
-        crate::orphan::track_child(child_pid);
-    }
     if attach_to_gui {
         guard.route_gui_msg(
             owner,
@@ -2604,7 +2930,7 @@ fn insert_pane_and_announce(
             },
         );
     }
-    Some(info)
+    (Some(info), orphan_child)
 }
 
 // ---------------------------------------------------------------------------
@@ -3586,13 +3912,16 @@ fn handle_remote_mux_msg(
         }
         MuxToGui::PaneReplay {
             pane_id: rid,
+            seq: _,
             bytes,
         } => {
             if let Some(lid) = mapped_local(guard, rid) {
                 // Clean-slate replay: reset the Surface so the fresh VT stream
                 // cannot double-echo pre-drop state. Mapped panes are always
                 // `RemoteMux` (tunnel `try_send`), so reply writes cannot block
-                // even though the guard is held here.
+                // even though the guard is held here. The remote frame's seq
+                // is ignored — the local mirror stamps its own counter when
+                // `feed_pane_output_chunk` re-emits to local GUI clients.
                 if let Some((writer, replies)) = feed_pane_output_chunk(guard, lid, &bytes, true) {
                     for reply in replies {
                         let _ = writer.write_bytes(reply.as_bytes());
@@ -3602,6 +3931,7 @@ fn handle_remote_mux_msg(
         }
         MuxToGui::PaneOutput {
             pane_id: rid,
+            seq: _,
             bytes,
         } => {
             if let Some(lid) = mapped_local(guard, rid) {
@@ -3824,12 +4154,13 @@ fn spawn_remote_mux_pane(
         rows,
         replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
         screen_rev: 1,
+        out_seq: 0,
         backend: PaneBackend::RemoteMux {
             remote_pane_id,
             cmd_tx: cmd_tx.clone(),
         },
     };
-    let info = {
+    let (info, orphan_child) = {
         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(rt) = guard.ssh_runtimes.get_mut(domain_id) {
             rt.remote_to_local.insert(remote_pane_id, pane_id);
@@ -3852,6 +4183,12 @@ fn spawn_remote_mux_pane(
             "mica-mux is shutting down; remote pane spawn refused",
         );
     };
+    // L6/F5-13: `RemoteMux` mirrors have no local child (`orphan_child` is
+    // always `None` here); the call is kept for symmetry with the other
+    // insertion sites. Registry write stays outside the global lock.
+    if let Some(child_pid) = orphan_child {
+        crate::orphan::track_child(child_pid);
+    }
     RpcResponse::ok(req_id, serde_json::to_value(info).unwrap_or_default())
 }
 
@@ -4020,6 +4357,11 @@ fn feed_pane_output_chunk(
     // pane 的可变借用到此为止;后续 route_gui_msg/emit 只用预取的局部值。
     let pane_progress = pane.progress;
     let pane_window = pane.window_id;
+    // F11-01/L5: stamp this chunk with the pane's next monotone sequence
+    // value (replay chunks share the counter; replays are resync boundaries
+    // on the app side, so a fresh value keeps the stream strictly monotone).
+    pane.out_seq = pane.out_seq.wrapping_add(1);
+    let out_seq = pane.out_seq;
 
     if !guard.gui_clients.is_empty() {
         if replay {
@@ -4027,6 +4369,7 @@ fn feed_pane_output_chunk(
                 pane_window,
                 MuxToGui::PaneReplay {
                     pane_id,
+                    seq: out_seq,
                     bytes: chunk.to_vec(),
                 },
             );
@@ -4035,6 +4378,7 @@ fn feed_pane_output_chunk(
                 pane_window,
                 MuxToGui::PaneOutput {
                     pane_id,
+                    seq: out_seq,
                     bytes: chunk.to_vec(),
                 },
             );
@@ -4854,6 +5198,7 @@ mod tests {
             rows: 10,
             replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
             screen_rev: 1,
+            out_seq: 0,
             backend: PaneBackend::Local {
                 writer: writer.clone(),
                 session,
@@ -4902,6 +5247,234 @@ mod tests {
         };
         // 锁已释放;写端仍然有效。
         assert!(handle.write_bytes(b"echo hi\r").is_ok());
+    }
+
+    // ---- F11-01/L5:输出 seq 盖章 + GUI 通道丢弃记账 ----
+
+    /// 每帧输出(含重放)携带 per-pane 严格递增 seq;重放帧以 PaneReplay
+    /// 变体送达且 seq 延续同一计数器(app 侧缺口检测的锚点契约)。
+    #[test]
+    fn pane_output_frames_carry_monotone_seq_and_replays_continue_it() {
+        let state = bare_state();
+        let (pane_id, _writer) = spawn_local_test_pane(&state);
+        let (tx, rx) = mpsc::sync_channel::<MuxToGui>(64);
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .gui_clients
+                .insert(1, GuiClientState { window_id: 5, tx });
+            let _ = feed_pane_output_chunk(&mut guard, pane_id, b"one", false);
+            let _ = feed_pane_output_chunk(&mut guard, pane_id, b"two", false);
+            let _ = feed_pane_output_chunk(&mut guard, pane_id, b"three", true);
+        }
+        let mut stamped: Vec<(bool, u64)> = Vec::new();
+        for _ in 0..3 {
+            match rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("routed frame")
+            {
+                MuxToGui::PaneOutput { seq, .. } => stamped.push((false, seq)),
+                MuxToGui::PaneReplay { seq, .. } => stamped.push((true, seq)),
+                other => panic!("unexpected frame: {other:?}"),
+            }
+        }
+        assert_eq!(
+            stamped,
+            vec![(false, 1), (false, 2), (true, 3)],
+            "seq 必须 per-pane 严格递增且重放延续同一计数器"
+        );
+    }
+
+    /// GUI 出站队列满 → try_send 丢弃必须记账并标记 pane desynced;
+    /// 随后一次成功送达的重放(replay)清除该标记(下次 attach/transfer
+    /// 重放覆盖语义)。
+    #[test]
+    fn gui_channel_overflow_marks_pane_desynced_and_replay_clears_it() {
+        let state = bare_state();
+        let (pane_id, _writer) = spawn_local_test_pane(&state);
+        // rendezvous 通道(容量 0)且无等待接收方 → try_send 必败。
+        let (tx, _rx) = mpsc::sync_channel::<MuxToGui>(0);
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .gui_clients
+                .insert(1, GuiClientState { window_id: 5, tx });
+            let _ = feed_pane_output_chunk(&mut guard, pane_id, b"dropped", false);
+            let stats = guard.gui_drops.lock().unwrap_or_else(|e| e.into_inner());
+            assert_eq!(stats.dropped, 1, "丢弃必须计数");
+            assert!(
+                stats.desynced.contains(&pane_id),
+                "输出丢弃必须标记 pane desynced"
+            );
+        }
+        // 换上有空间的通道,成功重放清除标记。
+        let (tx2, rx2) = mpsc::sync_channel::<MuxToGui>(64);
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.gui_clients.get_mut(&1).unwrap().tx = tx2;
+            let _ = feed_pane_output_chunk(&mut guard, pane_id, b"replayed", true);
+        }
+        let frame = rx2
+            .recv_timeout(Duration::from_secs(2))
+            .expect("replay frame");
+        assert!(matches!(frame, MuxToGui::PaneReplay { seq: 2, .. }));
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        let stats = guard.gui_drops.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(stats.desynced.is_empty(), "送达的重放清除 desynced 标记");
+    }
+
+    // ---- L6/F5-13:孤儿注册身份覆盖隧道中继 ----
+
+    /// `orphan_child_pid`(注册身份)覆盖 TunneledPty 的宿主侧中继
+    /// (`wsl.exe`/`ssh -tt`),而 `child_pid`(pane info 暴露面)对 WSL
+    /// pane 保持 None(PID 命名空间隔离);`RemoteMux` 无本地子进程。
+    #[test]
+    fn orphan_registry_identity_covers_tunneled_relays() {
+        let (s1, _r1) =
+            PtySession::spawn(default_shell_command(), 40, 10).expect("spawn local pty");
+        let (s2, _r2) =
+            PtySession::spawn(default_shell_command(), 40, 10).expect("spawn relay pty");
+        let local_pid = s1.child_pid();
+        let relay_pid = s2.child_pid();
+        let local = PaneBackend::Local {
+            writer: s1.writer_handle(),
+            session: s1,
+        };
+        let tunneled = PaneBackend::TunneledPty {
+            domain_id: "wsl:probe-test".into(),
+            writer: s2.writer_handle(),
+            session: s2,
+        };
+        let (cmd_tx, _rx) = mpsc::sync_channel::<TunnelFrame>(1);
+        let remote = PaneBackend::RemoteMux {
+            remote_pane_id: 1,
+            cmd_tx,
+        };
+        assert_eq!(local.orphan_child_pid(), local_pid);
+        assert_eq!(
+            tunneled.orphan_child_pid(),
+            relay_pid,
+            "WSL/ssh 中继是宿主侧子进程,必须入注册表"
+        );
+        assert!(
+            tunneled.child_pid().is_none(),
+            "pane info 暴露面保持 PID 隔离"
+        );
+        assert!(remote.orphan_child_pid().is_none());
+    }
+
+    // ---- L7/F6-03:WSL 发现后台化 + reconnect 重探测 ----
+
+    /// 后台发现的结果落注册表(域可 `pane.spawn`/`domain.list` 察觉)。
+    #[test]
+    fn wsl_discovery_registers_domains_from_background_results() {
+        let state = bare_state();
+        let stop = Arc::new(AtomicBool::new(false));
+        spawn_wsl_discovery(Arc::clone(&state), Arc::clone(&stop), || {
+            vec![("fake-distro".into(), true)]
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            let found = {
+                let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard
+                    .domains
+                    .get("wsl:fake-distro")
+                    .map(|d| (d.state, d.capabilities.lossless_reconnect))
+            };
+            if found == Some((MicaDomainState::Connected, true)) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "background discovery result never landed"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// `domain.reconnect` 对 WSL 域重跑 probe 并如实重建描述符(probe=true
+    /// 升级 lossless_reconnect,false 降级);未注册域 → bad_target(先于
+    /// 任何 wsl.exe 调用)。
+    #[test]
+    fn wsl_domain_reconnect_reruns_probe_and_updates_capabilities() {
+        let state = bare_state();
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .domains
+                .register(crate::domain::wsl_distro_domain_info("probe-me", false));
+        }
+        let info = reconnect_wsl_domain(&state, "wsl:probe-me", "probe-me", |_| true)
+            .expect("reconnect ok");
+        assert!(info.capabilities.lossless_reconnect);
+        assert!(info.capabilities.process_inspect);
+        {
+            let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            assert!(
+                guard
+                    .domains
+                    .get("wsl:probe-me")
+                    .is_some_and(|d| d.capabilities.lossless_reconnect),
+                "registry updated from probe result"
+            );
+        }
+        let info2 = reconnect_wsl_domain(&state, "wsl:probe-me", "probe-me", |_| false)
+            .expect("reconnect ok 2");
+        assert!(!info2.capabilities.lossless_reconnect, "probe=false 降级");
+        let err = reconnect_wsl_domain(&state, "wsl:absent", "absent", |_| true)
+            .expect_err("unregistered domain must fail");
+        assert_eq!(err.0, err_code::BAD_TARGET);
+    }
+
+    // ---- L4/F5-06:enforced 门禁对非 hello RPC 拒绝 ----
+
+    /// `auth_enforced=true` 时,未授权客户端的非 hello RPC 一律拒
+    /// (`unauthorized`);默认宽松(框架 inert)不拦。
+    #[test]
+    fn enforced_auth_refuses_non_hello_rpcs_from_unauthorized_clients() {
+        let state = bare_state();
+        let (tx, _rx) = mpsc::sync_channel::<String>(8);
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.auth_enforced = true;
+            guard.clients.insert(
+                9,
+                ClientState {
+                    tx: tx.clone(),
+                    hello_done: false,
+                    authorized: false,
+                    suppress_native_toast: false,
+                    subscribed_events: HashSet::new(),
+                    screen_subs: HashMap::new(),
+                },
+            );
+        }
+        let stop = Arc::new(AtomicBool::new(false));
+        let next = Arc::new(AtomicU64::new(1));
+        let req = RpcRequest {
+            id: 1,
+            method: "pane.list".into(),
+            params: serde_json::json!({}),
+        };
+        let resp = handle_request(9, req, &state, &stop, &next, &tx);
+        assert!(!resp.ok, "enforced 模式未授权非 hello RPC 必拒");
+        assert_eq!(
+            resp.error.as_ref().map(|e| e.code.as_str()),
+            Some(err_code::UNAUTHORIZED)
+        );
+        // 宽松默认:同一客户端放行。
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.auth_enforced = false;
+        }
+        let req2 = RpcRequest {
+            id: 2,
+            method: "pane.list".into(),
+            params: serde_json::json!({}),
+        };
+        let resp2 = handle_request(9, req2, &state, &stop, &next, &tx);
+        assert!(resp2.ok, "lenient 默认放行(兼容既有客户端)");
     }
 
     /// T6:GUI spawn 域路由——`None` → local;未注册域 → SpawnError 而非
@@ -4976,6 +5549,53 @@ mod tests {
         };
         let replaced = merge_window_snapshot(Some(merged), Some(501), legacy.clone());
         assert_eq!(replaced, legacy);
+    }
+
+    /// R11 自审补测:SaveLayout 单条目落盘前 re-key 到服务端仲裁 id——
+    /// 客户端自报旧 id(999)的条目必须归并到 sender(501)名下,持久层
+    /// 不再按旧 id 建条目(两个被重映射进程互相覆盖的根因)。
+    #[test]
+    fn merge_rekeys_single_window_entry_to_server_assigned_id() {
+        let incoming = SessionSnapshot {
+            version: snapshot::SNAPSHOT_VERSION,
+            saved_at_ms: 1,
+            active_tab: 0,
+            tabs: Vec::new(),
+            windows: vec![snapshot::WindowSnapshot {
+                window_id: 999,
+                active_tab: 0,
+                tabs: vec![snapshot::TabSnapshot {
+                    title: "remapped".into(),
+                    color: None,
+                    active_pane_id: 1,
+                    layout: mica_core::layout::TabLayout::leaf(1),
+                    panes: vec![],
+                }],
+            }],
+        };
+        let merged = merge_window_snapshot(None, Some(501), incoming);
+        assert_eq!(merged.windows.len(), 1);
+        assert_eq!(merged.windows[0].window_id, 501);
+        assert_eq!(merged.windows[0].tabs[0].title, "remapped");
+        assert!(
+            !merged.windows.iter().any(|w| w.window_id == 999),
+            "客户端自报旧 id 不得在持久层建条目"
+        );
+    }
+
+    /// R8 自审补测:mux 侧 bracketed-paste 包裹点消毒的字节级契约——
+    /// 剔除 ESC/C0/DEL、保留 \t\n\r 与 ≥0x80(UTF-8 continuation 不可破坏)。
+    #[test]
+    fn sanitize_bracketed_payload_strips_esc_keeps_utf8_and_semantic_ws() {
+        let payload = b"ok\ttext\nkeep\r\x1b[201~evil\x7f\xc3\xa9\xe4\xb8\xad".to_vec();
+        let safe = sanitize_bracketed_payload(&payload);
+        assert_eq!(
+            safe,
+            b"ok\ttext\nkeep\r[201~evil\xc3\xa9\xe4\xb8\xad".to_vec(),
+            "ESC/DEL 剔除、语义空白保留、UTF-8 多字节原样"
+        );
+        // 注入链根因封死:消毒后载荷不再含 ESC,无法提前终结 200~ 包裹。
+        assert!(!safe.contains(&0x1b));
     }
 
     #[test]
@@ -5101,13 +5721,16 @@ mod tests {
             rows: 10,
             replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
             screen_rev: 1,
+            out_seq: 0,
             backend: PaneBackend::Local { writer, session },
         };
         {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutting_down = true;
-            let info = insert_pane_and_announce(&mut guard, pane, SpawnMode::Headless, None, None);
+            let (info, orphan_child) =
+                insert_pane_and_announce(&mut guard, pane, SpawnMode::Headless, None, None);
             assert!(info.is_none(), "insert must refuse once shutting down");
+            assert!(orphan_child.is_none(), "refused pane yields no registry id");
             assert!(
                 guard.panes.is_empty(),
                 "refused pane must never land in the (cleared) map"
@@ -5409,6 +6032,7 @@ mod tests {
             rows: 10,
             replay: RawOutputRing::new(PANE_REPLAY_RING_BYTES),
             screen_rev: 1,
+            out_seq: 0,
             backend: PaneBackend::Local {
                 writer: session.writer_handle(),
                 session,

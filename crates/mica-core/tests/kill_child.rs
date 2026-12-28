@@ -55,7 +55,7 @@ fn kill_child_terminates_and_reaps() {
 
 /// F4-03 回归:detached/独立控制台的孙进程此前不在任何回收覆盖内
 /// (TerminateProcess 只杀直接子,孤儿注册表只记 child_pid)。
-/// spawn 即挂入的 Job Object(KILL_ON_JOB_CLOSE)让 kill_child 的
+/// spawn 即挂入的 Job Object(仅成员关系,R3 终审去 KILL_ON_JOB_CLOSE)让 kill_child 的
 /// TerminateJobObject 把它一并收割。
 #[test]
 fn kill_child_kills_detached_grandchild() {

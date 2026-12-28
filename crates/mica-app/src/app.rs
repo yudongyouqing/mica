@@ -808,6 +808,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let active = (wparam.0 & 0xffff) != 0;
             if active {
                 window_ipc::clear_active_attention();
+                // L13:窗口重新聚焦上报 mux pane 焦点(daemon 侧
+                // is_focused/is_active 依赖该信号)
+                tabs::report_active_pane_focus();
             }
             FOCUS_TARGET.with(|t| t.set(if active { 1.0 } else { 0.0 }));
             let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 5, 15, None);
@@ -1203,6 +1206,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                             }
                         }
                     });
+                    // L13:点击聚焦 mux pane 无条件上报焦点(去抖在内,
+                    // 借用已还为前提——report 内部要再借 TABS)
+                    tabs::report_active_pane_focus();
                     draw_frame();
                     return LRESULT(0);
                 }
@@ -1267,6 +1273,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             DBLCLK_SPAN_POS.with(|p| p.set(None));
             LAST_DRAG_SEL_PT.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
+            // L13:单击 pane 聚焦上报 mux 焦点(去抖在内,借用已还)
+            tabs::report_active_pane_focus();
             draw_frame();
             LRESULT(0)
         }
@@ -1750,6 +1758,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             MOUSE_DOWN.with(|m| m.set(true));
             LAST_DRAG_SEL_PT.with(|p| p.set(None));
             let _ = SetCapture(hwnd);
+            // L13:三击/语义选择的 pane 聚焦同样上报 mux 焦点(去抖在内)
+            tabs::report_active_pane_focus();
             draw_frame();
             LRESULT(0)
         }
