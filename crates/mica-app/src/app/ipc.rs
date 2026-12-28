@@ -40,7 +40,10 @@ use windows::core::{HSTRING, PCWSTR};
 /// 单客户端读期限:半帧慢客户端最长占用服务这么久。
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 /// UI 应答期限:入队后 UI 未在此期限内回话,回 timeout(不承诺执行)。
-const REPLY_DEADLINE: Duration = Duration::from_secs(3);
+/// 8s(2026-12-28 CI 实测后放宽,原 3s):new-window 的完整链路含窗口
+/// bootstrap + GPU 初始化 + ready 等待——CI 低配 runner 上 3s 内
+/// 常态超限误报 timeout(本地隔离跑恒绿);CLI 卡 8s 才报错比误报好。
+const REPLY_DEADLINE: Duration = Duration::from_secs(8);
 
 /// 管道名:按用户隔离(同机多用户互不干扰;单实例判定仍靠
 /// FILE_FLAG_FIRST_PIPE_INSTANCE 的排他性)。

@@ -1117,7 +1117,7 @@ fn last_window_close_exits_process() {
         let _ = PostMessageW(Some(ws[0]), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     assert!(
-        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(30)),
+        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(60)),
         "关最后窗口后 5s 内进程必须退出"
     );
 }
@@ -1157,7 +1157,7 @@ fn caption_close_destroys_window_keeps_process() {
         let _ = PostMessageW(Some(other), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     assert!(
-        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(30)),
+        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(60)),
         "关 B 后应退出"
     );
 }
@@ -1195,7 +1195,7 @@ fn ipc_survives_main_window_close() {
         let _ = PostMessageW(Some(other), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     assert!(
-        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(30)),
+        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(60)),
         "最后窗口关闭应退出"
     );
 }
@@ -1216,7 +1216,7 @@ fn rapid_close_both_windows_exits() {
         }
     }
     assert!(
-        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(30)),
+        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(60)),
         "快速连关后进程必须退出"
     );
 }
@@ -1323,7 +1323,7 @@ fn exit_leaves_no_running_session_records_for_own_pid() {
         let _ = PostMessageW(Some(ws[0]), WM_CLOSE, WPARAM(0), LPARAM(0));
     }
     assert!(
-        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(30)),
+        wait_exit_or_dump(&mut app.0, Duration::from_secs(5), Duration::from_secs(60)),
         "关最后窗口后进程必须退出"
     );
 
