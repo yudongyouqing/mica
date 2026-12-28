@@ -2611,6 +2611,13 @@ mod tests {
         assert_eq!(pretty_title(r"C:\Windows\system32\cmd.exe"), "cmd");
         assert_eq!(pretty_title("nvim"), "nvim");
         assert_eq!(pretty_title("user@host: ~/mica"), "user@host: ~/mica");
+        // bundled ConPTY 的 conhost 会把 title 设为完整命令行
+        // (2026-12-28 实测):首 token 可执行形态 → basename 去扩展。
+        assert_eq!(pretty_title("cmd.exe /Q /K"), "cmd");
+        assert_eq!(
+            pretty_title(r"C:\Program Files\PowerShell\7\pwsh.exe -NoLogo"),
+            "pwsh"
+        );
     }
 
     /// #58 端到端检测回归网(2026-10-22 用户实报不能跳转,检测层定责)

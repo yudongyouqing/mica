@@ -717,15 +717,25 @@ pub(super) fn tab_title_safe(tab: &TabState) -> String {
 /// shell 集成会发 user@host:cwd 这类好标题);Windows shell 常发裸 exe
 /// 路径(PowerShell 默认),取 basename 去扩展——与 Ghostty direct
 /// command 取 argv[0] 同一意图:标题=正在跑的程序名。
+/// 命令行形态(bundled ConPTY 的 conhost 会把 title 设为完整命令行,
+/// 如 "cmd.exe /Q /K"):按**首 token**判定可执行形态再取 basename,
+/// 否则 "/Q" 的斜杠会把 basename 切到参数上。
 pub(super) fn pretty_title(raw: &str) -> String {
     let t = raw.trim();
-    let base = t.rsplit(['\\', '/']).next().unwrap_or(t);
-    let lower = base.to_ascii_lowercase();
-    if lower.ends_with(".exe") || lower.ends_with(".cmd") || lower.ends_with(".bat") {
+    let lower = t.to_ascii_lowercase();
+    let cut = [".exe", ".cmd", ".bat"]
+        .iter()
+        .filter_map(|ext| lower.find(ext))
+        .min();
+    match cut {
         // 扩展名固定 4 个 ASCII 字节,按字节切片兼容大写 .EXE/.CMD/.BAT
-        return base[..base.len() - 4].to_string();
+        Some(idx) if idx + 4 <= t.len() => {
+            let exe = &t[..idx + 4];
+            let base = exe.rsplit(['\\', '/']).next().unwrap_or(exe);
+            base[..base.len() - 4].to_string()
+        }
+        _ => t.to_string(),
     }
-    t.to_string()
 }
 
 #[cfg(test)]
