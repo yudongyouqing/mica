@@ -24,16 +24,59 @@ pub const PANE_REPLAY_RING_BYTES: usize = 512 * 1024;
 /// output/replay frame tags (`TAG_M2G_OUTPUT_SEQ` / `TAG_M2G_REPLAY_SEQ`):
 /// server.rs stamps a per-pane monotone `seq` on every `PaneOutput` /
 /// `PaneReplay` and the app detects gaps (dropped frames) to trigger its
-/// `TransferPane`-to-self resync. Compatibility rules (both directions):
-/// - new daemon → old app: an old `read_mux_to_gui` that predates the seq
-///   tags cannot decode them — but the daemon only emits seq frames when it
-///   has a real seq (`seq != 0`); frames without one stay on the legacy
-///   tags. In-repo daemon and app ship in lockstep, so the only mixed
-///   deployment is a new daemon against a stale external reader.
+/// `TransferPane`-to-self resync.
+///
+/// Capability handshake (8.6 residual #1, removes the release-lockstep
+/// constraint): every `GuiToMux::Hello` carries `proto`, the maximum channel
+/// version the client speaks. New clients (in-repo app) send
+/// `GUI_CHANNEL_VERSION`; older binaries omit the field and decode as
+/// `proto = 0` (`serde(default)`). The daemon records the negotiated value
+/// per connection (`GuiClientState::proto`) and speaks the
+/// `min(proto, GUI_CHANNEL_VERSION)` dialect: clients below v2 get
+/// output/replay frames rewritten to `seq = 0`, which `write_mux_to_gui`
+/// encodes on the legacy plain tags an old reader can decode. The daemon
+/// keeps stamping and maintaining the per-pane counters either way — only
+/// the wire encoding differs. Compatibility rules (both directions):
+/// - new daemon → old app: old hellos negotiate the legacy dialect, so
+///   every frame rides a tag the old `read_mux_to_gui` understands. A new
+///   daemon is therefore fully attachable by an old released binary — no
+///   lockstep required (mixed v1/v2 clients on one daemon each get their
+///   own dialect).
 /// - old daemon → new app: legacy plain tags decode with `seq = 0`, and the
 ///   app-side gap detector treats `seq == 0` as "no sequence information"
 ///   (never triggers gap detection).
 pub const GUI_CHANNEL_VERSION: u32 = 2;
+
+/// Whether a client that negotiated `proto` understands the v2 seq-bearing
+/// output/replay tags. `Hello.proto` is a *maximum*-version declaration, so
+/// any `proto >= GUI_CHANNEL_VERSION` client must tolerate the v2 dialect;
+/// `0` (field absent — pre-handshake binaries) and any lower value get the
+/// legacy plain tags. See [`GUI_CHANNEL_VERSION`].
+pub fn proto_supports_seq(proto: u32) -> bool {
+    proto >= GUI_CHANNEL_VERSION
+}
+
+/// Rewrite an outbound frame for a client that did NOT negotiate the v2 seq
+/// channel ([`proto_supports_seq`] == false): output/replay frames are
+/// re-stamped with `seq = 0`, which is exactly the "no sequence information"
+/// encoding on the legacy plain tags. Non-output frames pass through
+/// unchanged. The daemon-side per-pane counters keep advancing regardless —
+/// this only changes what goes on the wire, never the bookkeeping.
+pub fn strip_seq_for_legacy_client(msg: &MuxToGui) -> MuxToGui {
+    match msg {
+        MuxToGui::PaneOutput { pane_id, bytes, .. } => MuxToGui::PaneOutput {
+            pane_id: *pane_id,
+            seq: 0,
+            bytes: bytes.clone(),
+        },
+        MuxToGui::PaneReplay { pane_id, bytes, .. } => MuxToGui::PaneReplay {
+            pane_id: *pane_id,
+            seq: 0,
+            bytes: bytes.clone(),
+        },
+        other => other.clone(),
+    }
+}
 
 /// Daemon-side grid clamp lower bound for cols (F11-02). server.rs clamps
 /// every `PaneResize` / `SpawnPane` to `10..=GRID_COLS_MAX`; the app must
@@ -145,12 +188,20 @@ pub enum GuiToMux {
     /// behavior for single-window / first attach.
     /// `token` (F5-06) authenticates against the daemon's session token;
     /// `None` is accepted while the daemon runs in the lenient default mode.
+    /// `proto` (8.6 residual #1) is the seq-capability handshake: the
+    /// maximum GUI channel version the client speaks. New clients send
+    /// [`GUI_CHANNEL_VERSION`]; older binaries omit the field and decode as
+    /// `0`, which keeps them on the legacy output/replay tags (the daemon
+    /// maintains its per-pane counters either way — only the wire encoding
+    /// differs). This is what removes the daemon/app release-lockstep
+    /// constraint: an old released binary can attach a new daemon.
     Hello {
         window_id: u64,
         focus_pane_id: Option<u64>,
         create_window: bool,
         #[allow(dead_code)]
         token: Option<String>,
+        proto: u32,
     },
     /// High-frequency keyboard/paste bytes to write directly to a pane's PTY.
     PaneInput { pane_id: u64, bytes: Vec<u8> },
@@ -429,6 +480,10 @@ struct HelloWire {
     /// F5-06 session token; older clients omit it (`None` = lenient default).
     #[serde(default)]
     token: Option<String>,
+    /// 8.6 residual #1 seq-capability handshake; older clients omit it
+    /// (`0` = legacy output/replay tags). See [`GUI_CHANNEL_VERSION`].
+    #[serde(default)]
+    proto: u32,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -476,12 +531,14 @@ pub fn write_gui_to_mux<W: Write>(w: &mut W, msg: &GuiToMux) -> io::Result<()> {
             focus_pane_id,
             create_window,
             token,
+            proto,
         } => {
             let p = to_json_bytes(&HelloWire {
                 window_id: *window_id,
                 focus_pane_id: *focus_pane_id,
                 create_window: *create_window,
                 token: token.clone(),
+                proto: *proto,
             })?;
             write_raw_frame(w, TAG_G2M_HELLO, &p)
         }
@@ -536,6 +593,7 @@ pub fn read_gui_to_mux<R: Read>(r: &mut R) -> io::Result<Option<GuiToMux>> {
                 focus_pane_id: w.focus_pane_id,
                 create_window: w.create_window,
                 token: w.token,
+                proto: w.proto,
             }
         }
         TAG_G2M_INPUT => {
@@ -843,6 +901,7 @@ mod tests {
                 focus_pane_id: Some(42),
                 create_window: false,
                 token: None,
+                proto: GUI_CHANNEL_VERSION,
             },
         )
         .unwrap();
@@ -881,6 +940,7 @@ mod tests {
                 focus_pane_id: Some(42),
                 create_window: false,
                 token: None,
+                proto: GUI_CHANNEL_VERSION,
             })
         ));
         assert!(matches!(
@@ -911,7 +971,7 @@ mod tests {
 
     /// Phase C:Hello 携带 create_window 往返;老客户端 Hello(无该字段)
     /// 解码兜 false —— 保留 attach-all 语义。F5-06:token 字段往返,老帧
-    /// 解码兜 None。
+    /// 解码兜 None。8.6 残余 #1:proto 字段往返,老帧解码兜 0。
     #[test]
     fn hello_create_window_roundtrips_and_legacy_decodes_false() {
         let mut wire = Vec::new();
@@ -922,6 +982,7 @@ mod tests {
                 focus_pane_id: None,
                 create_window: true,
                 token: Some("feedface".into()),
+                proto: GUI_CHANNEL_VERSION,
             },
         )
         .unwrap();
@@ -933,6 +994,7 @@ mod tests {
                 focus_pane_id: None,
                 create_window: true,
                 token: Some(t),
+                proto: GUI_CHANNEL_VERSION,
             }) if t == "feedface"
         ));
 
@@ -940,6 +1002,94 @@ mod tests {
         let w: HelloWire = serde_json::from_slice(legacy).expect("legacy HelloWire");
         assert!(!w.create_window);
         assert_eq!(w.token, None, "legacy frames carry no token");
+        assert_eq!(w.proto, 0, "legacy frames carry no proto (legacy dialect)");
+    }
+
+    /// 8.6 残余 #1:seq 能力握手。proto=2 的 hello 往返保留;无 proto 的
+    /// 旧发布二进制 hello 解码为 proto=0 且 `proto_supports_seq` 判 false;
+    /// 未来客户端声明更高版本仍视为 v2 兼容(max-version 语义)。
+    #[test]
+    fn hello_proto_handshake_negotiates_and_legacy_decodes_zero() {
+        // New client: explicit proto roundtrips.
+        let mut wire = Vec::new();
+        write_gui_to_mux(
+            &mut wire,
+            &GuiToMux::Hello {
+                window_id: 1,
+                focus_pane_id: None,
+                create_window: false,
+                token: None,
+                proto: 2,
+            },
+        )
+        .unwrap();
+        let mut cur = Cursor::new(wire);
+        assert!(matches!(
+            read_gui_to_mux(&mut cur).unwrap(),
+            Some(GuiToMux::Hello { proto: 2, .. })
+        ));
+
+        // Old released binary: hello JSON without `proto` decodes as 0.
+        let legacy = br#"{"window_id":9,"focus_pane_id":null,"create_window":false,"token":null}"#;
+        let w: HelloWire = serde_json::from_slice(legacy).expect("legacy HelloWire");
+        assert_eq!(w.proto, 0);
+        assert!(
+            !proto_supports_seq(w.proto),
+            "legacy hello gets the legacy dialect"
+        );
+        assert!(proto_supports_seq(2));
+        assert!(
+            proto_supports_seq(3),
+            "proto is a max-version declaration: higher is still v2-capable"
+        );
+    }
+
+    /// 8.6 残余 #1:同一 daemon 混连新旧客户端各得其所——legacy 视图的
+    /// 输出/重放帧(seq 归零)编到 legacy tag(v2 保留 tag 对旧 reader 是
+    /// hard break),proto>=2 客户端的帧编到 v2 seq tag;计数器不受影响
+    /// (归零只改 wire 编码,不改 daemon 记账)。
+    #[test]
+    fn seq_frames_for_legacy_clients_stay_on_legacy_tags() {
+        let out = MuxToGui::PaneOutput {
+            pane_id: 9,
+            seq: 3,
+            bytes: b"live".to_vec(),
+        };
+        let replay = MuxToGui::PaneReplay {
+            pane_id: 9,
+            seq: 4,
+            bytes: b"hist".to_vec(),
+        };
+
+        // Legacy dialect: seq rewritten to 0 → encode picks the plain tags.
+        let mut wire = Vec::new();
+        write_mux_to_gui(&mut wire, &strip_seq_for_legacy_client(&out)).unwrap();
+        write_mux_to_gui(&mut wire, &strip_seq_for_legacy_client(&replay)).unwrap();
+        let mut cur = Cursor::new(wire);
+        let (tag, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(tag, TAG_M2G_OUTPUT, "legacy client output must ride 0x12");
+        let (pane_id, bytes) = decode_pane_bytes(payload).unwrap();
+        assert_eq!((pane_id, bytes), (9, b"live".to_vec()));
+        let (tag, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(tag, TAG_M2G_REPLAY, "legacy client replay must ride 0x11");
+        let (pane_id, bytes) = decode_pane_bytes(payload).unwrap();
+        assert_eq!((pane_id, bytes), (9, b"hist".to_vec()));
+
+        // v2 dialect: untouched frames keep riding the seq tags.
+        let mut wire = Vec::new();
+        write_mux_to_gui(&mut wire, &out).unwrap();
+        write_mux_to_gui(&mut wire, &replay).unwrap();
+        let mut cur = Cursor::new(wire);
+        let (tag, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(tag, TAG_M2G_OUTPUT_SEQ);
+        assert_eq!(decode_pane_seq_payload(&payload).unwrap().1, 3);
+        let (tag, payload) = read_raw_frame(&mut cur).unwrap().unwrap();
+        assert_eq!(tag, TAG_M2G_REPLAY_SEQ);
+        assert_eq!(decode_pane_seq_payload(&payload).unwrap().1, 4);
+
+        // Non-output frames pass through the legacy rewrite unchanged.
+        let shutdown = strip_seq_for_legacy_client(&MuxToGui::ServerShutdown);
+        assert!(matches!(shutdown, MuxToGui::ServerShutdown));
     }
 
     #[test]

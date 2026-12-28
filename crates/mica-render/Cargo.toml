@@ -16,9 +16,17 @@ unicode-width = { workspace = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-numerics = { workspace = true }
+# L10 系统回退正解(IDWriteFontFallback::MapCharacters):windows 0.62 的
+# `implement` 宏由 windows-core 无条件重导出(windows-implement 为非可选依赖),
+# **不存在** `implement` feature——无需也不能声明;`Win32_Globalization` 供
+# GetUserDefaultLocaleName(分析源 locale 取用户默认区域,退 en-US)。
+# windows-core 直接依赖:`implement` 宏展开的代码按 extern crate 路径引用
+# `windows_core::`,须在消费 crate 声明里可见(mica-mux 同款)。
 windows = { workspace = true, features = [
     "Win32_Graphics_DirectWrite",
+    "Win32_Globalization",
 ] }
+windows-core = { workspace = true }
 
 [dev-dependencies]
 pollster = { workspace = true }

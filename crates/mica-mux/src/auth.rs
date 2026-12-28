@@ -151,6 +151,15 @@ pub fn write_session_token(endpoint: &str) -> std::io::Result<String> {
     write_token_to(&token_path_for(endpoint))
 }
 
+/// Persist an already-generated token under `endpoint`'s file. The daemon
+/// mirrors the control-channel token under the GUI-channel endpoint this way
+/// (8.6 residual #2): token files are keyed by hashing the endpoint string,
+/// and the GUI endpoint is a different string, so clients key their lookup
+/// on the endpoint they connect to and both files must carry the same value.
+pub fn persist_session_token(endpoint: &str, token: &str) -> std::io::Result<()> {
+    write_token_value_to(&token_path_for(endpoint), token)
+}
+
 /// Read the persisted token for `endpoint`, if any.
 pub fn read_session_token(endpoint: &str) -> Option<String> {
     read_token_from(&token_path_for(endpoint))
@@ -158,6 +167,11 @@ pub fn read_session_token(endpoint: &str) -> Option<String> {
 
 fn write_token_to(path: &PathBuf) -> std::io::Result<String> {
     let token = random_token();
+    write_token_value_to(path, &token)?;
+    Ok(token)
+}
+
+fn write_token_value_to(path: &PathBuf, token: &str) -> std::io::Result<()> {
     // Guard against absurdly long tokens sneaking through as ctl lines.
     if token.len() > MAX_CTL_LINE_BYTES / 4 {
         return Err(std::io::Error::new(
@@ -171,7 +185,7 @@ fn write_token_to(path: &PathBuf) -> std::io::Result<String> {
     let mut f = open_private(path)?;
     f.write_all(token.as_bytes())?;
     f.flush()?;
-    Ok(token)
+    Ok(())
 }
 
 fn open_private(path: &PathBuf) -> std::io::Result<std::fs::File> {
@@ -225,6 +239,20 @@ mod tests {
         let tok = write_token_to(&path).expect("write token");
         assert_eq!(tok.len(), 32, "128-bit hex token");
         assert_eq!(read_token_from(&path).as_deref(), Some(tok.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 8.6 残余 #2:同一 token 值可镜像持久化到另一 endpoint 的文件
+    /// (ctl + gui 双文件),读回逐字节一致——GUI 客户端按自己连接的
+    /// endpoint 查 token 文件,双文件必须同值。
+    #[test]
+    fn persist_session_token_mirrors_exact_value_for_second_endpoint() {
+        let dir = std::env::temp_dir().join(format!("mica-auth-mirror-{}", std::process::id()));
+        let ctl = dir.join("ctl.token");
+        let gui = dir.join("gui.token");
+        let tok = write_token_to(&ctl).expect("generate ctl token");
+        write_token_value_to(&gui, &tok).expect("mirror token");
+        assert_eq!(read_token_from(&gui).as_deref(), Some(tok.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -16,8 +16,9 @@ use portable_pty::CommandBuilder;
 use crate::domain::ssh::{SshConfig, SshProbeOutcome, SshTransport, SystemSshTransport};
 use crate::domain::{DomainRegistry, wsl};
 use crate::gui_proto::{
-    AttachedPaneState, GuiSpawnRequest, GuiToMux, MuxToGui, PANE_REPLAY_RING_BYTES, RawOutputRing,
-    read_gui_to_mux, write_mux_to_gui,
+    AttachedPaneState, GUI_CHANNEL_VERSION, GuiSpawnRequest, GuiToMux, MuxToGui,
+    PANE_REPLAY_RING_BYTES, RawOutputRing, proto_supports_seq, read_gui_to_mux,
+    strip_seq_for_legacy_client, write_mux_to_gui,
 };
 use crate::protocol::{
     DomainReconnectParams, EVENT_RING_CAPACITY, EventsSubscribeParams, HelloParams,
@@ -576,7 +577,26 @@ impl EventLog {
 
 struct GuiClientState {
     window_id: u64,
+    /// 8.6 residual #1: seq-capability handshake negotiated by this
+    /// connection's `Hello.proto`. `>= GUI_CHANNEL_VERSION` clients receive
+    /// the v2 seq tags; older binaries (`0`) get every output/replay frame
+    /// rewritten to the legacy plain tags (`strip_seq_for_legacy_client`)
+    /// while the daemon-side per-pane counters keep advancing unchanged.
+    proto: u32,
     tx: mpsc::SyncSender<MuxToGui>,
+}
+
+/// 8.6 residual #1: encode `msg` in the dialect `proto` negotiated.
+/// Seq-capable clients get the frame verbatim; legacy clients get the
+/// seq-stripped view (legacy wire tags). All seq-bearing sends funnel
+/// through this: [`ServerState::gui_send`] and the hello attach-replay
+/// injection.
+fn frame_for_client_proto(msg: &MuxToGui, proto: u32) -> MuxToGui {
+    if proto_supports_seq(proto) {
+        msg.clone()
+    } else {
+        strip_seq_for_legacy_client(msg)
+    }
 }
 
 /// Shared SSH transport + tuning injected at startup (from `MuxConfig`).
@@ -750,7 +770,11 @@ impl ServerState {
     /// output stream marks the pane desynced (the app's seq-gap detection
     /// will request the ring-replay resync).
     fn gui_send(&self, gui: &GuiClientState, msg: &MuxToGui) -> bool {
-        if gui.tx.try_send(msg.clone()).is_ok() {
+        // 8.6 residual #1: encode in the client's negotiated dialect —
+        // seq-capable clients get the stamped frame, legacy clients the
+        // seq-stripped view (the pane counters are unaffected).
+        let frame = frame_for_client_proto(msg, gui.proto);
+        if gui.tx.try_send(frame).is_ok() {
             if gui_msg_is_output_stream(msg)
                 && let MuxToGui::PaneReplay { pane_id, .. } = msg
             {
@@ -1086,6 +1110,26 @@ pub fn start(config: MuxConfig) -> io::Result<RunningServer> {
     let mut listener = transport::bind(&config.endpoint, Arc::clone(&stop))?;
     let mut gui_listener = transport::bind(&gui_ep, Arc::clone(&stop))?;
     let auth_token = crate::auth::write_session_token(&config.endpoint).ok();
+    // 8.6 residual #2: clients key their token lookup on the endpoint they
+    // actually connect to, and the GUI endpoint is a different string than
+    // the control endpoint — mirror the same token under the GUI endpoint's
+    // file so `GuiClient::connect` finds it (until now GUI hellos silently
+    // attached no token, which only worked because the lenient default
+    // accepts tokenless hellos; enforced mode would reject every GUI client
+    // forever). Failure is fatal in enforced mode, a warning otherwise
+    // (lenient token-less hellos keep working).
+    if let Some(tok) = &auth_token
+        && crate::auth::persist_session_token(&gui_ep, tok).is_err()
+    {
+        if config.auth_enforced {
+            return Err(std::io::Error::other(
+                "auth enforced but the GUI-channel session token could not be persisted",
+            ));
+        }
+        eprintln!(
+            "[mica-mux] GUI-channel session token could not be persisted; GUI hellos run tokenless"
+        );
+    }
     if auth_token.is_none() {
         // L4 自审 P3 收口:enforced 模式下 token 持久化失败必须 fail-closed
         // ——静默降级为无鉴权(fail-open)与 enforced 语义矛盾。
@@ -1659,10 +1703,17 @@ fn spawn_gui_session(
                         focus_pane_id,
                         create_window,
                         token,
+                        proto,
                     } => {
                         let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                         // F5-06: session-token check (framework + lenient
                         // default; a supplied-but-wrong token always rejects).
+                        // 8.6 residual #2: this is a bare disconnect by
+                        // design (no error frame exists on this channel) —
+                        // clients treat "closed right after hello, no frame"
+                        // as a retryable stale-token signal (one re-read +
+                        // re-hello covers the bind→token-write microsecond
+                        // window).
                         if !guard.gui_hello_authorized(token.as_deref()) {
                             eprintln!(
                                 "[mica-mux] gui hello rejected: missing/invalid session token"
@@ -1679,6 +1730,7 @@ fn spawn_gui_session(
                             gui_id,
                             GuiClientState {
                                 window_id: assigned,
+                                proto,
                                 tx: tx.clone(),
                             },
                         );
@@ -1777,14 +1829,15 @@ fn spawn_gui_session(
                         let mut dropped_replays: Vec<u64> = Vec::new();
                         let snapshot_ok = tx.try_send(snapshot_msg).is_ok();
                         for (pane_id, seq, bytes) in replays {
-                            if tx
-                                .try_send(MuxToGui::PaneReplay {
-                                    pane_id,
-                                    seq,
-                                    bytes,
-                                })
-                                .is_err()
-                            {
+                            // 8.6 residual #1: the attach replay rides the
+                            // hello's negotiated dialect (legacy clients get
+                            // the seq-stripped view; the freshly stamped
+                            // counter value is unaffected).
+                            let frame = frame_for_client_proto(
+                                &MuxToGui::PaneReplay { pane_id, seq, bytes },
+                                proto,
+                            );
+                            if tx.try_send(frame).is_err() {
                                 dropped_replays.push(pane_id);
                             }
                         }
@@ -3422,6 +3475,13 @@ fn run_ssh_mux_session(
             // is not known locally; tunnel registrations rely on the remote
             // side's lenient default (cross-host auth is future work).
             token: None,
+            // 8.6 residual #1: this connection is daemon-to-daemon — the
+            // local tunnel reader decodes both the v2 seq tags and the legacy
+            // plain tags (and re-stamps seqs with its own per-pane counters
+            // before any local GUI client sees the bytes), so declare the
+            // v2-capable dialect. Older remote daemons ignore the unknown
+            // field and answer on the legacy tags, which decodes the same.
+            proto: GUI_CHANNEL_VERSION,
         }));
     }
     let mut stage = if has_mapped_panes {
@@ -5260,9 +5320,14 @@ mod tests {
         let (tx, rx) = mpsc::sync_channel::<MuxToGui>(64);
         {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .gui_clients
-                .insert(1, GuiClientState { window_id: 5, tx });
+            guard.gui_clients.insert(
+                1,
+                GuiClientState {
+                    window_id: 5,
+                    proto: GUI_CHANNEL_VERSION,
+                    tx,
+                },
+            );
             let _ = feed_pane_output_chunk(&mut guard, pane_id, b"one", false);
             let _ = feed_pane_output_chunk(&mut guard, pane_id, b"two", false);
             let _ = feed_pane_output_chunk(&mut guard, pane_id, b"three", true);
@@ -5296,9 +5361,14 @@ mod tests {
         let (tx, _rx) = mpsc::sync_channel::<MuxToGui>(0);
         {
             let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
-            guard
-                .gui_clients
-                .insert(1, GuiClientState { window_id: 5, tx });
+            guard.gui_clients.insert(
+                1,
+                GuiClientState {
+                    window_id: 5,
+                    proto: GUI_CHANNEL_VERSION,
+                    tx,
+                },
+            );
             let _ = feed_pane_output_chunk(&mut guard, pane_id, b"dropped", false);
             let stats = guard.gui_drops.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(stats.dropped, 1, "丢弃必须计数");
@@ -5321,6 +5391,91 @@ mod tests {
         let guard = state.lock().unwrap_or_else(|e| e.into_inner());
         let stats = guard.gui_drops.lock().unwrap_or_else(|e| e.into_inner());
         assert!(stats.desynced.is_empty(), "送达的重放清除 desynced 标记");
+    }
+
+    // ---- 8.6 残余 #1:seq 能力握手(消除 daemon/app 发布 lockstep 约束) ----
+
+    /// 同一 daemon 混连 v2(新 app)与 legacy(旧发布二进制)客户端各得
+    /// 其所:v2 客户端收到真实递增 seq(v2 wire tag),legacy 客户端同两帧
+    /// 全部 seq=0(编到 legacy plain tag——旧 reader 对 v2 保留 tag 是
+    /// hard break),而 daemon 侧 per-pane 计数器不受 legacy 视图影响:
+    /// 只改 wire 编码,不改记账。wire tag 形状由 gui_proto 的
+    /// `seq_frames_for_legacy_clients_stay_on_legacy_tags` 锁定。
+    #[test]
+    fn seq_capability_handshake_serves_v2_and_legacy_clients_from_one_counter() {
+        let state = bare_state();
+        let (pane_id, _writer) = spawn_local_test_pane(&state);
+        let (tx_v2, rx_v2) = mpsc::sync_channel::<MuxToGui>(64);
+        let (tx_old, rx_old) = mpsc::sync_channel::<MuxToGui>(64);
+        {
+            let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+            guard.gui_clients.insert(
+                1,
+                GuiClientState {
+                    window_id: 5,
+                    proto: GUI_CHANNEL_VERSION,
+                    tx: tx_v2,
+                },
+            );
+            guard.gui_clients.insert(
+                2,
+                GuiClientState {
+                    window_id: 6,
+                    proto: 0,
+                    tx: tx_old,
+                },
+            );
+            let _ = feed_pane_output_chunk(&mut guard, pane_id, b"one", false);
+            let _ = feed_pane_output_chunk(&mut guard, pane_id, b"two", true);
+        }
+        // v2 客户端:真实计数。
+        assert!(matches!(
+            rx_v2
+                .recv_timeout(Duration::from_secs(2))
+                .expect("v2 output frame"),
+            MuxToGui::PaneOutput { seq: 1, .. }
+        ));
+        assert!(matches!(
+            rx_v2
+                .recv_timeout(Duration::from_secs(2))
+                .expect("v2 replay frame"),
+            MuxToGui::PaneReplay { seq: 2, .. }
+        ));
+        // legacy 客户端:同两帧归零。
+        assert!(matches!(
+            rx_old
+                .recv_timeout(Duration::from_secs(2))
+                .expect("legacy output frame"),
+            MuxToGui::PaneOutput { seq: 0, .. }
+        ));
+        assert!(matches!(
+            rx_old
+                .recv_timeout(Duration::from_secs(2))
+                .expect("legacy replay frame"),
+            MuxToGui::PaneReplay { seq: 0, .. }
+        ));
+        // 计数器仍维护(legacy 视图不吃计数)。
+        let guard = state.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(guard.panes.get(&pane_id).unwrap().out_seq, 2);
+    }
+
+    /// hello 附带重放注入同样按协商方言编码:`frame_for_client_proto` 对
+    /// legacy proto 归零、对 v2 proto 原样(attach 重放走这条独立于
+    /// `gui_send` 的直接投递路径)。
+    #[test]
+    fn attach_replay_injection_encodes_in_negotiated_dialect() {
+        let stamped = MuxToGui::PaneReplay {
+            pane_id: 7,
+            seq: 41,
+            bytes: b"ring".to_vec(),
+        };
+        let legacy = frame_for_client_proto(&stamped, 0);
+        assert!(
+            matches!(&legacy, MuxToGui::PaneReplay { seq: 0, bytes, .. } if bytes == b"ring"),
+            "legacy hello 的 attach 重放必须归零"
+        );
+        let v2 = frame_for_client_proto(&stamped, GUI_CHANNEL_VERSION);
+        assert!(matches!(&v2, MuxToGui::PaneReplay { seq: 41, .. }));
     }
 
     // ---- L6/F5-13:孤儿注册身份覆盖隧道中继 ----
@@ -5803,6 +5958,7 @@ mod tests {
             1,
             GuiClientState {
                 window_id: 1,
+                proto: GUI_CHANNEL_VERSION,
                 tx: tx.clone(),
             },
         );
@@ -5840,6 +5996,7 @@ mod tests {
                 1,
                 GuiClientState {
                     window_id: 100,
+                    proto: GUI_CHANNEL_VERSION,
                     tx: {
                         let (tx, _rx) = mpsc::sync_channel::<MuxToGui>(4);
                         tx
@@ -5856,6 +6013,7 @@ mod tests {
                 2,
                 GuiClientState {
                     window_id: 200,
+                    proto: GUI_CHANNEL_VERSION,
                     tx: {
                         let (tx, _rx) = mpsc::sync_channel::<MuxToGui>(4);
                         tx

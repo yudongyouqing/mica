@@ -732,6 +732,7 @@ dependencies = [
  "unicode-width",
  "wgpu",
  "windows",
+ "windows-core",
  "windows-numerics",
 ]
 
