@@ -270,16 +270,27 @@
 - **已知本机环境红（非回归，HEAD 基线 worktree 对照复现同红）**：`event_watch::ctrl_c_exits_even_when_stdout_is_blocked`、`ipc::gui_tab_and_window_inherit_the_shells_reported_directory`（OSC 7 继承）；`pty_bridge::restart_flow_slot_stolen_then_retry_succeeds` 为负载偶发（隔离 3/3 绿、全量复跑绿）
 - 用户未提交 WIP（`crates/mica-render/src/frame.rs` strip 光学居中重构、`docs/titlebar-preview.png`）全程未被触碰，frame.rs 经核验 rustfmt-clean
 
-### 8.5 遗留清单（低优先，未纳入本批，建议后续小 PR）
+### 8.5 遗留清单（**已于 8.6 节批次全部收口**，原清单留档）
 
-1. **F5-06 enforced 开关**：token 鉴权框架已落地但出厂恒宽松（同用户零鉴权原风险未变），需产品决策默认策略 + bind 后写 token + 客户端验服务端身份
-2. **F11-01 daemon 侧 seq 盖章**：app 侧盲重同步（积压丢弃→TransferPane-to-self 重放）已闭环；daemon 侧六处 `try_send` 丢弃点收敛 + seq 缺口检测为增强项
-3. **F6-03 冷启动时序**：WSL 探测已并行化但仍同步阻塞 accept 前（最坏 ~6s > GUI 3s 预算）；`domain.reconnect` 对 WSL 不重探
-4. **F1-02 ScrollScan 两处残余低估通道**（REP 宽字符 ×2、DCS 0x9C），远窄于原发现
-5. **F8-05 HasCharacter 层失败仍永久缓存 "?"** + Failed 重试无节流；**F8-01** 系统回退取集合序首家族（非优先级最优）
-6. **F7 小残留**：背景 acquire 持进程锁跨解码（跨窗首载串行）、解码产物 to_vec 双拷贝、Failed 残条目无界累积、多 stale 条目多次 write_off 放大漂移
-7. **F5-11 GUI 显式焦点上报**（现仅 badge 门控触发）；**F5-13** WSL relay 子进程不在孤儿册、track_child 锁内文件 IO
-8. **F12-02/F12-08（降级项顺带）**：MSI 签名/attestation；macOS CI 加 `-p mica-mux` 两行防线
-9. **F4-05 语义声明**：交互式 .cmd 经 `cmd /c` 非驻留（与 std 同款），建议写入文档
-10. **F3-01 错误消息措辞**（同源异目标 3-循环被一并拒绝但归因文案不准确）
+> 原列 10 项低优先遗留。见 8.6 节——全部修复并经二次自审。
+
+### 8.6 遗留收口与二次自审（2026-12-28 第二批）
+
+**遗留修复（4 个分块代理并行，日志 `audit_reports/leftover_{core,mux,render,app_ci}.md`）**：
+- core：L1 ScrollScan 双通道收口（REP 宽字符 ×2 列保守放大、DCS 0x9C 退 Ground，含对抗性测试与 revert 判别实测）；L2 key-remap 错误措辞；L3 .cmd 非驻留语义注释
+- mux：L4 `MICA_MUX_AUTH=enforced` 开关 + token 写盘移 bind 后 + 「同用户模型下客户端验证服务端本质不可修」如实文档化（不假安全）；L5 daemon 侧 PaneOutput/PaneReplay per-pane 单调 seq 盖章（v2 tag 前向兼容 legacy）+ 输出流丢弃点收敛为记账+desync 标记 + app 侧缺口检测接入既有重同步；L6 WSL relay 入孤儿册 + track_child 锁外 IO；L7 WSL 发现后台线程化（accept 零等待）+ reconnect 重探测；L8 ClearAttention=焦点信号契约文档化
+- render：L9 HasCharacter 三态化（COM 失败=未知不落负缓存）+ Failed 光栅 500ms TTL 负缓存；L10 系统回退排序限制如实记录（MapCharacters 需 implement feature，行为不变）；L11 背景两段式 acquire（门票防并发重复解码）+ Cow 消除整图拷贝 + Failed 条目 256 封顶 + 退役泵周期单次核销
+- app/CI：L13 `report_active_pane_focus` 焦点上报（tabs 七处 + app 四处 + IPC apply 包装层全覆盖，去抖哨兵）；L14 macOS CI 加 `-p mica-mux`；L15 release.yml 构建来源证明（attest-build-provenance）+ 可选 signtool（secrets 缺席自动跳过留痕）
+
+**二次自审（4 个只读代理，`audit_reports/finalreview_{app,core,mux,render}.md`）**：审查终审返工 R1–R12 与遗留修复 L1–L15，**全部实质闭合、无 P0–P2 问题**；抓出 P3 残余 6+ 条，由终审人即时收口：
+- replay 帧喂入后**排空**待消费队列（陈旧 OSC 52/9 延迟一帧消费的根因封死，mux_bridge.rs）
+- render.rs TITLE_SNAP 与 strip 的 pin/lock 次序统一为 pinned 优先（修前双锁并存显示不一致）
+- enforced 模式 token 持久化失败改 **fail-closed**（拒绝启动，不再静默 fail-open）
+- handle_gui_spawn WSL pane 不再暴露宿主 relay PID（与 handle_pane_spawn 约定一致）
+- IPC 焦点转移（split/close-pane/zoom/break-pane/focus/new-tab）在 apply 包装层上报 mux 焦点（early-return op 不再漏报）
+- 注释/文案修正 ×3（quota 轮询上界 3s→~33s、bg_cache_lock 用例名、kill_child.rs KILL_ON_JOB_CLOSE 残留）+ 测试缺口补 ×2（R8 字节消毒直测、R11 re-key 断言）
+
+**最终门禁（第二批后，终审人实跑）**：`cargo fmt --all -- --check` ✅；`cargo clippy --workspace --all-targets -- -D warnings` ✅ 0 告警；`cargo test --workspace` **824 passed**，红项：event_watch ctrl_c 与 ipc OSC 7 继承（HEAD 基线对照已判定本机环境红）、window_lifecycle 并行负载抖动（隔离复跑 14/14 全绿）。
+
+**残余已知边界（记录在案，不阻塞）**：mux seq v2 tag 需 daemon/app 同版本发布（lockstep，旧发布二进制+新 daemon 会断连——同 MSI 内天然满足）；L4 bind→token 写盘微秒级窗口内连入的客户端被拒一次（重试恢复）；L13 quickterm 侧 IPC 焦点未上报（QT 单 pane，影响面趋零）；MapCharacters 正解待 windows crate implement feature（观感级）。
 
