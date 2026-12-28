@@ -467,9 +467,17 @@ mod win_native {
 }
 
 /// 非 Windows 平台无补充跟踪(占位):try_wait/kill 走 portable-pty 原生
-/// 实现,waitpid 无 STILL_ACTIVE 哨兵问题。
+/// 实现,waitpid 无 STILL_ACTIVE 哨兵问题。`open` 恒 None——spawn 侧
+/// 调用点跨平台共用,建档只发生在 Windows。
 #[cfg(not(windows))]
 struct NativeChildGuard;
+
+#[cfg(not(windows))]
+impl NativeChildGuard {
+    fn open(_pid: Option<u32>) -> Option<Self> {
+        None
+    }
+}
 
 #[cfg(windows)]
 use win_native::NativeChildGuard;
