@@ -188,7 +188,8 @@ fn powershell_profile() -> Profile {
 enum PwshLocation {
     /// PATH 上可见(命令名可直接解析)。
     Path,
-    /// 标准安装位绝对路径。
+    /// 标准安装位绝对路径(仅 Windows 分支构造)。
+    #[cfg_attr(not(windows), allow(dead_code))]
     Standard(std::path::PathBuf),
 }
 

@@ -85,7 +85,9 @@ pub struct PtySession {
     /// 恒 None(孤儿注册表/回收按"无子"处理)。
     child: Option<Box<dyn Child + Send + Sync>>,
     /// Windows:spawn 即建档的 Job Object + 自有进程句柄(F4-02 存活
-    /// 复核 / F4-03 后代收割);detached 占位或建档降级为 None。
+    /// 复核 / F4-03 后代收割);detached 占位或建档降级为 None。非
+    /// Windows 恒 None 且无读取点(占位字段保跨平台结构一致)。
+    #[cfg_attr(not(windows), allow(dead_code))]
     native: Option<NativeChildGuard>,
 }
 
