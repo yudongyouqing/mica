@@ -337,3 +337,17 @@
 
 **9.1-9.3 批次后门禁**：fmt/clippy(-D warnings) 全绿；workspace 测试详见最终回复（已知环境红不变）。
 
+---
+
+## 第 10 节：专项排查——"mica 打开 claude 黑屏"（2026-12-28 用户报告，已定位并验证）
+
+**症状**：mica 中启动 Claude Code CLI 后 TUI 整块空白（shell 提示符正常，claude 零渲染）。
+
+**排查路径**（全程实证）：分支与 dev 基线对照截图复现 → `mica read` 确认 pane 缓冲区零新增字节 → node 探针逐项测终端查询应答（DA1/kitty/OSC 10/11/12、ST/BEL 变体）→ Surface 端到端单测（mica 应答实现正确）→ **锁定 ConPTY 链路** → 换 bundled ConPTY 复测。
+
+**根因**：**system ConPTY（OS 自带 conhost）拦截并丢弃 OSC 10/11/12 颜色查询**。Claude Code (Ink) 启动时查询终端背景色以决定亮/暗主题，应答永不到达 → TUI 永不渲染 → 黑屏。mica 自身代码无缺陷：`surface.rs` 的 `Event::ColorRequest` 应答（含 BEL/ST 双终止符）经单测验证一直正确，dev 与审计分支行为一致（非本批回归）。附带发现：dev 基线上 `--command claude` 直接 **spawn_failed**（.cmd shim 无法启动）是"黑屏"的第二形态——本批 F4-05 已修复。
+
+**修复（部署形态，零代码改动）**：exe 旁放置 bundled ConPTY（`scripts/fetch-conpty.ps1`，锁定 1.25.261109001）后：OSC 10/11/12 全部透传并收到 mica 配色应答（`rgb:2828/2c2c/3434` 等），**Claude Code 完整渲染（trust 对话框 UI 实测可见）**。新版 ConPTY 的 passthrough 已转发颜色查询；OS 自带版本会吞掉。
+
+**用户行动项**：便携/开发部署跑 `pwsh -File scripts/fetch-conpty.ps1 -OutDir <mica 目录>`；MSI 安装版已随包 bundled。**产品建议（待决策）**：system 模式下可考虑一次性提示"现代 TUI（claude/zoxide 等）需要 bundled ConPTY"或文档标注。
+
