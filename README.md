@@ -54,6 +54,8 @@
 
 > [!NOTE]
 > 个人开源项目暂未购置商业代码签名证书；首次运行若出现 Windows SmartScreen 提示，选择「更多信息 → 仍要运行」即可。
+>
+> 当前的发布产物可信度链（L15）：① Release 内 `SHA256SUMS.txt` 与 MSI 同一次 CI run 同源生成，自更新客户端用它校验下载完整性（同源自洽，非第三方背书）；② 每次发版对 MSI 附加 GitHub 构建来源证明（build provenance attestation），可用 `gh attestation verify mica.msi -R yudongyouqing/mica` 校验产物确实出自本仓库 CI 的对应 tag 构建。接入真实代码签名的前置条件：在仓库 Secrets 配置 `SIGNING_CERT`（PFX 证书文件的 base64）与 `SIGNING_PASSWORD`，release workflow 即会在构建后自动对 MSI 做 sha256 + RFC3161 时间戳签名，未配置时自动跳过、不阻塞发版。
 
 ### 从源码构建
 

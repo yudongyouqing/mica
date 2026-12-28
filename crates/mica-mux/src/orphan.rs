@@ -382,8 +382,14 @@ use imp::{query_creation, remove, sweep, track};
 // Public API (daemon call sites)
 // ---------------------------------------------------------------------------
 
-/// Register one local PTY child (`owner` = this daemon process). Best-effort:
-/// failures are logged and ignored — the registry is a crash-cleanup aid.
+/// Register one pane's host-side child with the orphan registry (`owner` =
+/// this daemon process). Covers local shells **and** the host-side relays of
+/// tunneled panes (`wsl.exe` / `ssh -tt`, L6/F5-13) — anything that would
+/// survive a daemon crash. Callers must invoke this **outside** the daemon's
+/// global `ServerState` lock (the registry write does file + cross-process
+/// mutex IO); the pane id / child identity is taken under the lock, the write
+/// happens after it is released. Best-effort: failures are logged and ignored
+/// — the registry is a crash-cleanup aid.
 #[cfg(windows)]
 pub fn track_child(child_pid: u32) {
     let path = default_registry_path();

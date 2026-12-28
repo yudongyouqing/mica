@@ -559,6 +559,63 @@ pub(super) fn break_active_pane_to_tab() -> Option<(u64, usize)> {
     Some(broken)
 }
 
+// ── L13(F5-11):GUI 显式焦点上报 ─────────────────────────────────────
+// daemon 把 `GuiToMux::ClearAttention` 当唯一真实焦点信号(F5-11:
+// set_focused_pane + 非 sticky badge 清理),但 GUI 侧
+// window_ipc::clear_attention 只在"聚焦 pane 带非 sticky attention
+// badge"时才转发(badge 条件门)——大多数聚焦事件到不了 daemon,
+// `PaneInfo.is_focused/is_active` 长期停在陈旧 pane 上。本节在 pane/
+// 标签焦点转移点上对 mux_backed 活跃 pane **无条件**补发焦点信号,
+// 与 badge 状态解耦。去抖:记住上次已上报的 pane,同一 pane 连续聚焦
+// 不重发;焦点离开 mux pane(本地 pty/无标签)即复位哨兵,回切同 pane
+// 时重报(中间 daemon 的焦点指针可能已被改写)。
+// 已接线(tabs.rs 焦点转移点):switch_tab / focus_neighbor /
+// jump_next_attention / close_pane_action / close_tab / install_tab /
+// split_pane_install(input.rs 的转移全部委托上述函数,无需改动)。
+// app.rs 的鼠标点击聚焦与 WM_ACTIVATE 窗口聚焦、window_ipc.rs 的 badge
+// 条件门属其他代理禁区文件,本轮未接线——这些路径仍走原 badge 门,
+// 接入时直接调用 [`report_active_pane_focus`] 即可。
+thread_local! {
+    /// 上次已上报给 daemon 的焦点 pane(u64::MAX = 未上报/已复位;
+    /// pane id 自 1 递增,永不与之相撞)。
+    static FOCUS_REPORTED_PANE: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+/// 去抖判定(纯函数,单测锚):Some(pane_id) = 本轮应对该 pane 上报。
+fn focus_report_pending(last_reported: u64, active_mux_pane: Option<u64>) -> Option<u64> {
+    match active_mux_pane {
+        Some(id) if id != last_reported => Some(id),
+        _ => None,
+    }
+}
+
+/// 把当前活跃 mux pane 的焦点上报给 daemon(无条件,与 badge 状态解耦,
+/// 见上方 L13 说明)。控制通道饱和/断开时本帧按 mux_bridge::send_ctrl
+/// 既有语义丢弃并计数(最终一致),不在此重试——下一次焦点转移会再走
+/// 本函数。
+pub(super) fn report_active_pane_focus() {
+    let active_mux_pane = TABS.with(|tabs| {
+        tabs.borrow()
+            .get(ACTIVE.get())
+            .and_then(|tab| tab.active_pane_ref())
+            .filter(|t| t.mux_backed)
+            .map(|t| t.pane_id)
+    });
+    let pending =
+        FOCUS_REPORTED_PANE.with(|last| focus_report_pending(last.get(), active_mux_pane));
+    match pending {
+        Some(pane_id) => {
+            FOCUS_REPORTED_PANE.with(|last| last.set(pane_id));
+            mux_bridge::clear_attention(pane_id);
+        }
+        // 焦点离开 mux pane(本地 pty/无标签):复位哨兵,回切同 pane 重报
+        None if active_mux_pane.is_none() => {
+            FOCUS_REPORTED_PANE.with(|last| last.set(u64::MAX));
+        }
+        None => {}
+    }
+}
+
 /// 焦点 pane 在布局树里的最近邻(方向几何:候选中心与当前中心的方向向量
 /// 点积最大且分量同向)——Alt+方向跳焦点(spec §6)。
 pub(super) fn focus_neighbor(dir: Key) {
@@ -623,6 +680,7 @@ pub(super) fn focus_neighbor(dir: Key) {
         resize_active_tab_grids();
     }
     window_ipc::clear_active_attention();
+    report_active_pane_focus();
     draw_frame();
 }
 
@@ -675,6 +733,7 @@ pub(super) fn jump_next_attention() -> bool {
         }
     });
     window_ipc::clear_active_attention();
+    report_active_pane_focus();
     draw_frame();
     true
 }
@@ -735,6 +794,7 @@ pub(super) fn close_pane_action() {
         close_tab(idx);
     } else {
         window_ipc::clear_active_attention();
+        report_active_pane_focus();
         draw_frame();
     }
 }
@@ -795,6 +855,9 @@ unsafe fn split_pane_install(
             spawn_render_forwarder(reader, pty_buf, pane_id, fwd_epoch);
         }
     });
+    // L13:分屏即聚焦新 pane(WT 语义);spawn 失败/无活跃标签时活跃
+    // pane 未变,由去抖兜底为 no-op
+    report_active_pane_focus();
     spawn_err
 }
 
@@ -1230,6 +1293,8 @@ unsafe fn install_tab(
     });
     ACTIVE.set(index);
     cancel_close_tab();
+    // L13:新标签即聚焦(WT 语义),向 daemon 上报新活跃 pane 焦点
+    report_active_pane_focus();
     // 新增标签入场(2026-12-02):从零宽展开 + 邻位让位,不叠加胶囊
     // 滑动;时长 0(显式关)回落旧节奏
     if new_tab_anim_ms() > 0.0 {
@@ -1264,6 +1329,7 @@ pub(super) fn switch_tab(idx: usize) {
         }
     });
     window_ipc::clear_active_attention();
+    report_active_pane_focus();
     prime_capsule_slide(old, idx);
     ensure_anim_timer();
     tab_follow_active();
@@ -1432,6 +1498,7 @@ pub(super) fn close_tab(idx: usize) {
     debug_assert!(alive.iter().all(|id| !removed_pane_ids.contains(id)));
     gc_title_pins(&alive);
     window_ipc::clear_active_attention();
+    report_active_pane_focus();
     if let Some(na) = new_active {
         if new_tab_anim_ms() > 0.0 {
             arm_close_tab(idx);
@@ -1571,5 +1638,39 @@ mod title_pin_tests {
         TABS.with(|tabs| *tabs.borrow_mut() = Vec::new());
         assert!(!is_tab_title_pinned(0));
         assert!(!is_tab_title_pinned(usize::MAX));
+    }
+}
+
+#[cfg(test)]
+mod focus_report_tests {
+    use super::*;
+
+    /// L13(F5-11)去抖锚:同一 mux pane 连续聚焦不重发;切到别的 pane
+    /// 重发;经本地 pane/无标签隔开后回切同 pane 也重发(daemon 的焦点
+    /// 指针可能已被中间路径改写)。u64::MAX 哨兵与真实 pane id
+    /// (NEXT_PANE 自 1 起递增)永不相撞。
+    #[test]
+    fn focus_report_debounce_only_skips_consecutive_duplicates() {
+        // 首次聚焦 mux pane → 上报
+        assert_eq!(focus_report_pending(u64::MAX, Some(7)), Some(7));
+        // 同一 pane 重复聚焦(重复 WM_ACTIVATE / 重复点击)→ 去抖
+        assert_eq!(focus_report_pending(7, Some(7)), None);
+        // 切到另一 mux pane → 重报
+        assert_eq!(focus_report_pending(7, Some(9)), Some(9));
+        // 焦点离开 mux pane(本地 pty/无标签)→ 不报(调用方复位哨兵)
+        assert_eq!(focus_report_pending(9, None), None);
+        // 回到原 pane(哨兵已复位)→ 重报
+        assert_eq!(focus_report_pending(u64::MAX, Some(9)), Some(9));
+    }
+
+    /// 空标签池/无 mux 活跃 pane 时真函数安全 no-op,并把哨兵复位
+    /// (不触达 mux_bridge 发送路径;测试线程 TLS 独立,无跨测试污染)。
+    #[test]
+    fn focus_report_resets_sentinel_without_active_mux_pane() {
+        TABS.with(|tabs| *tabs.borrow_mut() = Vec::new());
+        ACTIVE.with(|a| a.set(0));
+        FOCUS_REPORTED_PANE.with(|last| last.set(42));
+        report_active_pane_focus();
+        assert_eq!(FOCUS_REPORTED_PANE.with(|last| last.get()), u64::MAX);
     }
 }

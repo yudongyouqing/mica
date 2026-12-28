@@ -1,15 +1,32 @@
 name: Release
 
 # Phase A 发版自动化:tag 推送 → windows 构建 MSI(内含 pinned ConPTY)
-# → SHA256SUMS.txt → GitHub Release(mica.msi + SHA256SUMS.txt)。
+# → [可选]代码签名 → 构建来源证明 attestation → SHA256SUMS.txt
+# → GitHub Release(mica.msi + SHA256SUMS.txt)。
 # 自更新链(mica +update / 标题栏胶囊)按 `mica.msi` + `SHA256SUMS.txt`
 # 资产名消费产物,命名不可改。
+#
+# L15(F12-02)产物可信度链(无证书现实下的收口),签名/attestation/求和
+# 均在 Release 创建之前完成,覆盖最终落盘字节:
+# 1. SHA256SUMS.txt 与 MSI 同一次 run 同源生成——自更新客户端用它校验
+#    下载完整性(注意:sums 与产物同源,自洽而非第三方背书);
+# 2. actions/attest-build-provenance@v2 为 MSI 生成 GitHub 构建来源证明
+#    (SLSA provenance,绑定 commit/workflow run),任何人可用
+#    `gh attestation verify mica.msi -R <owner>/<repo>` 校验"该 MSI 出自
+#    本仓库 CI 的对应 tag 构建";
+# 3. [可选]真实代码签名:仅当仓库 Secrets 配置了 SIGNING_CERT(PFX 文件
+#    的 base64)与 SIGNING_PASSWORD 时启用,构建后用 Windows SDK signtool
+#    做 sha256 摘要 + RFC3161 时间戳签名;任一缺席自动跳过并出 notice,
+#    不构成发版硬依赖。
 on:
   push:
     tags: ['v*']
 
 permissions:
   contents: write
+  # L15:attest-build-provenance 需要 OIDC 令牌与 attestation 存储写权限
+  id-token: write
+  attestations: write
 
 concurrency:
   group: release-${{ github.ref }}
@@ -18,6 +35,12 @@ concurrency:
 jobs:
   release:
     runs-on: windows-latest
+    env:
+      # L15:官方 context availability 表规定 steps.if 可用上下文不含
+      # secrets——经 job 级 env 转接出布尔哨兵供可选签名步骤判门;真实
+      # 证书值只在签名步骤内注入,不进全 job 环境。
+      HAS_SIGNING_CERT: ${{ secrets.SIGNING_CERT != '' }}
+      HAS_SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD != '' }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -48,6 +71,43 @@ jobs:
         run: |
           cargo install cargo-wix --locked
           cargo wix -p mica-app --output target/wix/mica.msi
+      - name: Sign MSI (optional code signing)
+        # L15:两个 secrets 都配置时才执行真实签名(PFX 经 base64 解码到
+        # RUNNER_TEMP,用完即删;sha256 摘要 + RFC3161 时间戳);签名失败
+        # 直接红——配置了签名却签不出来,绝不能无声落成无签名发布。
+        if: env.HAS_SIGNING_CERT == 'true' && env.HAS_SIGNING_PASSWORD == 'true'
+        env:
+          SIGNING_CERT: ${{ secrets.SIGNING_CERT }}
+          SIGNING_PASSWORD: ${{ secrets.SIGNING_PASSWORD }}
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pfxPath = Join-Path $env:RUNNER_TEMP 'mica-signing.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:SIGNING_CERT))
+          try {
+            $signtool = Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin' -Recurse -Filter signtool.exe -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\signtool\.exe$' } |
+              Sort-Object FullName -Descending |
+              Select-Object -First 1 -ExpandProperty FullName
+            if (-not $signtool) { throw 'signtool.exe not found in Windows Kits installation' }
+            & $signtool sign /f $pfxPath /p "$env:SIGNING_PASSWORD" /fd sha256 /tr http://timestamp.digicert.com /td sha256 target/wix/mica.msi
+            if ($LASTEXITCODE -ne 0) { throw "signtool sign failed with exit code $LASTEXITCODE" }
+            Write-Host '::notice::MSI 已完成代码签名(sha256 摘要 + RFC3161 时间戳)。'
+          } finally {
+            Remove-Item $pfxPath -ErrorAction SilentlyContinue
+          }
+      - name: Explain skipped code signing
+        # L15:未配置签名 secrets 时的显式留痕(日志说明,非静默跳过)
+        if: env.HAS_SIGNING_CERT != 'true' || env.HAS_SIGNING_PASSWORD != 'true'
+        shell: pwsh
+        run: |
+          Write-Host '::notice::SIGNING_CERT / SIGNING_PASSWORD 未完整配置,跳过 MSI 代码签名——本次为无签名发布(仍带 SHA256SUMS + build provenance attestation)。配置仓库 Secrets 后自动启用。'
+      - name: Attest build provenance (MSI)
+        # L15:为**最终** MSI 生成构建来源证明(排在可选签名之后,覆盖
+        # 签名后的最终字节);验证:gh attestation verify mica.msi -R <owner>/<repo>
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: target/wix/mica.msi
       - name: Generate SHA256SUMS.txt
         # sha256sum 标准格式:`<64-hex 小写>  mica.msi`(两个空格);
         # ASCII 无 BOM,mica 端 parse_sha256_for_asset 按此消费。

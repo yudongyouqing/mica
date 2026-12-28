@@ -503,11 +503,12 @@ mod tests {
 
         let mux = roundtrip(TunnelFrame::MuxMsg(MuxToGui::PaneOutput {
             pane_id: 5,
+            seq: 7,
             bytes: b"hello".to_vec(),
         }));
         assert!(matches!(
             mux,
-            TunnelFrame::MuxMsg(MuxToGui::PaneOutput { pane_id: 5, ref bytes })
+            TunnelFrame::MuxMsg(MuxToGui::PaneOutput { pane_id: 5, seq: 7, ref bytes })
                 if bytes == b"hello"
         ));
     }

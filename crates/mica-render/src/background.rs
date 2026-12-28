@@ -60,13 +60,22 @@ fn background_budget() -> &'static Arc<crate::font::atlas::ByteBudget> {
     BUDGET.get_or_init(|| crate::font::atlas::ByteBudget::new(MAX_PROCESS_BACKGROUND_BYTES))
 }
 
-/// 每台设备一份缓存(`wgpu::Device` 可作 Eq/Hash 键);测试可注入独立
-/// store + 预算。
-pub(crate) type BackgroundStore = HashMap<wgpu::Device, BackgroundCache>;
+/// 进程级共享状态(L11 两段式):每台设备一份缓存 + 同图解码"门票"表。
+/// 测试可注入独立 store + 预算。
+#[derive(Default)]
+pub(crate) struct BackgroundStore {
+    /// 每台设备一份缓存(`wgpu::Device` 可作 Eq/Hash 键)。
+    caches: HashMap<wgpu::Device, BackgroundCache>,
+    /// 正在解码的 `(path, mtime, len)` → 门票。同图并发首载在门票互斥锁上
+    /// 串行:后到者持票后先双查缓存,命中即复用——不重复解码、不重复上传;
+    /// 串行只覆盖同图,全局 store 锁全程不覆盖解码。门票随解码退出
+    /// (guard Drop)移除,规模以并发在途同图首载数为上界。
+    inflight: HashMap<BackgroundKey, std::sync::Arc<Mutex<()>>>,
+}
 
 fn background_store() -> &'static Mutex<BackgroundStore> {
     static STORE: OnceLock<Mutex<BackgroundStore>> = OnceLock::new();
-    STORE.get_or_init(|| Mutex::new(HashMap::new()))
+    STORE.get_or_init(|| Mutex::new(BackgroundStore::default()))
 }
 
 /// (缓存条目数, 缓存内纹理字节)测试钩子。
@@ -75,7 +84,7 @@ pub(crate) fn background_cache_stats() -> (usize, usize) {
     let store = background_store().lock().unwrap_or_else(|e| e.into_inner());
     let mut entries = 0;
     let mut bytes = 0;
-    for cache in store.values() {
+    for cache in store.caches.values() {
         entries += cache.entries.len();
         for (shared, _) in cache.entries.values() {
             bytes += shared.texture.width() as usize * shared.texture.height() as usize * 4;
@@ -99,9 +108,33 @@ pub(crate) fn acquire(
         gate,
         background_store(),
         background_budget(),
+        load,
     )
 }
 
+/// L11:同图解码门票的 RAII 清理——持票者的任何退出路径(成功/解码失败/
+/// 预算拒绝/双查命中)都移除进程级 inflight 条目,门票表规模以并发在途
+/// 同图首载数为上界。后到者仍持旧门票克隆:取锁后双查直命中,不重复解码。
+struct DecodeTicketCleanup<'a> {
+    key: BackgroundKey,
+    store: &'a Mutex<BackgroundStore>,
+}
+
+impl std::ops::Drop for DecodeTicketCleanup<'_> {
+    fn drop(&mut self) {
+        // 阻塞取锁是安全的:调用点(函数尾)的变量逆序 drop 保证此时未持
+        // store 锁;store 锁的临界区都是短段,且从不持 store 锁等门票锁
+        // (取门票只做 HashMap 操作),无环无死锁。
+        let mut store = self.store.lock().unwrap_or_else(|e| e.into_inner());
+        store.inflight.remove(&self.key);
+    }
+}
+
+/// L11 两段式 acquire:全局 store 锁只覆盖"查缓存/取门票"与"记账+上传+
+/// 入库"两段短临界区,解码+重采样在**锁外**——此前整段持锁(含解码),
+/// 大图首载把其他窗口线程的 acquire 全部串行阻塞在这把锁上。同图并发
+/// 首载由 per-key 门票串行化:持票后先双查(先到者已入库则直接复用),
+/// 不重复解码、不重复上传;不同图互不阻塞。
 pub(crate) fn acquire_with(
     path: &Path,
     device: &wgpu::Device,
@@ -109,6 +142,7 @@ pub(crate) fn acquire_with(
     gate: Option<&std::sync::RwLock<()>>,
     store: &Mutex<BackgroundStore>,
     budget: &Arc<crate::font::atlas::ByteBudget>,
+    decode: impl Fn(&Path) -> Result<RgbaImage, String>,
 ) -> Result<Arc<SharedBackground>, String> {
     let error = |e: &dyn std::fmt::Display| format!("背景图 {}: {e}", path.display());
     let metadata = std::fs::metadata(path).map_err(|e| error(&e))?;
@@ -122,36 +156,53 @@ pub(crate) fn acquire_with(
         modified: (modified.as_secs(), modified.subsec_nanos()),
         len: metadata.len(),
     };
-    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
-    let (hit, tick) = {
-        let cache = store
-            .entry(device.clone())
-            .or_insert_with(|| BackgroundCache {
-                entries: HashMap::new(),
-                tick: 0,
-            });
-        cache.tick += 1;
-        let tick = cache.tick;
-        let hit = cache.entries.get_mut(&key).map(|(shared, touched)| {
-            *touched = tick;
-            shared.clone()
-        });
-        (hit, tick)
+    // 段一(短临界区):查缓存命中即走;未命中取同图门票。
+    let decode_ticket = {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = store.caches.get_mut(device) {
+            cache.tick += 1;
+            let tick = cache.tick;
+            if let Some((shared, touched)) = cache.entries.get_mut(&key) {
+                *touched = tick;
+                return Ok(shared.clone());
+            }
+        }
+        store.inflight.entry(key.clone()).or_default().clone()
     };
-    if let Some(shared) = hit {
-        return Ok(shared);
+    // 持同图门票(不持全局锁):先到者完成解码+入库后门票才释放,
+    // 后到者在段二双查直命中。
+    let _decode_gate = decode_ticket.lock().unwrap_or_else(|e| e.into_inner());
+    // 门票 RAII 清理:声明于段三的 store 锁 guard 之前 → 逆序 drop 时
+    // 必然晚于其释放,清理取锁不会自阻塞。
+    let _ticket_cleanup = DecodeTicketCleanup {
+        key: key.clone(),
+        store,
+    };
+    // 段二(双查):门票排队期间,同图可能已被先到者入库。
+    {
+        let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cache) = store.caches.get_mut(device) {
+            cache.tick += 1;
+            let tick = cache.tick;
+            if let Some((shared, touched)) = cache.entries.get_mut(&key) {
+                *touched = tick;
+                return Ok(shared.clone());
+            }
+        }
     }
-    // 未命中:同步解码 + 重采样(F7-02 降级说明:进程级缓存后,同一张图
-    // 的多窗/热重载/设备重建路径只解码一次;异步解码留待后续切片)。
+    // 锁外解码 + 重采样(F7-02 降级说明:进程级缓存后,同一张图的多窗/
+    // 热重载/设备重建路径只解码一次;异步解码留待后续切片)。
     decode_once_note();
-    let rgba = load(path)?;
+    let rgba = decode(path)?;
     let bytes = rgba.len();
-    // 记账前先淘汰:仅无人引用(强引用计数 1)的 LRU 条目可腾出配额。
+    // 段三(短临界区):记账前先淘汰:仅无人引用(强引用计数 1)的 LRU
+    // 条目可腾出配额。门票挡住同图并发,本段无需再双查。
+    let mut store = store.lock().unwrap_or_else(|e| e.into_inner());
     let mut permit = budget.reserve(bytes);
     while permit.is_none() {
         let mut victim: Option<(wgpu::Device, BackgroundKey)> = None;
         let mut oldest = u64::MAX;
-        for (owner, cache) in store.iter() {
+        for (owner, cache) in store.caches.iter() {
             for (k, (shared, touched)) in &cache.entries {
                 if Arc::strong_count(shared) == 1 && *touched < oldest {
                     oldest = *touched;
@@ -162,7 +213,7 @@ pub(crate) fn acquire_with(
         let Some((owner, victim_key)) = victim else {
             break;
         };
-        if let Some(cache) = store.get_mut(&owner) {
+        if let Some(cache) = store.caches.get_mut(&owner) {
             cache.entries.remove(&victim_key);
         }
         permit = budget.reserve(bytes);
@@ -206,7 +257,15 @@ pub(crate) fn acquire_with(
         view,
         _permit: permit,
     });
-    let cache = store.get_mut(device).expect("device cache inserted above");
+    let cache = store
+        .caches
+        .entry(device.clone())
+        .or_insert_with(|| BackgroundCache {
+            entries: HashMap::new(),
+            tick: 0,
+        });
+    cache.tick += 1;
+    let tick = cache.tick;
     cache.entries.insert(key, (shared.clone(), tick));
     Ok(shared)
 }
@@ -392,18 +451,18 @@ mod tests {
         let path_a = fixture_a.0.clone();
         let path_b = fixture_b.0.clone();
 
-        let store = std::sync::Mutex::new(HashMap::new());
+        let store = std::sync::Mutex::new(BackgroundStore::default());
         // 零预算:直接拒绝,账本不占用(保底纯色)。
         let zero = crate::font::atlas::ByteBudget::new(0);
         assert!(
-            acquire_with(&path_a, &device, &queue, None, &store, &zero).is_err(),
+            acquire_with(&path_a, &device, &queue, None, &store, &zero, load).is_err(),
             "over-budget load must be rejected so the window falls back to solid color"
         );
         assert_eq!(zero.used(), 0);
 
         // 64 字节预算恰容一张 4x4 RGBA;第二张触发 LRU 淘汰第一张(无人引用)。
         let budget = crate::font::atlas::ByteBudget::new(64);
-        let first = acquire_with(&path_a, &device, &queue, None, &store, &budget).unwrap();
+        let first = acquire_with(&path_a, &device, &queue, None, &store, &budget, load).unwrap();
         assert_eq!(budget.used(), 64);
         drop(first); // 只释放本窗引用;缓存仍持有条目与租约
         assert_eq!(
@@ -411,7 +470,7 @@ mod tests {
             64,
             "cache retains the entry after the window drops its ref"
         );
-        let second = acquire_with(&path_b, &device, &queue, None, &store, &budget).unwrap();
+        let second = acquire_with(&path_b, &device, &queue, None, &store, &budget, load).unwrap();
         assert_eq!(
             budget.used(),
             64,
@@ -421,6 +480,7 @@ mod tests {
             store
                 .lock()
                 .unwrap()
+                .caches
                 .values()
                 .map(|c| c.entries.len())
                 .sum::<usize>(),
@@ -429,5 +489,85 @@ mod tests {
         );
         drop(second);
         assert_eq!(budget.used(), 64, "cache retains the surviving entry");
+    }
+
+    /// L11 回归锁:两段式 acquire——同一张图的并发首载只解码一次(计数
+    /// 断言),各窗拿到同一共享纹理;解码全程不持进程 store 锁(per-key
+    /// 门票串行 + 双查),门票在完成后清理不残留。
+    #[test]
+    fn background_two_phase_acquire_decodes_once_under_concurrent_first_load() {
+        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
+        let Ok(adapter) =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+        else {
+            return; // 无适配器:跳过(与既有设备测试同哲学)
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("mica-background-two-phase-test"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::default(),
+            memory_hints: wgpu::MemoryHints::default(),
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("test device");
+
+        let fixture = Fixture::png(4, 4);
+        let path = fixture.0.clone();
+        let store = std::sync::Arc::new(Mutex::new(BackgroundStore::default()));
+        let budget = std::sync::Arc::new(crate::font::atlas::ByteBudget::new(4096));
+        let decode_count = std::sync::Arc::new(AtomicUsize::new(0));
+        // 注入式解码器:计数 + 产出固定 4x4 RGBA(元数据仍读真实 fixture)
+        let decode = {
+            let decode_count = decode_count.clone();
+            std::sync::Arc::new(move |_p: &Path| -> Result<RgbaImage, String> {
+                decode_count.fetch_add(1, Ordering::Relaxed);
+                Ok(RgbaImage::from_pixel(4, 4, image::Rgba([9, 8, 7, 255])))
+            })
+        };
+
+        let handles: Vec<_> = (0..4)
+            .map(|_| {
+                let (store, budget, decode, path) =
+                    (store.clone(), budget.clone(), decode.clone(), path.clone());
+                let (device, queue) = (device.clone(), queue.clone());
+                std::thread::spawn(move || {
+                    acquire_with(&path, &device, &queue, None, &store, &budget, &*decode)
+                })
+            })
+            .collect();
+        let mut first: Option<Arc<SharedBackground>> = None;
+        for handle in handles {
+            let shared = handle
+                .join()
+                .expect("acquire thread")
+                .expect("in-budget load");
+            match &first {
+                None => first = Some(shared),
+                Some(first) => assert!(
+                    std::sync::Arc::ptr_eq(first, &shared),
+                    "all concurrent windows must share one texture"
+                ),
+            }
+        }
+        assert_eq!(
+            decode_count.load(Ordering::Relaxed),
+            1,
+            "concurrent first load of one image must decode exactly once"
+        );
+        let store = store.lock().unwrap();
+        assert_eq!(
+            store
+                .caches
+                .values()
+                .map(|c| c.entries.len())
+                .sum::<usize>(),
+            1,
+            "exactly one cached entry"
+        );
+        assert!(
+            store.inflight.is_empty(),
+            "decode tickets must not leak after completion"
+        );
     }
 }

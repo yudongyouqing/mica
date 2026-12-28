@@ -291,10 +291,12 @@ pub(super) fn draw_frame() {
             TITLE_SNAP.with(|snap| {
                 let mut s = snap.borrow_mut();
                 // F10-07:窗口标题快照优先显示重命名锁定值(pinned),
-                // 其次全局 title 锁,最后标签自身标题。
+                // 其次全局 title 锁,最后标签自身标题——与 strip 的
+                // tab_title_safe 次序一致(自审 P3:修前 lock 优先导致
+                // 双锁并存时 strip 与窗口标题显示不一致)。
                 let display = |tab: &crate::app::TabState| -> String {
-                    lock.clone()
-                        .or_else(|| pinned_title_of_tab(tab))
+                    pinned_title_of_tab(tab)
+                        .or_else(|| lock.clone())
                         .unwrap_or_else(|| tab.title.clone())
                 };
                 let changed = s.len() != guard.len()
