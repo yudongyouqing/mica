@@ -351,7 +351,20 @@ fn create_update_stop_event(endpoint: &str) -> Option<windows::Win32::Foundation
 }
 
 fn run_serve(socket: Option<String>, idle_grace_secs: Option<u64>) -> i32 {
-    mica_core::pty::sanitize_conpty_host_path();
+    // 无 GUI 守护:System 模式一次性 eprintln 提示(报告第 10 节:System
+    // conhost 吞 OSC 颜色查询,TUI 黑屏;GUI 侧由弹窗延迟队列提示)。
+    if matches!(
+        mica_core::pty::sanitize_conpty_host_path(),
+        mica_core::pty::ConptyHostMode::System
+    ) && mica_core::pty::conpty_system_notice_pending()
+    {
+        mica_core::pty::mark_conpty_system_notice_shown();
+        eprintln!(
+            "[mux] 注意:使用系统自带 ConPTY(exe 旁无 conpty.dll)。系统版本会拦截颜色查询,\
+             Claude Code 等 TUI 可能黑屏;建议放置 conpty.dll + OpenConsole.exe\
+             (scripts/fetch-conpty.ps1,MSI 安装版已内置)。"
+        );
+    }
     let mut cfg = MuxConfig {
         gui_launcher: Some(mica_mux::server::default_gui_launcher()),
         ..MuxConfig::default()

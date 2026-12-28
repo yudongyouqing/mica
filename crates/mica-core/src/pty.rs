@@ -200,6 +200,52 @@ pub fn harden_dll_search_path() {
     win_native::harden_dll_search_once();
 }
 
+// ---- System ConPTY 一次性提示(2026-12-28 "mica 开 claude 黑屏"排查,报告第 10 节)----
+//
+// OS 自带 conhost 拦截并丢弃 OSC 10/11/12 颜色查询,Claude Code 等
+// TUI 等背景色应答而永不渲染(黑屏);bundled ConPTY(1.25+)透传。GUI
+// 侧在 System 模式首次启动时一次性提示引导 bundled。
+
+/// 提示 marker 文件(用户配置目录;删除即可重新触发提示)。
+fn conpty_notice_marker_path() -> Option<std::path::PathBuf> {
+    crate::config::user_config_path()
+        .parent()
+        .map(|dir| dir.join("conpty-system-notice-shown"))
+}
+
+/// 纯路径版(测试用):是否待提示。
+pub fn conpty_notice_pending_at(marker: &std::path::Path) -> bool {
+    !marker.exists()
+}
+
+/// 纯路径版(测试用):标记已提示。父目录可能尚不存在(配置目录在首次
+/// 写配置前不会建),先建目录再落 marker——否则每次启动都弹,失去
+/// "一次性"语义。
+pub fn mark_conpty_notice_at(marker: &std::path::Path) {
+    if let Some(parent) = marker.parent()
+        && let Err(e) = std::fs::create_dir_all(parent)
+    {
+        eprintln!("mica-core: conpty notice marker 目录创建失败: {e}");
+    }
+    if let Err(e) = std::fs::write(marker, b"1") {
+        eprintln!("mica-core: conpty notice marker 写入失败: {e}");
+    }
+}
+
+/// System 模式一次性提示是否待发(配置目录 marker 不存在)。
+pub fn conpty_system_notice_pending() -> bool {
+    conpty_notice_marker_path()
+        .as_deref()
+        .is_some_and(conpty_notice_pending_at)
+}
+
+/// 标记提示已发。
+pub fn mark_conpty_system_notice_shown() {
+    if let Some(marker) = conpty_notice_marker_path() {
+        mark_conpty_notice_at(&marker);
+    }
+}
+
 /// Windows 原生子进程跟踪与 DLL 硬化(F4-02/03/04)的私有实现。
 #[cfg(windows)]
 mod win_native {
@@ -884,6 +930,28 @@ impl Drop for PtySession {
 
 #[cfg(test)]
 mod tests {
+    /// System ConPTY 一次性提示 marker 语义:初态待发 → 标记后不再发;
+    /// 删除 marker 文件可重新触发(用户自愈路径)。
+    #[test]
+    fn conpty_notice_marker_round_trip() {
+        let dir = std::env::temp_dir().join(format!(
+            "mica-conpty-notice-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let marker = dir.join("conpty-system-notice-shown");
+        assert!(conpty_notice_pending_at(&marker), "无 marker 时应待提示");
+        mark_conpty_notice_at(&marker);
+        assert!(!conpty_notice_pending_at(&marker), "标记后不再提示");
+        std::fs::remove_file(&marker).unwrap();
+        assert!(conpty_notice_pending_at(&marker), "删除 marker 可重新触发");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn command_line_keeps_non_ascii_whitespace_as_argument_data() {
         let cmd = super::command_from_str("shell.exe value\u{3000}");

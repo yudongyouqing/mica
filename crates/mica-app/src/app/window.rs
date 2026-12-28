@@ -739,6 +739,12 @@ pub fn run() {
         }
         mica_core::pty::ConptyHostMode::System => {
             eprintln!("[pty] ConPTY host: system (kernel32.dll)");
+            // 一次性提示(首个窗口出现后经弹窗延迟队列弹出,不阻塞启动;
+            // 删除配置目录下 conpty-system-notice-shown 可重新触发)。
+            if mica_core::pty::conpty_system_notice_pending() {
+                mica_core::pty::mark_conpty_system_notice_shown();
+                SYSTEM_CONPTY_NOTICE_DUE.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
     }
     // A fresh child has its own profile cache. Resolve explicit WSL profiles
@@ -838,6 +844,9 @@ pub fn run() {
         };
         let _ = windows::Win32::UI::WindowsAndMessaging::SetTimer(Some(hwnd), 7, deferred_ms, None);
         START_T0.with(|c| c.set(Some(t0)));
+        if take_system_conpty_notice() {
+            queue_system_conpty_notice();
+        }
         message_loop(hwnd_slot);
     }
 
@@ -1031,6 +1040,9 @@ fn spawn_window_impl(
                 }
             }
             if let Some((_, slot)) = window {
+                if take_system_conpty_notice() {
+                    queue_system_conpty_notice();
+                }
                 message_loop(slot);
             }
         })
@@ -1215,6 +1227,33 @@ pub(super) fn arm_dialog_pump() {
 pub(super) fn disarm_dialog_pump_and_drain() {
     DIALOG_PUMP_ARMED.with(|f| f.set(false));
     pump_deferred_dialogs();
+}
+
+/// System ConPTY 一次性提示交接:主线程 `run()` 检测置位,首个窗口线程
+/// bootstrap 取走并入队自己的弹窗队列(报告第 10 节:System conhost
+/// 吞 OSC 颜色查询 → Claude Code 等 TUI 黑屏;一次性引导 bundled)。
+static SYSTEM_CONPTY_NOTICE_DUE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 首个窗口线程取走待发的 System ConPTY 提示(true=本线程应入队)。
+pub(super) fn take_system_conpty_notice() -> bool {
+    SYSTEM_CONPTY_NOTICE_DUE.swap(false, std::sync::atomic::Ordering::AcqRel)
+}
+
+/// 把 System ConPTY 一次性提示入队到**本线程**弹窗队列,由本线程的
+/// message_loop 在首个分派间隙(任何借用之外)弹出——窗口出现即见,
+/// 不阻塞启动。`run()` 与 `spawn_window_impl` 两处经 take 恰一次触发。
+fn queue_system_conpty_notice() {
+    DIALOG_QUEUE.with(|q| {
+        q.borrow_mut().push(
+            "当前使用系统自带 ConPTY(mica.exe 旁未检测到 conpty.dll)。\n\n\
+             系统版本会拦截颜色查询(OSC 10/11/12),Claude Code 等现代 TUI \
+             可能因此黑屏/空白。\n\n\
+             解决:将 conpty.dll 与 OpenConsole.exe 放到 mica.exe 同目录\
+             (scripts/fetch-conpty.ps1 可下载,MSI 安装版已内置)。"
+                .to_string(),
+        )
+    });
 }
 
 /// 消息泵每轮分派后调用:此刻无任何借用存活。
