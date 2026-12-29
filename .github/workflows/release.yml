@@ -105,7 +105,7 @@ jobs:
       - name: Attest build provenance (MSI)
         # L15:为**最终** MSI 生成构建来源证明(排在可选签名之后,覆盖
         # 签名后的最终字节);验证:gh attestation verify mica.msi -R <owner>/<repo>
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@v4
         with:
           subject-path: target/wix/mica.msi
       - name: Generate SHA256SUMS.txt
